@@ -3,7 +3,9 @@ name: Auto release
 # 每次推送到 main 自动发版：
 # - 无任何 tag 时，用 pyproject 当前版本打第一个 tag
 # - 之后每次自动递增 patch 版本号，回写 pyproject.toml 与 qianji_mcp/__init__.py
-# - 构建 wheel + sdist，创建 GitHub Release 并附产物（Release notes 自动生成）
+# - 同时把自上个 tag 以来的提交摘要写进 CHANGELOG.md 的新版本小节，
+#   Release 说明取该小节内容（不是只跳转提交历史）
+# - 构建 wheel + sdist，创建 GitHub Release 并附产物
 # 发版提交由 GITHUB_TOKEN 推送，不会再次触发本工作流（GitHub 的防循环机制）。
 
 on:
@@ -38,6 +40,7 @@ jobs:
             NEXT="$MA.$MI.$((PA + 1))"
           fi
           echo "next=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
           echo "current=$CURRENT latest=${LATEST:-none} next=$NEXT"
 
       - name: Bump version files
@@ -48,12 +51,39 @@ jobs:
           grep -m1 '^version' pyproject.toml
           grep '__version__' qianji_mcp/__init__.py
 
+      - name: Update CHANGELOG for this release
+        run: |
+          NEXT="${{ steps.ver.outputs.next }}"
+          LATEST="${{ steps.ver.outputs.latest }}"
+          # 已有该版本小节（如首发或人工撰写）则不自动生成，保留原文
+          if grep -q "^## \[$NEXT\]" CHANGELOG.md; then
+            echo "CHANGELOG already has a section for $NEXT, keeping it."
+            exit 0
+          fi
+          if [ -n "$LATEST" ]; then RANGE="$LATEST..HEAD"; else RANGE="HEAD"; fi
+          ITEMS=$(git log $RANGE --pretty='- %s' --no-merges | grep -v '^- chore: release' || true)
+          if [ -z "$ITEMS" ]; then ITEMS="- 维护更新（无提交摘要）"; fi
+          TODAY=$(date +%F)
+          {
+            echo "## [$NEXT] - $TODAY"
+            echo ""
+            echo "$ITEMS"
+            echo ""
+          } > /tmp/section.md
+          # 把新小节插入到第一个已有版本小节之前
+          awk '
+            /^## \[/ && !done { while ((getline line < "/tmp/section.md") > 0) print line; done=1 }
+            { print }
+          ' CHANGELOG.md > /tmp/changelog.new
+          mv /tmp/changelog.new CHANGELOG.md
+          head -30 CHANGELOG.md
+
       - name: Commit, tag and push
         run: |
           NEXT="${{ steps.ver.outputs.next }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml qianji_mcp/__init__.py
+          git add pyproject.toml qianji_mcp/__init__.py CHANGELOG.md
           git diff --cached --quiet || git commit -m "chore: release v$NEXT [skip ci]"
           git tag -a "v$NEXT" -m "Release v$NEXT"
           git push origin main
@@ -68,9 +98,19 @@ jobs:
           python -m pip install --upgrade build
           python -m build
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release with CHANGELOG notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NEXT="${{ steps.ver.outputs.next }}"
-          gh release create "v$NEXT" dist/* --title "v$NEXT" --generate-notes
+          awk -v ver="$NEXT" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; print; next }
+            /^## \[/ && found { exit }
+            found { print }
+          ' CHANGELOG.md > /tmp/notes.md
+          if [ -s /tmp/notes.md ]; then
+            gh release create "v$NEXT" dist/* --title "v$NEXT" --notes-file /tmp/notes.md
+          else
+            echo "No CHANGELOG section for $NEXT, falling back to generated notes."
+            gh release create "v$NEXT" dist/* --title "v$NEXT" --generate-notes
+          fi
