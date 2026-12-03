@@ -263,9 +263,11 @@ class FakeServer:
         if path == "/installment/prepay":
             return json.dumps({"ec": 200, "data": {"prepaid": True}})
         if path == "/category/submitmultiple":
-            names = json.loads(form["v"][0])
+            self.last_submitmultiple_v = form["v"][0]
+            items = json.loads(form["v"][0])
             made = []
-            for name in names:
+            for item in items:
+                name = item["name"] if isinstance(item, dict) else item
                 cat = {
                     "id": str(177000000 + len(self.categories) + 1),
                     "name": name, "type": form.get("t", ["0"])[0],
@@ -769,10 +771,14 @@ class LocalToolsTest(unittest.TestCase):
 
 class CategoryAdvancedTest(unittest.TestCase):
     def test_create_categories_batch(self):
-        client, _ = server_client([])
+        client, server = server_client([])
         made = client.create_categories(["批量甲", "批量乙"], cate_type=0)
         self.assertEqual(len(made), 2)
         self.assertTrue(all(m["verified"] for m in made))
+        # v 必须是 JSON 对象数组 [{"name": ...}]（真实账号实测确证的契约，
+        # 字符串数组会被服务端回 Transaction aborted）
+        sent_v = json.loads(server.last_submitmultiple_v)
+        self.assertEqual(sent_v, [{"name": "批量甲"}, {"name": "批量乙"}])
 
     def test_move_and_change_level(self):
         client, _ = server_client([])

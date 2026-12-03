@@ -1132,15 +1132,20 @@ class QianjiClient:
     # ---------- 分类进阶：批量创建 / 迁移 / 改层级 / 删除前检查 / 图标库 ----------
     def create_categories(self, names, cate_type=0, bookid="-1", parent_id=None):
         """批量新建分类（/category/submitmultiple；APK 4.5.6 契约：
-        bookid + v + t，parentid>0 时带）。v 的格式以 JSON 数组字符串提交
-        （与本 API 家族其它 v 参数的 JSON 口径一致）；成功标准是回拉全量
-        目录逐个查到新建分类且类型/父级一致，绝不只看提交响应。"""
+        bookid + v + t，parentid>0 时带）。v 的格式为 JSON **对象数组**
+        [{"name": 名称}, ...]——2026-12-03 Phase 1 真实账号实测确证：
+        早先按字符串数组提交会被服务端回 Transaction aborted；对象数组
+        成功时返回 {"list": [{id, name, ...}, ...]}。成功标准：优先用返回
+        list 里的 id 逐个回拉核验（类型/父级/账本一致），返回缺失时回退
+        逐名回拉核验，绝不只看提交响应。"""
         names = [str(n).strip() for n in names if str(n).strip()]
         if not names:
             raise QianjiError("PARAM", "至少提供一个分类名称")
         if int(cate_type) not in (0, 1):
             raise QianjiError("TYPE", "分类类型只支持 0 支出 / 1 收入")
-        body = {"bookid": str(bookid), "v": json.dumps(names, ensure_ascii=False),
+        body = {"bookid": str(bookid),
+                "v": json.dumps([{"name": n} for n in names],
+                                ensure_ascii=False),
                 "t": str(int(cate_type))}
         if parent_id is not None:
             parent = self._find_category(parent_id)
@@ -1149,18 +1154,38 @@ class QianjiClient:
             if str(parent.get("type")) != str(int(cate_type)):
                 raise QianjiError("CATEGORY", "子分类类型必须与父分类一致")
             body["parentid"] = str(parent_id)
-        self.call("/category/submitmultiple", body)
+        result = self.call("/category/submitmultiple", body)
         want_parent = str(parent_id) if parent_id is not None else "-1"
+
+        def _matches(cat, name):
+            return cat is not None and \
+                cat.get("name") == name and \
+                str(cat.get("type")) == str(int(cate_type)) and \
+                str(cat.get("bookid")) == str(bookid) and \
+                str(cat.get("parentid")) == want_parent
+
+        returned = result.get("list") if isinstance(result, dict) else None
+        returned_by_name = {}
+        if isinstance(returned, list):
+            for row in returned:
+                if isinstance(row, dict) and row.get("name") is not None:
+                    returned_by_name.setdefault(str(row.get("name")), row)
+        all_cats = None
         created = []
         for name in names:
             match = None
-            for cat in self._all_categories():
-                if cat.get("name") == name and \
-                        str(cat.get("type")) == str(int(cate_type)) and \
-                        str(cat.get("bookid")) == str(bookid) and \
-                        str(cat.get("parentid")) == want_parent:
-                    match = cat
-                    break
+            ret = returned_by_name.get(name)
+            if ret is not None and ret.get("id") is not None:
+                by_id = self._find_category(ret["id"])
+                if _matches(by_id, name):
+                    match = by_id
+            if match is None:
+                if all_cats is None:
+                    all_cats = self._all_categories()
+                for cat in all_cats:
+                    if _matches(cat, name):
+                        match = cat
+                        break
             if match is None:
                 raise QianjiError(
                     "WRITE_UNCONFIRMED",
