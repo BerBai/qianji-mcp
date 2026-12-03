@@ -194,7 +194,7 @@ def cmd_budget(client, args):
 def cmd_add(client, args):
     import datetime
 
-    bill_type = 1 if args.income else 0
+    bill_type = 1 if args.income else (5 if getattr(args, "reimbursable", False) else 0)
     _pull_id, filter_id = resolve_book(client, args.book)
     bookid = filter_id if filter_id is not None else "-1"
     cate = client.resolve_category(bookid, args.category, bill_type)
@@ -217,6 +217,99 @@ def cmd_add(client, args):
              f"｜分类 {cate.get('name')}｜账本 {bookid}"
              f"｜备注 {created['remark'] or '（无）'}｜账单 ID {created['id']}")
     emit(args, created, human)
+    return 0
+
+
+def _date_when(date_str):
+    if not date_str:
+        return None
+    import datetime
+
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    try:
+        d = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        raise QianjiError("PERIOD", f"日期格式应为 YYYY-MM-DD：{date_str}")
+    return int(d.replace(hour=12, tzinfo=tz).timestamp())
+
+
+def cmd_edit(client, args):
+    bill_type = None
+    if args.income:
+        bill_type = 1
+    elif args.expense:
+        bill_type = 0
+    cateid = None
+    if args.category:
+        raw = client._find_raw_bill(args.id)
+        final_type = bill_type if bill_type is not None else int(raw.get("type", 0))
+        cate = client.resolve_category(str(raw.get("bookid")), args.category, final_type)
+        cateid = str(cate["id"])
+    updated = client.update_bill(
+        args.id, money=args.money, cateid=cateid, bill_type=bill_type,
+        remark=args.remark, when=_date_when(args.date),
+    )
+    emit(args, updated,
+         f"已改账并核验通过：{updated['money']} 元｜账单 ID {updated['id']}")
+    return 0
+
+
+def cmd_delete(client, args):
+    deleted = client.delete_bill(args.id)
+    emit(args, deleted,
+         f"已删除并核验通过：{deleted['money']} 元｜{deleted['remark'] or '（无备注）'}｜账单 ID {deleted['id']}")
+    return 0
+
+
+def cmd_assets(client, args):
+    assets = client.list_assets(include_hidden=args.all)
+    if args.json:
+        emit(args, assets, "")
+        return 0
+    if not assets:
+        print("没有资产账户")
+        return 0
+    for a in assets:
+        print(f"{a.get('name', '')}｜{a.get('groupname', '')}｜余额 {a.get('money', '?')}｜ID {a['id']}")
+    return 0
+
+
+def cmd_debts(client, args):
+    rows = client.list_debts()
+    if args.json:
+        emit(args, rows, "")
+        return 0
+    if not rows:
+        print("没有借入/借出记录")
+        return 0
+    for r in rows:
+        print(f"{r['direction']}｜{r.get('name', '')}｜金额 {r.get('money', '?')}｜状态 {r['loan_status']}｜ID {r['id']}")
+    return 0
+
+
+def cmd_refund(client, args):
+    out = client.create_refund(args.id, args.money, remark=args.remark,
+                               when=_date_when(args.date))
+    emit(args, out, f"已退款并核验通过：{out['money']} 元｜退款账单 ID {out['id']}")
+    return 0
+
+
+def cmd_reimburse(client, args):
+    out = client.reimburse(args.id, args.money, remark=args.remark,
+                           when=_date_when(args.date))
+    emit(args, out, f"已报销并核验通过：{out['money']} 元｜账单 ID {out['id']}")
+    return 0
+
+
+def cmd_cancel_reimburse(client, args):
+    out = client.cancel_reimburse(args.id)
+    emit(args, out, f"已取消报销并核验通过｜账单 ID {out['id']}")
+    return 0
+
+
+def cmd_upgrade_reimbursement(client, args):
+    out = client.upgrade_reimbursement()
+    emit(args, out, "新版报销已启用（一次性账号迁移完成）")
     return 0
 
 
@@ -338,9 +431,60 @@ def build_parser():
     sp.add_argument("--money", required=True, help="金额，最多两位小数")
     sp.add_argument("--category", required=True, help="分类名或 ID")
     sp.add_argument("--income", action="store_true", help="收入（缺省为支出）")
+    sp.add_argument("--reimbursable", action="store_true", help="待报销支出（type=5，与 --income 互斥）")
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
     sp.set_defaults(fn=cmd_add)
+
+    sp = sub.add_parser("edit", help="修改一笔账单")
+    sp.add_argument("--id", required=True, help="账单 ID")
+    sp.add_argument("--money", help="新金额")
+    sp.add_argument("--category", help="新分类名或 ID")
+    sp.add_argument("--income", action="store_true", help="改为收入（须同时给 --category）")
+    sp.add_argument("--expense", action="store_true", help="改为支出（须同时给 --category）")
+    sp.add_argument("--remark", help="新备注")
+    sp.add_argument("--date", help="新日期 YYYY-MM-DD")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_edit)
+
+    sp = sub.add_parser("delete", help="删除一笔账单（不可恢复）")
+    sp.add_argument("--id", required=True, help="账单 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_delete)
+
+    sp = sub.add_parser("assets", help="资产账户列表")
+    sp.add_argument("--all", action="store_true", help="包含隐藏资产")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_assets)
+
+    sp = sub.add_parser("debts", help="借入/借出记录")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_debts)
+
+    sp = sub.add_parser("refund", help="对一笔支出退款")
+    sp.add_argument("--id", required=True, help="原支出账单 ID")
+    sp.add_argument("--money", required=True, help="退款金额")
+    sp.add_argument("--remark")
+    sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_refund)
+
+    sp = sub.add_parser("reimburse", help="报销一笔待报销支出")
+    sp.add_argument("--id", required=True, help="待报销账单 ID")
+    sp.add_argument("--money", required=True, help="报销金额")
+    sp.add_argument("--remark")
+    sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_reimburse)
+
+    sp = sub.add_parser("upgrade-reimbursement", help="一次性迁移：启用新版报销（账号级）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_upgrade_reimbursement)
+
+    sp = sub.add_parser("cancel-reimburse", help="取消一笔账单的报销关系")
+    sp.add_argument("--id", required=True, help="待报销账单 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_cancel_reimburse)
 
     sp = sub.add_parser("stats", help="本地统计收支")
     common(sp, month=True)

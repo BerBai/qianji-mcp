@@ -9,7 +9,7 @@
 
 ## 特性
 
-- **查询全只读 + 受限记账**：唯一的写操作是「新建一笔普通账单」（无资产关联、无图片、无外币/手续费）；没有改账、删账、退款、报销路径。写入后自动回拉核验，核验通过才算成功。
+- **查询 + 常用写操作**：记账、改账、删账、退款、报销/取消报销（均限普通账单：无资产关联、无图片、无外币/手续费；已关联退款报销的账单拒绝改/删）。每次写入后自动回拉核验，核验通过才算成功。转账与外币账单暂不支持。
 - **零依赖**：只用 Python 3 标准库，系统自带 `python3` 即可运行，不需要 venv / pip install。
 - **金额无损**：ID 与金额全程按字符串 + Decimal 处理，不用 float。
 - **诚实报错**：上游返回未知结构时直接报错，绝不把异常说成「没有数据」；写入结果不明确时报「未确认」，绝不谎报成功。
@@ -24,7 +24,15 @@
 | `qianji_categories` | 分类层级 |
 | `qianji_budget` | 月/年预算、已用、剩余 |
 | `qianji_stats` | 本地统计：收支汇总、分类汇总、月度趋势（退款在发生期抵扣原分类；转账/信用卡还款/报销单列） |
-| `qianji_add_bill` | **记一笔普通账单**（支出/收入；写入后回拉核验） |
+| `qianji_add_bill` | **记一笔普通账单**（支出/收入/待报销；写入后回拉核验） |
+| `qianji_update_bill` | **修改一笔账单**（金额/分类/类型/备注/日期） |
+| `qianji_delete_bill` | **删除一笔账单**（不可恢复） |
+| `qianji_assets` | 资产账户列表（余额与分组） |
+| `qianji_debts` | 借入/借出记录 |
+| `qianji_create_refund` | **对一笔支出退款**（可部分退） |
+| `qianji_reimburse_bill` | **报销一笔待报销账单** |
+| `qianji_cancel_reimbursement` | **取消报销关系** |
+| `qianji_upgrade_reimbursement` | 一次性账号迁移：启用新版报销（账号级，慎用） |
 
 ## 安装
 
@@ -104,6 +112,13 @@ qianji budget --month 2026-11                   # 预算与剩余
 qianji categories                               # 分类层级
 qianji add --money 12.50 --category 餐饮        # 记一笔支出（写入后自动核验）
 qianji add --money 8000 --category 工资 --income --book 日常收支
+qianji add --money 99 --category 交通 --reimbursable   # 记一笔待报销支出
+qianji edit --id <账单ID> --money 15.00         # 改账
+qianji delete --id <账单ID>                     # 删账（不可恢复）
+qianji refund --id <支出ID> --money 4.00        # 退款（可部分退）
+qianji reimburse --id <待报销ID> --money 99     # 报销
+qianji assets                                   # 资产账户与余额
+qianji debts                                    # 借入/借出
 ```
 
 - 不带 `--book` = 全部账本合计；`--book 账本名或 bookid` 只看单个账本。

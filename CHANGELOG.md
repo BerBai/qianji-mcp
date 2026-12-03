@@ -4,6 +4,18 @@
 版本号遵循语义化版本。每次发布时，Release 说明取自本文件对应版本的小节；
 自动递增的补丁版本会由 CI 把自上个 tag 以来的提交摘要写入新小节。
 
+## [0.1.3] - 2026-12-03
+
+### 新增
+
+- **改账**：`qianji edit` / `qianji_update_bill`，可改金额、分类、收支类型、备注、日期；以原始账单全量回填只覆盖变更项。实测要点：回填必须把 `status` 置 2（待同步标记），原样回填拉到的 status=1 会被服务端当作无变更跳过；服务端回拉附带的展示字段（bookname 等）需先剔除。带资产关联/图片/外币/标签/未知字段或已关联退款报销的账单拒绝编辑
+- **删账**：`qianji delete` / `qianji_delete_bill`，走 syncall 的 dellist；删后回拉确认不存在才算成功；已关联退款报销的账单拒绝删除
+- **资产与负债查询**：`qianji assets` / `qianji_assets`（`/asset/list`，含分组与余额）、`qianji debts` / `qianji_debts`（`/asset/listloan` 借入/借出）
+- **退款**：`qianji refund` / `qianji_create_refund`（`/bill/refund2`），支持部分退款，累计退款额本地校验不超过原支出；成功以回拉查到关联的 type=20 退款账单为准
+- **报销**：`qianji reimburse` / `qianji_reimburse_bill` + `qianji cancel-reimburse` / `qianji_cancel_reimbursement`（`/baoxiao/baoxiao`、`/baoxiao/cancelbaoxiao`）；`add` 新增 `--reimbursable` 记待报销支出（type=5）
+- **新版报销启用**：`qianji upgrade-reimbursement` / `qianji_upgrade_reimbursement`（`/baoxiao/upgradev2` 一次性账号迁移）；未启用的账号调用报销会得到明确的 `REIMBURSE_UPGRADE_REQUIRED` 提示，不自动执行迁移
+- 以上写操作均已在真实服务端用测试账号完成全生命周期验证（记账→改账→退款→删账、待报销→报销→取消报销）；离线测试增至 30 个
+
 ## [0.1.2] - 2026-12-03
 
 ### 新增

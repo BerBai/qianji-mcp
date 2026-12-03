@@ -181,6 +181,76 @@ def tool_add_bill(args):
     return created
 
 
+def tool_update_bill(args):
+    client = get_client()
+    bill_id = args.get("id")
+    if not bill_id:
+        raise QianjiError("PARAM", "改账需要账单 id")
+    bill_type = args.get("type")
+    bill_type = int(bill_type) if bill_type is not None else None
+    cateid = None
+    if args.get("category"):
+        # 先定位账单所在账本与最终类型，再解析分类
+        raw = client._find_raw_bill(str(bill_id))
+        final_type = bill_type if bill_type is not None else int(raw.get("type", 0))
+        cate = client.resolve_category(str(raw.get("bookid")), str(args["category"]), final_type)
+        cateid = str(cate["id"])
+    return client.update_bill(
+        str(bill_id),
+        money=str(args["money"]) if args.get("money") is not None else None,
+        cateid=cateid,
+        bill_type=bill_type,
+        remark=str(args["remark"]) if args.get("remark") is not None else None,
+        when=_when_from_date(args.get("date")),
+    )
+
+
+def tool_delete_bill(args):
+    client = get_client()
+    bill_id = args.get("id")
+    if not bill_id:
+        raise QianjiError("PARAM", "删账需要账单 id")
+    return client.delete_bill(str(bill_id))
+
+
+def tool_assets(args):
+    return {"assets": get_client().list_assets(include_hidden=bool(args.get("include_hidden")))}
+
+
+def tool_debts(args):
+    return {"debts": get_client().list_debts()}
+
+
+def tool_create_refund(args):
+    if not args.get("id") or args.get("money") in (None, ""):
+        raise QianjiError("PARAM", "退款需要原账单 id 与 money")
+    return get_client().create_refund(
+        str(args["id"]), str(args["money"]),
+        remark=str(args["remark"]) if args.get("remark") else None,
+        when=_when_from_date(args.get("date")),
+    )
+
+
+def tool_reimburse_bill(args):
+    if not args.get("id") or args.get("money") in (None, ""):
+        raise QianjiError("PARAM", "报销需要账单 id 与 money")
+    return get_client().reimburse(
+        str(args["id"]), str(args["money"]),
+        remark=str(args["remark"]) if args.get("remark") else None,
+        when=_when_from_date(args.get("date")),
+    )
+
+
+def tool_upgrade_reimbursement(args):
+    return get_client().upgrade_reimbursement()
+
+
+def tool_cancel_reimbursement(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "取消报销需要账单 id")
+    return get_client().cancel_reimburse(str(args["id"]))
+
+
 def tool_stats(args):
     client = get_client()
     # 口径与 CLI/验收一致：不传 bookid = 全部账本合计；传了（含 "-1" 主账本）才按账本过滤。
@@ -256,7 +326,7 @@ TOOLS = [
             "properties": {
                 "money": {"type": "string"},
                 "category": {"type": "string"},
-                "type": {"type": "integer", "enum": [0, 1]},
+                "type": {"type": "integer", "enum": [0, 1, 5]},
                 "bookid": {"type": "string"},
                 "book": {"type": "string"},
                 "remark": {"type": "string"},
@@ -265,6 +335,94 @@ TOOLS = [
             "required": ["money", "category"],
         },
         "handler": tool_add_bill,
+    },
+    {
+        "name": "qianji_update_bill",
+        "description": "修改一笔普通账单（写入）。id 必填；money/category/type/remark/date 均为可选，只改给出的项；改 type 时必须同时给 category。带资产关联/图片/外币/标签或已关联退款报销的账单会拒绝。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "money": {"type": "string"},
+                "category": {"type": "string"},
+                "type": {"type": "integer", "enum": [0, 1, 5]},
+                "remark": {"type": "string"},
+                "date": {"type": "string"},
+            },
+            "required": ["id"],
+        },
+        "handler": tool_update_bill,
+    },
+    {
+        "name": "qianji_delete_bill",
+        "description": "删除一笔账单（写入，不可恢复）。id 必填；已关联退款或报销的账单会拒绝。删除后回拉确认不存在才返回成功",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_delete_bill,
+    },
+    {
+        "name": "qianji_assets",
+        "description": "资产账户列表（现金/银行卡/信用卡等及余额、分组）。include_hidden 可选",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"include_hidden": {"type": "boolean"}},
+        },
+        "handler": tool_assets,
+    },
+    {
+        "name": "qianji_debts",
+        "description": "借入/借出记录列表（钱迹的借贷账户，含方向与状态）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_debts,
+    },
+    {
+        "name": "qianji_create_refund",
+        "description": "对一笔普通支出退款（写入）。id 为原支出账单，money 退款金额（可部分退，累计不超过原支出）。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "money": {"type": "string"},
+                "remark": {"type": "string"},
+                "date": {"type": "string"},
+            },
+            "required": ["id", "money"],
+        },
+        "handler": tool_create_refund,
+    },
+    {
+        "name": "qianji_reimburse_bill",
+        "description": "报销一笔待报销（type=5）账单（写入）。money 报销金额，不超过原账单。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "money": {"type": "string"},
+                "remark": {"type": "string"},
+                "date": {"type": "string"},
+            },
+            "required": ["id", "money"],
+        },
+        "handler": tool_reimburse_bill,
+    },
+    {
+        "name": "qianji_upgrade_reimbursement",
+        "description": "一次性账号迁移：启用新版报销。账号级不可逆操作，只在用户明确要求时调用；未启用时报销会报 REIMBURSE_UPGRADE_REQUIRED",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_upgrade_reimbursement,
+    },
+    {
+        "name": "qianji_cancel_reimbursement",
+        "description": "取消一笔待报销账单的报销关系（写入）。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_cancel_reimbursement,
     },
     {
         "name": "qianji_stats",

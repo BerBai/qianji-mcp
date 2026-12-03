@@ -320,6 +320,58 @@ class QianjiClient:
             "cursors": cursors,
         }
 
+    def sync_pull_raw(self, bookid="-1"):
+        """与 sync_pull_all 相同的拉取与游标纪律，但返回未归一化的原始记录（改账需要原样回填）。"""
+        bills, categories, deletes = {}, {}, []
+        cur_bookid, pageoffset, pagesign = str(bookid), 0, ""
+        lasttimes = "0"
+        seen = set()
+        complete = False
+        for _page in range(1000):
+            key = json.dumps([cur_bookid, pageoffset, pagesign])
+            if key in seen:
+                raise QianjiError("SYNC_STALLED", "同步游标没有前进，已中止")
+            seen.add(key)
+            data = self.call(
+                "/syncv2/pull",
+                {
+                    "bookid": cur_bookid,
+                    "pageoffset": pageoffset,
+                    "pagesign": pagesign,
+                    "lasttimes": lasttimes,
+                },
+            )
+            if (
+                not isinstance(data, dict)
+                or str(data.get("hasmore")) not in ("0", "1")
+                or data.get("bookid") is None
+                or not isinstance(data.get("deletes"), list)
+            ):
+                raise QianjiError("SYNC_STRUCTURE", "同步响应结构异常")
+            for raw in require_list(data, "changes"):
+                bills[str(raw.get("id"))] = raw
+            for did in data["deletes"]:
+                deletes.append(str(did))
+                bills.pop(str(did), None)
+            if data.get("categories") is not None:
+                for raw in require_list(data, "categories"):
+                    categories[str(raw.get("bookid")) + ":" + str(raw.get("id"))] = raw
+            if str(data["hasmore"]) == "0":
+                if not isinstance(data.get("lasttimes"), dict):
+                    raise QianjiError("SYNC_CURSOR", "同步缺少最终增量游标")
+                complete = True
+                break
+            cur_bookid = str(data["bookid"])
+            pageoffset = int(data["pageoffset"])
+            pagesign = str(data["pagesign"])
+        if not complete:
+            raise QianjiError("SYNC_LIMIT", "同步超过页数上限，已中止")
+        return {
+            "bills": list(bills.values()),
+            "categories": list(categories.values()),
+            "deletes": deletes,
+        }
+
     # ---------- 写入：新建普通账单（唯一开放的写路径） ----------
     @staticmethod
     def new_bill_id(now_ms=None):
@@ -347,8 +399,8 @@ class QianjiClient:
         if amount <= 0 or amount > Decimal("999999999.99") or \
                 amount != amount.quantize(Decimal("0.01")):
             raise QianjiError("MONEY", "金额必须大于 0、最多两位小数")
-        if bill_type not in (0, 1):
-            raise QianjiError("TYPE", "记账 v1 只支持支出（0）与收入（1）")
+        if bill_type not in (0, 1, 5):
+            raise QianjiError("TYPE", "记账只支持支出（0）、收入（1）与待报销支出（5）")
         if not str(bookid).lstrip("-").isdigit() or not str(cateid).lstrip("-").isdigit():
             raise QianjiError("PAYLOAD", "bookid / cateid 必须是数字 ID")
         now = int(time.time())
@@ -419,6 +471,335 @@ class QianjiClient:
                 created["verified"] = True
                 return created
         raise QianjiError("WRITE_UNCONFIRMED", "写入已被上游接受，但回拉未查到这笔账单，请核查后再重试")
+
+    # ---------- 写入：改账与删账 ----------
+    _NUMERIC_KEYS = {
+        "id", "bookid", "cateid", "assetid", "fromid", "targetid", "time",
+        "type", "money", "status", "createtime", "updatetime", "platform",
+        "billid",
+    }
+    _KNOWN_BILL_KEYS = _NUMERIC_KEYS | {"userid", "remark", "images", "extra"}
+
+    @classmethod
+    def _encode_bill(cls, bill):
+        """把账单 dict 编码为 syncall 载荷：数字字段用裸数字 token，其余 JSON 编码。"""
+        parts = []
+        for key, value in bill.items():
+            if key in cls._NUMERIC_KEYS:
+                parts.append(f"{json.dumps(key)}:{value}")
+            elif key == "extra":
+                parts.append(f"{json.dumps(key)}:{cls._encode_extra(value)}")
+            else:
+                parts.append(f"{json.dumps(key)}:{json.dumps(value, ensure_ascii=False)}")
+        return "{" + ",".join(parts) + "}"
+
+    @staticmethod
+    def _encode_extra(extra):
+        """只支持最朴素的 extra（flag/transfee/空 tags）；复杂结构直接拒绝编辑。"""
+        if not isinstance(extra, dict):
+            raise QianjiError("WRITE_SCENARIO", "账单 extra 结构异常，暂不支持编辑")
+        if set(extra) - {"flag", "tags", "transfee"}:
+            raise QianjiError("WRITE_SCENARIO", "账单带外币/优惠等复杂附加信息，暂不支持编辑")
+        if extra.get("tags"):
+            raise QianjiError("WRITE_SCENARIO", "带标签的账单暂不支持编辑（标签编码口径未验证）")
+        return '{"flag":%s,"tags":[],"transfee":%s}' % (
+            extra.get("flag", 0), extra.get("transfee", 0))
+
+    @staticmethod
+    def _bill_has_relations(raw):
+        extra = raw.get("extra")
+        if not isinstance(extra, dict):
+            return False
+        if extra.get("rfds") or extra.get("bxs"):
+            return True
+        try:
+            if float(extra.get("refundv") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            return True
+        return str(extra.get("baoxiaoed", "0")) == "1"
+
+    def _check_sync_result(self, data, key, bill_id):
+        result = None
+        if isinstance(data, dict):
+            sync_result = data.get("sync_result")
+            if isinstance(sync_result, dict):
+                result = sync_result.get("bill")
+        if not isinstance(result, dict):
+            raise QianjiError("WRITE_UNCONFIRMED", "钱迹未返回明确的写入结果，请先核查账本再重试")
+        ids = [str(x) for x in result.get(key) or []]
+        conf_ids = [str(x) for x in result.get("conf_ids") or []]
+        if bill_id not in ids or conf_ids or \
+                str(result.get("has_failed")) in ("1", "True", "true"):
+            raise QianjiError(
+                "WRITE_REJECTED",
+                f"钱迹未接受本次操作（{key}={ids}，conf_ids={conf_ids}），请核查账本",
+            )
+
+    def _find_raw_bill(self, bill_id):
+        pulled = self.sync_pull_raw("-1")
+        for raw in pulled["bills"]:
+            if str(raw.get("id")) == str(bill_id):
+                return raw
+        raise QianjiError("BILL_NOT_FOUND", f"找不到账单 {bill_id}")
+
+    def _assert_own_bill(self, raw):
+        uid = self.session.get("uid")
+        if uid and str(raw.get("userid")) != str(uid):
+            raise QianjiError("OWNERSHIP", "只能操作自己创建的账单")
+
+    def delete_bill(self, bill_id):
+        """删除一笔账单：syncall 的 dellist。删后回拉确认不存在才算成功。"""
+        bill_id = str(bill_id)
+        if not bill_id.isdigit():
+            raise QianjiError("PARAM", "账单 ID 无效")
+        raw = self._find_raw_bill(bill_id)
+        self._assert_own_bill(raw)
+        if self._bill_has_relations(raw):
+            raise QianjiError("RELATED_BILL", "已关联退款或报销的账单暂不支持删除，请先在钱迹 App 处理关联记录")
+        summary = {
+            "id": bill_id, "bookid": str(raw.get("bookid")),
+            "money": str(raw.get("money")), "type": int(raw.get("type", 0)),
+            "remark": raw.get("remark", ""), "time": int(raw.get("time", 0)),
+        }
+        data = self.call("/bill/syncall", {"v": f'{{"bills":{{"dellist":[{bill_id}]}}}}'})
+        self._check_sync_result(data, "del_ids", bill_id)
+        pulled = self.sync_pull_raw("-1")
+        if any(str(b.get("id")) == bill_id for b in pulled["bills"]):
+            raise QianjiError("WRITE_UNCONFIRMED", "上游接受了删除，但回拉仍能查到这笔账单，请核查")
+        summary["deleted"] = True
+        summary["verified"] = True
+        return summary
+
+    def update_bill(self, bill_id, money=None, cateid=None, bill_type=None,
+                    remark=None, when=None):
+        """修改一笔普通账单：以原始账单为底回填全量字段，只覆盖要改的项。
+
+        护栏（与参考实现一致）：带资产关联/图片/外币/标签/未知字段，或已关联
+        退款报销的账单拒绝编辑；改收支类型时必须同时给新分类。
+        """
+        from decimal import Decimal, InvalidOperation
+
+        bill_id = str(bill_id)
+        raw = self._find_raw_bill(bill_id)
+        self._assert_own_bill(raw)
+        # 服务端回拉会带展示字段（bookname 等），参考实现在回填前统一剔除
+        raw = {k: v for k, v in raw.items()
+               if k not in ("bookname", "category", "asset", "user")}
+        unknown = set(raw) - self._KNOWN_BILL_KEYS
+        if unknown:
+            raise QianjiError("WRITE_SCENARIO", f"账单含未识别字段 {sorted(unknown)}，暂不支持编辑")
+        if str(raw.get("assetid", "-1")) != "-1":
+            raise QianjiError("WRITE_SCENARIO", "关联了资产账户的账单暂不支持编辑")
+        if raw.get("images"):
+            raise QianjiError("WRITE_SCENARIO", "带图片的账单暂不支持编辑")
+        if self._bill_has_relations(raw):
+            raise QianjiError("RELATED_BILL", "已关联退款或报销的账单暂不支持编辑")
+        if int(raw.get("type", -1)) not in (0, 1, 5):
+            raise QianjiError("WRITE_SCENARIO", "只支持编辑支出/收入/待报销账单")
+        updated = dict(raw)
+        if bill_type is not None:
+            if int(bill_type) not in (0, 1, 5):
+                raise QianjiError("TYPE", "类型只支持 0 支出 / 1 收入 / 5 待报销")
+            if int(bill_type) != int(raw["type"]) and cateid is None:
+                raise QianjiError("PARAM", "修改收支类型时必须同时提供新分类")
+            updated["type"] = str(int(bill_type))
+        if money is not None:
+            try:
+                amount = Decimal(str(money))
+            except InvalidOperation:
+                raise QianjiError("MONEY", "金额无效")
+            if amount <= 0 or amount > Decimal("999999999.99") or \
+                    amount != amount.quantize(Decimal("0.01")):
+                raise QianjiError("MONEY", "金额必须大于 0、最多两位小数")
+            updated["money"] = format(amount, "f")
+        if cateid is not None:
+            updated["cateid"] = str(cateid)
+        if remark is not None:
+            updated["remark"] = remark
+        if when is not None:
+            updated["time"] = str(int(when))
+        updated["updatetime"] = str(int(time.time()))
+        # status=2 是「本地已变更待同步」标记：回拉到的账单 status=1，
+        # 原样回填会被服务端当作无变更跳过（change_total=1 但 update_ids 为空，
+        # 2026-12-03 测试账号实测）；改账必须置 2，与新建一致。
+        updated["status"] = "2"
+        payload = '{"bills":{"changelist":[' + self._encode_bill(updated) + "]}}"
+        data = self.call("/bill/syncall", {"v": payload})
+        self._check_sync_result(data, "update_ids", bill_id)
+        pulled = self.sync_pull_all(str(raw.get("bookid")))
+        for b in pulled["bills"]:
+            if b["id"] == bill_id:
+                if money is not None and Decimal(b["money"]) != Decimal(str(money)):
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的金额与修改不一致")
+                if cateid is not None and str(cateid) != "-1" and b["cateid"] != str(cateid):
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的分类与修改不一致")
+                if bill_type is not None and b["type"] != int(bill_type):
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的类型与修改不一致")
+                if remark is not None and b["remark"] != remark:
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的备注与修改不一致")
+                return {
+                    "id": bill_id, "bookid": str(raw.get("bookid")),
+                    "money": b["money"], "cateid": b["cateid"], "type": b["type"],
+                    "remark": b["remark"], "time": b["time"], "verified": True,
+                }
+        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了修改，但回拉未查到这笔账单，请核查")
+
+    # ---------- 只读：资产与借贷 ----------
+    def list_assets(self, include_hidden=False):
+        """资产账户（/asset/list）：status 0 正常，2 隐藏。返回原始字段 + 分组名。"""
+        statuses = ["0", "2"] if include_hidden else ["0"]
+        groups, assets = {}, []
+        for status in statuses:
+            data = self.call("/asset/list", {"status": status})
+            if not isinstance(data, dict):
+                raise QianjiError("UPSTREAM_SHAPE", "/asset/list 的 data 不是对象")
+            for g in require_list(data, "groups"):
+                groups[str(g.get("groupid"))] = g.get("name", "")
+            for a in require_list(data, "list"):
+                row = dict(a)
+                row["id"] = str(a.get("id"))
+                row["groupname"] = groups.get(str(a.get("groupid")), "")
+                assets.append(row)
+        return assets
+
+    def list_debts(self):
+        """借入/借出记录（/asset/listloan）：t=51 借入、52 借出；status 0/1 都取并标注。"""
+        rows = []
+        for t, label in (("51", "借入"), ("52", "借出")):
+            for status in ("0", "1"):
+                data = self.call("/asset/listloan", {"t": t, "status": status})
+                if not isinstance(data, dict):
+                    raise QianjiError("UPSTREAM_SHAPE", "/asset/listloan 的 data 不是对象")
+                for a in require_list(data, "list"):
+                    row = dict(a)
+                    row["id"] = str(a.get("id"))
+                    row["direction"] = label
+                    row["loan_status"] = status
+                    rows.append(row)
+        return rows
+
+    # ---------- 写入：退款与报销 ----------
+    @staticmethod
+    def _validate_money(money):
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            amount = Decimal(str(money))
+        except InvalidOperation:
+            raise QianjiError("MONEY", "金额无效")
+        if amount <= 0 or amount > Decimal("999999999.99") or \
+                amount != amount.quantize(Decimal("0.01")):
+            raise QianjiError("MONEY", "金额必须大于 0、最多两位小数")
+        return amount
+
+    def create_refund(self, source_id, money, remark=None, when=None):
+        """对一笔普通支出退款（/bill/refund2）：可部分退，累计不超过原支出。
+
+        成功标准：回拉能查到新建的 type=20 退款账单，关联原账单且金额一致。
+        """
+        from decimal import Decimal
+
+        amount = self._validate_money(money)
+        source_id = str(source_id)
+        raw = self._find_raw_bill(source_id)
+        self._assert_own_bill(raw)
+        if int(raw.get("type", -1)) != 0:
+            raise QianjiError("REFUND_TYPE", "只能对普通支出账单退款")
+        pulled = self.sync_pull_all("-1")
+        before_ids = {b["id"] for b in pulled["bills"]}
+        refunded = Decimal("0")
+        for b in pulled["bills"]:
+            extra = b.get("extra") or {}
+            if b["type"] == 20 and str(extra.get("refundsid")) == source_id:
+                refunded += Decimal(b["money"])
+        if amount + refunded > Decimal(str(raw.get("money"))):
+            raise QianjiError(
+                "REFUND_AMOUNT",
+                f"退款金额超过剩余可退（原支出 {raw.get('money')}，已退 {format(refunded, 'f')}）",
+            )
+        ts = int(when) if when is not None else int(time.time())
+        inner = '{"money":%s,"time":%d' % (format(amount, "f"), ts)
+        if remark:
+            inner += ',"remark":' + json.dumps(remark, ensure_ascii=False)
+        inner += "}"
+        self.call("/bill/refund2", {"did": source_id, "v": inner})
+        after = self.sync_pull_all("-1")
+        for b in after["bills"]:
+            extra = b.get("extra") or {}
+            if b["id"] not in before_ids and b["type"] == 20 and \
+                    str(extra.get("refundsid")) == source_id and \
+                    Decimal(b["money"]) == amount:
+                return {
+                    "id": b["id"], "source_id": source_id, "money": b["money"],
+                    "type": 20, "remark": b.get("remark", ""), "time": b.get("time", 0),
+                    "verified": True,
+                }
+        raise QianjiError("WRITE_UNCONFIRMED", "退款已提交，但回拉未查到退款账单，请核查后再重试")
+
+    def upgrade_reimbursement(self):
+        """一次性账号迁移：启用新版报销（/baoxiao/upgradev2）。
+
+        账号级不可逆迁移，只应在用户明确要求时调用；成功标志是上游返回 v=1。
+        """
+        data = self.call("/baoxiao/upgradev2", {})
+        value = data.get("v") if isinstance(data, dict) else data
+        if str(value) != "1":
+            raise QianjiError("UPGRADE_FAILED", f"新版报销迁移未成功（上游返回 {data!r}）")
+        return {"upgraded": True}
+
+    def reimburse(self, source_id, money, remark=None, when=None):
+        """报销一笔待报销支出（/baoxiao/baoxiao）：报销额不超过原账单。
+
+        成功标准：回拉后原账单 extra.bxs 出现报销关系。
+        """
+        from decimal import Decimal
+
+        amount = self._validate_money(money)
+        source_id = str(source_id)
+        raw = self._find_raw_bill(source_id)
+        self._assert_own_bill(raw)
+        if int(raw.get("type", -1)) != 5:
+            raise QianjiError("REIMBURSE_TYPE", "只能对待报销（type=5）账单报销")
+        if self._bill_has_relations(raw):
+            raise QianjiError("REIMBURSE_RELATION", "该账单已有退款或报销关系，暂不支持追加报销")
+        if amount > Decimal(str(raw.get("money"))):
+            raise QianjiError("REIMBURSE_AMOUNT", "报销金额不能超过原账单金额")
+        ts = int(when) if when is not None else int(time.time())
+        v = '{"%s":{"money":%s}}' % (source_id, format(amount, "f"))
+        try:
+            self.call("/baoxiao/baoxiao", {"v": v, "bxtime": str(ts), "remark": remark or ""})
+        except QianjiError as e:
+            if "公测" in e.message or "升级" in e.message:
+                raise QianjiError(
+                    "REIMBURSE_UPGRADE_REQUIRED",
+                    "该账号尚未启用新版报销（一次性账号迁移）。确认后运行 "
+                    "qianji upgrade-reimbursement 再重试",
+                ) from e
+            raise
+        after_raw = self._find_raw_bill(source_id)
+        extra = after_raw.get("extra") or {}
+        if isinstance(extra, dict) and extra.get("bxs"):
+            return {
+                "id": source_id, "money": format(amount, "f"),
+                "reimbursed": True, "verified": True,
+            }
+        raise QianjiError("WRITE_UNCONFIRMED", "报销已提交，但回拉未见报销关系，请核查后再重试")
+
+    def cancel_reimburse(self, source_id):
+        """取消一笔待报销账单的报销关系（/baoxiao/cancelbaoxiao）。"""
+        source_id = str(source_id)
+        raw = self._find_raw_bill(source_id)
+        self._assert_own_bill(raw)
+        extra = raw.get("extra") or {}
+        if int(raw.get("type", -1)) != 5 or not (isinstance(extra, dict) and extra.get("bxs")):
+            raise QianjiError("REIMBURSE_RELATION", "该账单没有可取消的报销关系")
+        self.call("/baoxiao/cancelbaoxiao", {"v": f"[{source_id}]"})
+        after_raw = self._find_raw_bill(source_id)
+        extra2 = after_raw.get("extra") or {}
+        if isinstance(extra2, dict) and extra2.get("bxs"):
+            raise QianjiError("WRITE_UNCONFIRMED", "取消报销已提交，但回拉仍见报销关系，请核查")
+        return {"id": source_id, "cancelled": True, "verified": True}
 
     def resolve_category(self, bookid, category, bill_type):
         """在目标账本（含全局分类）里按 ID 或精确名称找分类，并校验收支类型。"""
