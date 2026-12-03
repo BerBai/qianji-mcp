@@ -41,6 +41,12 @@ class StubClient:
         ]
         return {"bills": bills, "categories": cats, "deletes": [], "cursors": {}}
 
+    def list_categories(self, bookid="-1"):
+        cats = self.sync_pull_all()["categories"]
+        if bookid is None:
+            return cats
+        return [c for c in cats if str(c["bookid"]) in (str(bookid), "-1")]
+
     def budget_list(self, bookid="-1", kind="month", year=None, month=None):
         return {"list": [{"money": "3000", "used": "150", "remaining": "2850"}],
                 "daystats": None}
@@ -64,6 +70,17 @@ class StubClient:
     def delete_asset(self, asset_id):
         return {"id": str(asset_id), "name": "已结清借贷",
                 "deleted": True, "verified": True}
+
+    def create_category(self, name, cate_type=0, bookid="-1", icon=None,
+                        parent_id=None):
+        return {"id": "99", "name": name, "type": cate_type, "bookid": bookid,
+                "parentid": str(parent_id) if parent_id else "-1",
+                "level": 2 if parent_id else 1, "verified": True}
+
+    def create_categories(self, names, cate_type=0, bookid="-1",
+                          parent_id=None):
+        return [self.create_category(n, cate_type=cate_type, bookid=bookid,
+                                     parent_id=parent_id) for n in names]
 
 
 def run_cli(argv):
@@ -131,6 +148,75 @@ class CliTest(unittest.TestCase):
         self.assertEqual(cli.month_range("2024-02"), ("2024-02-01", "2024-02-29"))
         with self.assertRaises(QianjiError):
             cli.month_range("2026-13")
+
+    def test_category_add_mentions_app_sync_delay(self):
+        # 建分类成功后要提示 App 侧的 30 分钟节流，避免用户以为没建上
+        code, out, _ = run_cli(["category-add", "--name", "下午茶"])
+        self.assertEqual(code, 0)
+        self.assertIn("已创建支出分类", out)
+        self.assertIn("30 分钟", out)
+        self.assertIn("分类管理页下拉刷新", out)
+
+    def test_category_add_multiple_mentions_app_sync_delay(self):
+        code, out, _ = run_cli(["category-add-multiple",
+                                "--names", "下午茶,夜宵"])
+        self.assertEqual(code, 0)
+        self.assertIn("已批量创建", out)
+        self.assertIn("30 分钟", out)
+
+
+class SubcatStubClient(StubClient):
+    """sync 只回父分类，全量目录里才有子分类「早餐」，且有一笔账挂在它下面。"""
+
+    SUBCAT = {"id": "12", "bookid": "-1", "parentid": "10", "name": "早餐",
+              "type": 0, "level": 2}
+
+    def sync_pull_all(self, bookid="-1"):
+        result = super().sync_pull_all(bookid)
+        result["bills"] = result["bills"] + [
+            {"id": "9", "bookid": "-1", "cateid": "12", "type": 0,
+             "money": "8.00", "time": TS_NOV, "desc": "豆浆"}]
+        return result
+
+    def list_categories(self, bookid="-1"):
+        cats = super().list_categories(bookid=None)
+        cats = [cats[0], dict(self.SUBCAT), cats[1]]  # 树序：父后紧跟子
+        if bookid is None:
+            return cats
+        return [c for c in cats if str(c["bookid"]) in (str(bookid), "-1")]
+
+
+def run_cli_sub(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(argv, client_factory=lambda: SubcatStubClient())
+    return code, out.getvalue(), err.getvalue()
+
+
+class SubcategoryListingTest(unittest.TestCase):
+    def test_categories_shows_subcategory_from_directory(self):
+        code, out, _ = run_cli_sub(["categories"])
+        self.assertEqual(code, 0)
+        self.assertIn("分类 3 个", out)
+        self.assertIn("  早餐（id=12）", out)  # 二级缩进
+        self.assertLess(out.index("餐饮"), out.index("早餐"))
+        self.assertLess(out.index("早餐"), out.index("工资"))
+
+    def test_categories_json_level2(self):
+        code, out, _ = run_cli_sub(["categories", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["count"], 3)
+        sub = next(c for c in payload["list"] if c["name"] == "早餐")
+        self.assertEqual(sub["level"], 2)
+        self.assertEqual(sub["parentid"], "10")
+
+    def test_bills_resolve_subcategory_name(self):
+        code, out, _ = run_cli_sub(["bills", "--month", "2026-11", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        item = next(b for b in payload["list"] if b["id"] == "9")
+        self.assertEqual(item["category_name"], "早餐")
 
 
 if __name__ == "__main__":

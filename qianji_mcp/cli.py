@@ -22,7 +22,7 @@ import getpass
 import json
 import sys
 
-from .client import QianjiClient, QianjiError
+from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
 from .session_store import (
     delete_session,
     load_or_create_devid,
@@ -120,7 +120,10 @@ def _pull(client, args):
 def cmd_bills(client, args):
     result, filter_id = _pull(client, args)
     date_from, date_to = resolve_range(args)
+    # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
     cats = {str(c.get("id")): c.get("name") for c in result["categories"]}
+    for c in client.list_categories(bookid=None):
+        cats[str(c.get("id"))] = c.get("name")
     rows = []
     for b in result["bills"]:
         if filter_id is not None and str(b.get("bookid")) != filter_id:
@@ -152,11 +155,10 @@ def cmd_bills(client, args):
 
 
 def cmd_categories(client, args):
-    result, filter_id = _pull(client, args)
-    cats = result["categories"]
-    if filter_id is not None:
-        cats = [c for c in cats if str(c.get("bookid")) in (filter_id, "-1")]
-    cats.sort(key=lambda c: (c.get("level") or 1, str(c.get("id"))))
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    # 全量目录（/category/listv2）：sync 只带子集，新建子分类不在里面。
+    # 顺序为目录树序：父分类后紧跟其子分类，不再按 (level, id) 平铺排序。
+    cats = client.list_categories(bookid=filter_id)
     lines = [
         f"{'  ' * ((c.get('level') or 1) - 1)}{c.get('name')}（id={c.get('id')}）"
         for c in cats
@@ -211,6 +213,7 @@ def cmd_add(client, args):
         bill_type=bill_type, remark=args.remark or "", when=when,
         currency=getattr(args, "currency", None),
         base_money=getattr(args, "base_money", None),
+        tags=_parse_tags(getattr(args, "tags", None)),
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
@@ -225,6 +228,14 @@ def cmd_add(client, args):
              f"｜备注 {created['remark'] or '（无）'}｜账单 ID {created['id']}")
     emit(args, created, human)
     return 0
+
+
+def _parse_tags(tags_arg):
+    """逗号分隔的标签 ID 列表 → list[str]；未给返回 None（不改动），
+    给空串返回 []（清空标签）。"""
+    if tags_arg is None:
+        return None
+    return [s.strip() for s in str(tags_arg).split(",") if s.strip()]
 
 
 def _date_when(date_str):
@@ -255,6 +266,8 @@ def cmd_edit(client, args):
     updated = client.update_bill(
         args.id, money=args.money, cateid=cateid, bill_type=bill_type,
         remark=args.remark, when=_date_when(args.date),
+        tags=_parse_tags(getattr(args, "tags", None)),
+        flag=args.flag if getattr(args, "flag", None) is not None else None,
     )
     emit(args, updated,
          f"已改账并核验通过：{updated['money']} 元｜账单 ID {updated['id']}")
@@ -348,6 +361,18 @@ def cmd_import(client, args):
 
 
 def cmd_asset_add(client, args):
+    if getattr(args, "credit", False):
+        created = client.create_credit_asset(
+            name=args.name, money=args.money,
+            statedate=args.statedate, paydate=args.paydate,
+            statein=args.statein, limit=args.limit,
+            currency=args.currency,
+        )
+        human = (f"已创建信用卡资产并核验通过：{created.get('name')}｜"
+                 f"账单日 {created.get('credit_parsed', {}).get('statedate')}｜"
+                 f"额度 {created.get('credit_parsed', {}).get('limit')}｜资产 ID {created['id']}")
+        emit(args, created, human)
+        return 0
     created = client.submit_asset(
         name=args.name, money=args.money, asset_type=args.type,
         currency=args.currency, icon=args.icon, color=args.color,
@@ -437,7 +462,8 @@ def cmd_category_add(client, args):
     label = "收入" if args.income else "支出"
     human = (f"已创建{label}分类并核验通过：{created.get('name')}"
              f"｜账本 {bookid}｜分类 ID {created['id']}"
-             + (f"｜父分类 {args.parent}" if parent_id else ""))
+             + (f"｜父分类 {args.parent}" if parent_id else "")
+             + f"｜{CATEGORY_SYNC_NOTE}")
     emit(args, created, human)
     return 0
 
@@ -470,7 +496,9 @@ def cmd_batch_modify(client, args):
         bookid = filter_id if filter_id is not None else "-1"
     out = client.batch_modify_bills(
         ids, category_id=category_id, remark=args.remark,
-        when=_date_when(args.date), bookid=bookid)
+        when=_date_when(args.date), bookid=bookid,
+        tags=_parse_tags(getattr(args, "tags", None)),
+        flag=args.flag if getattr(args, "flag", None) is not None else None)
     human = f"已批量改账并核验通过：{out['modified']} 笔"
     emit(args, out, human)
     return 0
@@ -740,7 +768,8 @@ def cmd_category_add_multiple(client, args):
     made = client.create_categories(names, cate_type=cate_type,
                                     bookid=bookid, parent_id=parent_id)
     human = (f"已批量创建并核验通过：{len(made)} 个分类｜"
-             + "、".join(f"{m.get('name')}({m['id']})" for m in made))
+             + "、".join(f"{m.get('name')}({m['id']})" for m in made)
+             + f"｜{CATEGORY_SYNC_NOTE}")
     emit(args, {"categories": made, "count": len(made)}, human)
     return 0
 
@@ -932,6 +961,82 @@ def cmd_cards(client, args):
     return 0
 
 
+def cmd_card_add(client, args):
+    created = client.create_user_card(
+        cardno=args.cardno, card_type=args.type, bank=args.bank or "",
+        owner=args.owner or "", remark=args.remark or "",
+    )
+    human = (f"已创建卡包卡片并核验通过：{created.get('bank') or '（无银行）'}｜"
+             f"卡号 {created.get('cardno')}｜卡片 ID {created['id']}")
+    emit(args, created, human)
+    return 0
+
+
+def cmd_card_edit(client, args):
+    out = client.update_user_card(
+        args.id, cardno=args.cardno,
+        card_type=args.type, bank=args.bank, owner=args.owner,
+        remark=args.remark,
+    )
+    emit(args, out, f"已修改卡包卡片并核验通过：卡片 ID {out['id']}")
+    return 0
+
+
+def cmd_card_delete(client, args):
+    out = client.delete_user_card(args.id)
+    emit(args, out, f"已删除卡包卡片并核验通过：卡片 ID {out['id']}")
+    return 0
+
+
+def cmd_card_reorder(client, args):
+    ids = [s.strip() for s in str(args.ids).split(",") if s.strip()]
+    out = client.reorder_user_cards(ids)
+    emit(args, out, f"已调整卡片顺序并核验通过：{','.join(out['ids'])}")
+    return 0
+
+
+def cmd_category_reorder(client, args):
+    groups = []
+    for group in str(args.groups).split(";"):
+        ids = [s.strip() for s in group.split(",") if s.strip()]
+        if ids:
+            groups.append(ids)
+    out = client.reorder_categories(groups)
+    emit(args, out, f"已调整分类顺序并核验通过：{len(groups)} 组")
+    return 0
+
+
+def cmd_import_file(client, args):
+    with open(args.file, encoding="utf-8-sig") as fh:
+        csv_text = fh.read()
+    _pull_id, filter_id = resolve_book(client, args.book)
+    bookid = filter_id if filter_id is not None else "-1"
+    assetid = "-1"
+    if args.asset:
+        assetid = _resolve_asset(client, args.asset)["id"]
+    out = client.import_template_file(
+        csv_text, bookid=bookid, assetid=assetid,
+        filename=args.file.rsplit("/", 1)[-1], pt=args.pt,
+    )
+    human = (f"已导入并核验落账：导入包 {out['pack_id']}｜"
+             f"落账 {len(out['bill_ids'])} 笔｜账单 ID {','.join(out['bill_ids'])}")
+    emit(args, out, human)
+    return 0
+
+
+def cmd_asset_statend(client, args):
+    asset = _resolve_asset(client, args.id)
+    out = client.set_asset_statend(asset["id"], args.month)
+    emit(args, out, f"已设置资产统计截止月并核验通过：{asset.get('name')}｜{args.month}")
+    return 0
+
+
+def cmd_profile_update(client, args):
+    out = client.update_user_profile(name=args.name, avatar=args.avatar)
+    emit(args, out, f"已修改个人资料并核验通过：{json.dumps(out['updated'], ensure_ascii=False)}")
+    return 0
+
+
 def cmd_import_platforms(client, args):
     out = client.import_platforms()
     emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
@@ -965,7 +1070,12 @@ def cmd_profile(client, args):
 def cmd_stats(client, args):
     result, filter_id = _pull(client, args)
     date_from, date_to = resolve_range(args)
-    s = compute_stats(result["bills"], result["categories"],
+    # 分类层级以全量目录为准（sync 子集缺子分类时归并到一级会算错）。
+    cats = {(str(c.get("bookid")), str(c.get("id"))): c
+            for c in result["categories"]}
+    for c in client.list_categories(bookid=None):
+        cats[(str(c.get("bookid")), str(c.get("id")))] = c
+    s = compute_stats(result["bills"], list(cats.values()),
                       date_from=date_from, date_to=date_to, bookid=filter_id)
     t = s["totals"]
     scope = f"{date_from or '…'} 至 {date_to or '…'}"
@@ -1085,6 +1195,7 @@ def build_parser():
     sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
     sp.add_argument("--currency", help="原币币种（如 USD）；给出时 --money 为原币金额，自动按汇率折本位币")
     sp.add_argument("--base-money", help="实际本位币金额（如银行卡结算额），覆盖汇率折算")
+    sp.add_argument("--tags", help="标签 ID，逗号分隔（写进 extra.tags）")
     sp.set_defaults(fn=cmd_add)
 
     sp = sub.add_parser("import", help="从 CSV 批量导入账单（列：date,type,money,category,remark,currency,base_money,book）")
@@ -1105,6 +1216,8 @@ def build_parser():
     sp.add_argument("--expense", action="store_true", help="改为支出（须同时给 --category）")
     sp.add_argument("--remark", help="新备注")
     sp.add_argument("--date", help="新日期 YYYY-MM-DD")
+    sp.add_argument("--tags", help="标签 ID，逗号分隔（空串清空；不给保留原标签）")
+    sp.add_argument("--flag", type=int, help="flag 位掩码：1=不计收支、2=不计预算，可叠加")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_edit)
 
@@ -1143,11 +1256,16 @@ def build_parser():
     sp = sub.add_parser("asset-add", help="新建资产账户（写入后自动核验）")
     sp.add_argument("--name", required=True, help="资产名称")
     sp.add_argument("--money", required=True, help="初始余额")
-    sp.add_argument("--type", type=int, default=1, help="资产类型（缺省 1，常见：1 现金类 / 2 信用卡，2 需更多字段请在 App 建）")
+    sp.add_argument("--type", type=int, default=1, help="资产类型（缺省 1，常见：1 现金类 / 2 信用卡）")
     sp.add_argument("--currency", default="CNY")
     sp.add_argument("--icon", default="cash")
     sp.add_argument("--color", default="#3B82F6")
     sp.add_argument("--remark")
+    sp.add_argument("--credit", action="store_true", help="建信用卡资产（须同时给 --statedate/--paydate/--statein/--limit）")
+    sp.add_argument("--statedate", type=int, help="信用卡账单日（1-28）")
+    sp.add_argument("--paydate", help="信用卡还款日（数字或 25d 形式）")
+    sp.add_argument("--statein", type=int, help="免息期天数")
+    sp.add_argument("--limit", help="信用卡额度")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_asset_add)
 
@@ -1218,6 +1336,8 @@ def build_parser():
     sp.add_argument("--remark", help="新备注")
     sp.add_argument("--date", help="新日期 YYYY-MM-DD")
     sp.add_argument("--book", help="目标账本名或 ID")
+    sp.add_argument("--tags", help="标签 ID，逗号分隔（空串清空）")
+    sp.add_argument("--flag", type=int, help="flag 位掩码：1=不计收支、2=不计预算，可叠加")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_batch_modify)
 
@@ -1473,9 +1593,63 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_installment_prepay)
 
-    sp = sub.add_parser("cards", help="用户卡片列表（只读；疑似证件/会员卡）")
+    sp = sub.add_parser("cards", help="卡包卡片列表（银行卡/存折/债券/信用卡卡号整理器）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_cards)
+
+    sp = sub.add_parser("card-add", help="新建卡包卡片（写入后自动核验）")
+    sp.add_argument("--cardno", required=True, help="卡号")
+    sp.add_argument("--type", default="0", help="类型：0 普通 / 1 信用卡 / 2 存折 / 3 债券 / 4 其他")
+    sp.add_argument("--bank", help="银行/发卡机构")
+    sp.add_argument("--owner", help="持卡人")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_card_add)
+
+    sp = sub.add_parser("card-edit", help="修改卡包卡片")
+    sp.add_argument("--id", required=True, help="卡片 ID")
+    sp.add_argument("--cardno", help="新卡号")
+    sp.add_argument("--type", help="新类型：0/1/2/3/4")
+    sp.add_argument("--bank", help="新银行/发卡机构")
+    sp.add_argument("--owner", help="新持卡人")
+    sp.add_argument("--remark", help="新备注")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_card_edit)
+
+    sp = sub.add_parser("card-delete", help="删除卡包卡片")
+    sp.add_argument("--id", required=True, help="卡片 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_card_delete)
+
+    sp = sub.add_parser("card-reorder", help="卡包卡片排序（卡片 ID 逗号分隔）")
+    sp.add_argument("--ids", required=True, help="卡片 ID，逗号分隔")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_card_reorder)
+
+    sp = sub.add_parser("category-reorder", help="分类排序（组用分号分隔，每组内 ID 逗号分隔；第一组为顶层分类）")
+    sp.add_argument("--groups", required=True, help="如：101,102,103;201,202")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_reorder)
+
+    sp = sub.add_parser("import-file", help="第三方模板导入写链路（pt=77 CSV：日期,类型,金额,分类,子分类,账户,备注）")
+    sp.add_argument("--file", required=True, help="CSV 文件路径")
+    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--asset", help="账户资产名或 ID（缺省 -1）")
+    sp.add_argument("--pt", type=int, default=77, help="导入模板类型（缺省 77）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_import_file)
+
+    sp = sub.add_parser("asset-statend", help="设置资产统计截止月（仅隐藏资产可用，YYYYMM）")
+    sp.add_argument("--id", required=True, help="资产名称或 ID")
+    sp.add_argument("--month", required=True, help="YYYYMM，如 202612")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_statend)
+
+    sp = sub.add_parser("profile-update", help="改个人资料（改名/头像）")
+    sp.add_argument("--name", help="新用户名")
+    sp.add_argument("--avatar", help="新头像 URL")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_profile_update)
 
     sp = sub.add_parser("import-platforms", help="第三方账单导入平台表（只读）")
     sp.add_argument("--json", action="store_true")

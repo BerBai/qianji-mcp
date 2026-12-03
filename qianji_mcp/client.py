@@ -35,6 +35,14 @@ import urllib.parse
 
 BASE_URL = "https://api.qianjiapp.com"
 
+# 分类在 App 侧的出现时延（2026-12-03 研究确证，
+# goals/qianji-bookkeeping-integration/hidden_files/RESEARCH-category-sync.md）：
+# App 分类只存本地库，全量拉 /category/listv2 更新，但非强制刷新有本地
+# 30 分钟节流；账单页下拉刷新不碰分类。建分类后已登录设备最迟约 30 分钟
+# 后打开记账页时才自动出现，立即看需去分类管理页下拉刷新或重新登录。
+CATEGORY_SYNC_NOTE = ("App 里最迟约 30 分钟后打开记账页时自动出现；"
+                      "立即看可在分类管理页下拉刷新或重新登录")
+
 PROFILE = {
     "pkg": "com.mutangtech.qianji",
     "vs": "1207",
@@ -58,6 +66,133 @@ EC_MESSAGES = {
     9002: "钱迹拒绝了请求参数（ec=9002），当前操作未完成",
     5: "钱迹接口不存在或已变更（ec=5）",
 }
+
+# ---------- 普通用户 vs 会员：权限边界（单一事实源） ----------
+# Pai 2026-12-04 指示：把权限边界落到工具里——普通用户的越权操作在
+# 前端（client 层）发出任何业务请求之前就拦掉；服务端 8888/9002 的
+# 翻译只作兜底（档位识别不了或服务端规则变化时）。README 与接口文档
+# 的同名表格与本表保持一致，改口径先改这里。
+# 证据分级：实证 = Pai 在 App 亲验或本工具在测试账号实测；官方清单 =
+# Pai 提供的官方会员页截图所列会员功能；未验 = 无会员账号、未实测。
+FREE_TAG_LIMIT = 6  # 普通用户标签总数上限（实证）
+
+ENTITLEMENTS = [
+    {"feature": "标签总数", "free": f"上限 {FREE_TAG_LIMIT} 个",
+     "member": "未验",
+     "evidence": "实证：Pai App 亲验 + 2026-12-03 探针堆到 7 个后 App 标签页空白",
+     "enforcement": "create_tag 提交前计数拦截（普通用户口径）"},
+    {"feature": "每笔账单标签数", "free": "限 1 个", "member": "未验",
+     "evidence": "实证：Pai App 亲验 + 服务端行为吻合（2 个以上整段 extra 被丢弃、改账清原标签）",
+     "enforcement": "新建/改账/批量改账提交前拦截（普通用户口径）"},
+    {"feature": "预算", "free": "不可用（服务端回 8888）", "member": "可用",
+     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）",
+     "enforcement": "budget_list 前端拦截；服务端 8888 翻译兜底"},
+    {"feature": "多账本（创建/隐藏/排序）", "free": "不可用（创建回 8888）",
+     "member": "可用",
+     "evidence": "官方清单 + 服务端实测（book/submit 回 8888「请升级会员」）",
+     "enforcement": "set_book_hidden / reorder_books 前端拦截（创建账本工具未提供）"},
+    {"feature": "共享账本（成员/邀请码）", "free": "不可用", "member": "可用",
+     "evidence": "官方清单",
+     "enforcement": "book_members / book_invite_code 前端拦截"},
+    {"feature": "周期记账", "free": "不可用", "member": "可用",
+     "evidence": "官方清单",
+     "enforcement": "toggle/delete/reset_repeat 前端拦截（创建工具未提供）"},
+    {"feature": "分期管理", "free": "不可用", "member": "可用",
+     "evidence": "官方清单",
+     "enforcement": "delete/prepay_installment 前端拦截（创建工具未提供）"},
+    {"feature": "存钱计划（写入）", "free": "写端点整族回 9002（校验前拦截）",
+     "member": "未验（疑会员，官方清单未列）",
+     "evidence": "服务端实测 9002；是否会员门槛未坐实",
+     "enforcement": "saving_deposit / cancel_deposit / delete 前端拦截（疑似口径）"},
+    {"feature": "资产负债表 & 资产趋势", "free": "不可用", "member": "可用",
+     "evidence": "官方清单", "enforcement": "工具未提供该功能"},
+    {"feature": "账单图片", "free": "不可用", "member": "可用",
+     "evidence": "官方清单", "enforcement": "工具不处理图片字段"},
+    {"feature": "高级导出", "free": "不可用", "member": "可用",
+     "evidence": "官方清单", "enforcement": "工具未提供该功能（本地 CSV 导出为本地功能、不受限）"},
+]
+
+# 已知会员门控端点（路径 → 功能名），供 call() 的服务端码翻译兜底用。
+MEMBER_GATED_PATHS = {
+    "/book/submit": "多账本（创建账本）",
+    "/book/visible": "多账本（账本隐藏/显示）",
+    "/book/reorder": "多账本（账本排序）",
+    "/book/members": "共享账本（成员列表）",
+    "/book/invitecode": "共享账本（邀请码）",
+    "/budget/submitv2": "预算",
+    "/budget/submit": "预算",
+    "/budget/list": "预算",
+    "/saving/submit": "存钱计划",
+    "/saving/deposit": "存钱计划",
+    "/saving/canceldeposit": "存钱计划",
+    "/saving/delete": "存钱计划",
+    "/saving/reorder": "存钱计划",
+    "/repeat_task/submit": "周期记账",
+    "/repeat_task/toggle": "周期记账",
+    "/repeat_task/delete": "周期记账",
+    "/repeat_task/resetcount": "周期记账",
+    "/installment/submit": "分期管理",
+    "/installment/delete": "分期管理",
+    "/installment/prepay": "分期管理",
+}
+
+# 存钱写家族：9002 是在参数校验之前的账号级拦截（整族一致）。
+_SAVING_WRITE_PATHS = {p for p in MEMBER_GATED_PATHS if p.startswith("/saving/")}
+
+
+def membership_from_userinfo(user, now_ts=None):
+    """由 /client/init 的 userinfo.vip* 字段判定账号档位。
+
+    实测确证（2026-12-04，测试账号原始字段）：userinfo 带 viptype /
+    vipstart / vipend，普通账号三者均为 "-1"。判定：viptype 缺失 →
+    unknown（工具按普通用户保守口径执行）；viptype 为 -1/0 → free；
+    viptype 为其他值且 vipend 未过期（或无到期值）→ member；
+    vipend 已过期 → free。vip* 的类型枚举官方未公开，不臆造具体数值含义。
+    """
+    user = user or {}
+    base = {"viptype": user.get("viptype"), "vipstart": user.get("vipstart"),
+            "vipend": user.get("vipend")}
+    viptype = user.get("viptype")
+    if viptype is None or str(viptype) == "":
+        return dict(base, tier="unknown",
+                    basis="userinfo 无 viptype 字段，无法从接口判定档位")
+    if str(viptype) in ("-1", "0"):
+        return dict(base, tier="free", basis="viptype=-1/0（普通账号实测形态）")
+    vipend = user.get("vipend")
+    if vipend is not None and str(vipend) not in ("", "-1", "0"):
+        try:
+            end = int(str(vipend))
+        except ValueError:
+            return dict(base, tier="unknown", basis="vipend 格式未知，无法判定档位")
+        now = int(now_ts if now_ts is not None else time.time())
+        if end <= now:
+            return dict(base, tier="free", basis="vipend 已过期，按普通用户处理")
+    return dict(base, tier="member", basis="viptype 为会员类型且未见过期")
+
+
+def _membership_error_message(path, ec, upstream_msg):
+    """服务端码翻译（兜底层）：把会员门槛的拒绝翻成明确提示。
+
+    不属于会员门槛时返回 None、保持原有报错。8888 三义（登录失败 /
+    版本过低 / 会员门槛）靠 em 文案与路径区分：文案含版本字样时绝不
+    翻译；9002 是通用参数/状态拒绝码，只对存钱写家族（账号级、校验前
+    拦截）按疑似会员门槛翻译，其余 9002（如资产 statend 的状态要求）
+    保持原样。前端拦截（_require_member 等）才是主防线，本翻译只在
+    档位识别不了、或服务端规则变化、或工具未设前端拦截的端点上兜底。
+    """
+    if "版本" in upstream_msg or "太旧" in upstream_msg:
+        return None
+    feature = MEMBER_GATED_PATHS.get(path)
+    if ec == 8888 and (feature or "会员" in upstream_msg or "升级" in upstream_msg):
+        name = feature or "该功能"
+        detail = upstream_msg or "服务端要求升级会员"
+        return (f"「{name}」是会员功能，当前账号未开通会员，服务端已拒绝："
+                f"{detail}（ec=8888）")
+    if ec == 9002 and path in _SAVING_WRITE_PATHS:
+        return ("「存钱计划」写入被服务端拒绝（ec=9002）：该拦截发生在参数"
+                "校验之前、存钱写家族整族一致，疑为会员门槛（官方会员清单"
+                "未列存钱计划、未坐实）；当前账号无法写入存钱计划")
+    return None
 
 
 def md5(s: str) -> str:
@@ -159,6 +294,8 @@ class QianjiClient:
         self._fetcher = fetcher  # 可注入的假传输层（测试用）：fn(url, headers, body_str) -> text
         self._now_ms = now_ms or (lambda: int(time.time() * 1000))
         self._last_ms = {}
+        self._tagon_on = False  # 标签开关已确认开启后缓存，避免反复拉 init
+        self._membership = None  # 账号档位判定结果缓存（见 account_membership）
 
     # ---------- 传输层 ----------
     def _http_post(self, url, headers, body_str):
@@ -193,6 +330,9 @@ class QianjiClient:
         ec = int(data["ec"])
         if ec != 200:
             upstream_msg = em_message(data)
+            member_msg = _membership_error_message(path, ec, upstream_msg)
+            if member_msg is not None:
+                raise QianjiError("MEMBERSHIP", member_msg)
             msg = upstream_msg or EC_MESSAGES.get(ec, f"钱迹返回业务错误（ec={ec}）")
             raise QianjiError(f"QIANJI_{ec}", msg)
         return data.get("data")
@@ -434,9 +574,11 @@ class QianjiClient:
 
     # ---------- 写入：新建账单（单笔/批量/外币） ----------
     def _prepare_bill(self, bookid, cateid, money, bill_type=0, remark="",
-                      when=None, currency=None, base_money=None):
+                      when=None, currency=None, base_money=None, tags=None):
         """校验并组装一笔账单的提交规格；外币时 money 为原币金额，
-        规格里的 amount 为换算后的本位币金额，curr 记录原币信息。"""
+        规格里的 amount 为换算后的本位币金额，curr 记录原币信息。
+        tags 为标签 ID 列表（字符串数组，2026-12-03 第七轮实测：新建项
+        extra 写 {"tags": [...]} 即落库）。"""
         from decimal import Decimal, InvalidOperation
 
         try:
@@ -466,11 +608,17 @@ class QianjiClient:
                 stored = bv
             elif base_money is not None:
                 raise QianjiError("CURRENCY", "本位币账单不需要 base_money")
+        tag_ids = None
+        if tags is not None:
+            if not isinstance(tags, (list, tuple)):
+                raise QianjiError("PARAM", "tags 须为标签 ID 列表")
+            tag_ids = [str(t) for t in tags]
+            self._check_tag_count(tag_ids)
         return {
             "bookid": str(bookid), "cateid": str(cateid), "amount": stored,
             "bill_type": bill_type, "remark": remark or "",
             "ts": int(when) if when is not None else int(time.time()),
-            "curr": curr,
+            "curr": curr, "tags": tag_ids,
         }
 
     def _bill_json(self, spec, bill_id, now):
@@ -502,14 +650,18 @@ class QianjiClient:
                 parts.append(f"{json.dumps(key)}:{json.dumps(str(value), ensure_ascii=False)}")
             else:
                 parts.append(f"{json.dumps(key)}:[]")
-        if spec.get("curr"):
-            curr = spec["curr"]
-            curr_json = (
-                '{"ss":%s,"sv":%s,"bs":%s,"bv":%s}' % (
-                    json.dumps(curr["ss"]), format(curr["sv"], "f"),
-                    json.dumps(curr["bs"]), format(curr["bv"], "f")))
-            parts.append(
-                '"extra":{"flag":0,"tags":[],"transfee":0,"curr":' + curr_json + "}")
+        if spec.get("curr") or spec.get("tags") is not None:
+            curr = spec.get("curr")
+            extra = ('"extra":{"flag":0,"tags":'
+                     + json.dumps(spec.get("tags") or [], ensure_ascii=False)
+                     + ',"transfee":0')
+            if curr:
+                curr_json = (
+                    '{"ss":%s,"sv":%s,"bs":%s,"bv":%s}' % (
+                        json.dumps(curr["ss"]), format(curr["sv"], "f"),
+                        json.dumps(curr["bs"]), format(curr["bv"], "f")))
+                extra += ',"curr":' + curr_json
+            parts.append(extra + "}")
         return "{" + ",".join(parts) + "}"
 
     def _submit_bills(self, specs, verify=True):
@@ -576,19 +728,49 @@ class QianjiClient:
                         Decimal(str(got.get("sv", "0"))) != spec["curr"]["sv"] or \
                         Decimal(str(got.get("bv", "0"))) != spec["curr"]["bv"]:
                     raise QianjiError("WRITE_UNCONFIRMED", "回拉到的外币信息与写入不一致")
+            if spec.get("tags") is not None:
+                got_tags = [str(t) for t in ((b.get("extra") or {}).get("tags") or [])]
+                if got_tags != [str(t) for t in spec["tags"]]:
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的标签与写入不一致")
             row["verified"] = True
+            if spec.get("tags") is not None:
+                row["tags"] = list(spec["tags"])
         return created
 
+    def _check_tag_count(self, tag_ids):
+        """权限边界：普通用户每笔账单只能挂 1 个标签（Pai App 实证，
+        与服务端行为吻合）：extra.tags 传 2 个以上时服务端会丢弃整段
+        extra——新建账单丢标签、改账还会连带清掉账单原有的标签与
+        flag（2026-12-03 实测，25+ 种编码变体一致）。这是免费档的
+        产品规则、不是服务端 bug；普通用户口径下在提交前直接拒绝，
+        绝不让这种提交落到服务端。会员档位下放行提交（会员可否多
+        标签未验），仍保留回拉核验、不一致照常报错。"""
+        if len(tag_ids) <= 1:
+            return
+        if self.account_membership()["tier"] == "member":
+            return
+        raise QianjiError(
+            "UNSUPPORTED",
+            "普通用户每笔账单只能挂 1 个标签（会员可否多标签未验）："
+            "传 2 个以上标签时服务端会丢弃整段附加信息（改账还会清掉"
+            "原有标签），已在提交前拦截",
+        )
+
     def create_bill(self, bookid, cateid, money, bill_type=0, remark="",
-                    when=None, verify=True, currency=None, base_money=None):
+                    when=None, verify=True, currency=None, base_money=None,
+                    tags=None):
         """新建一笔普通账单（支出 0 / 收入 1 / 待报销 5）。
 
         currency 给出原币币种时 money 为原币金额：按币种表汇率换算成本位币
         存储，extra.curr 记录原币；base_money 可显式指定实际本位币金额
-        （如银行卡实际结算额），覆盖汇率换算。成功标准同 _submit_bills。
+        （如银行卡实际结算额），覆盖汇率换算。tags 为标签 ID 列表，写进
+        extra.tags 并回拉核验；给出 tags 时会先自动开启账号标签开关
+        （tagon，见 _ensure_tag_enabled）。成功标准同 _submit_bills。
         """
         spec = self._prepare_bill(bookid, cateid, money, bill_type, remark,
-                                  when, currency, base_money)
+                                  when, currency, base_money, tags=tags)
+        if tags is not None:
+            self._ensure_tag_enabled()
         return self._submit_bills([spec], verify=verify)[0]
 
     def create_bills(self, bill_kwargs_list):
@@ -597,6 +779,8 @@ class QianjiClient:
         specs = [self._prepare_bill(**kw) for kw in bill_kwargs_list]
         if not specs:
             raise QianjiError("PARAM", "批量记账至少需要一笔")
+        if any(kw.get("tags") is not None for kw in bill_kwargs_list):
+            self._ensure_tag_enabled()
         return self._submit_bills(specs, verify=True)
 
     # ---------- 写入：转账与信用卡还款 ----------
@@ -705,7 +889,7 @@ class QianjiClient:
         "type", "money", "status", "createtime", "updatetime", "platform",
         "billid",
     }
-    _KNOWN_BILL_KEYS = _NUMERIC_KEYS | {"userid", "remark", "images", "extra"}
+    _KNOWN_BILL_KEYS = _NUMERIC_KEYS | {"userid", "remark", "images", "extra", "tags"}
 
     @classmethod
     def _encode_bill(cls, bill):
@@ -722,15 +906,21 @@ class QianjiClient:
 
     @staticmethod
     def _encode_extra(extra):
-        """只支持最朴素的 extra（flag/transfee/空 tags）；复杂结构直接拒绝编辑。"""
+        """extra 只支持 flag/tags/transfee 三键；带外币/优惠等复杂结构直接拒绝编辑。
+
+        标签口径（2026-12-03 第七轮实测确证）：tags 为 tagId 字符串数组，
+        原样编码进 extra.tags。"""
         if not isinstance(extra, dict):
             raise QianjiError("WRITE_SCENARIO", "账单 extra 结构异常，暂不支持编辑")
         if set(extra) - {"flag", "tags", "transfee"}:
             raise QianjiError("WRITE_SCENARIO", "账单带外币/优惠等复杂附加信息，暂不支持编辑")
-        if extra.get("tags"):
-            raise QianjiError("WRITE_SCENARIO", "带标签的账单暂不支持编辑（标签编码口径未验证）")
-        return '{"flag":%s,"tags":[],"transfee":%s}' % (
-            extra.get("flag", 0), extra.get("transfee", 0))
+        tags = extra.get("tags") or []
+        if not isinstance(tags, list):
+            raise QianjiError("WRITE_SCENARIO", "账单 extra.tags 结构异常，暂不支持编辑")
+        return '{"flag":%s,"tags":%s,"transfee":%s}' % (
+            extra.get("flag", 0),
+            json.dumps([str(t) for t in tags], ensure_ascii=False),
+            extra.get("transfee", 0))
 
     @staticmethod
     def _bill_has_relations(raw):
@@ -799,11 +989,16 @@ class QianjiClient:
         return summary
 
     def update_bill(self, bill_id, money=None, cateid=None, bill_type=None,
-                    remark=None, when=None):
+                    remark=None, when=None, tags=None, flag=None):
         """修改一笔普通账单：以原始账单为底回填全量字段，只覆盖要改的项。
 
-        护栏（与参考实现一致）：带资产关联/图片/外币/标签/未知字段，或已关联
+        护栏（与参考实现一致）：带资产关联/图片/外币/未知字段，或已关联
         退款报销的账单拒绝编辑；改收支类型时必须同时给新分类。
+
+        标签铁律（2026-12-03 第七轮 2 正 4 负对照实测）：changelist 更新项
+        须顶层 "tags" 与 extra.tags 同时出现，extra 才会落库，最终存值取
+        extra.tags；tags=[] 可清空标签。flag 为位掩码（1=不计收支、2=不计
+        预算，可叠加），以字符串存进 extra.flag。未传 tags/flag 时原值保留。
         """
         from decimal import Decimal, InvalidOperation
 
@@ -846,6 +1041,18 @@ class QianjiClient:
             updated["remark"] = remark
         if when is not None:
             updated["time"] = str(int(when))
+        # 标签/flag：extra 与顶层 tags 必须同时出现，extra 才会落库。
+        new_extra = dict(updated.get("extra") or {})
+        if tags is not None:
+            if not isinstance(tags, (list, tuple)):
+                raise QianjiError("PARAM", "tags 须为标签 ID 列表")
+            self._check_tag_count([str(t) for t in tags])
+            self._ensure_tag_enabled()
+            new_extra["tags"] = [str(t) for t in tags]
+        if flag is not None:
+            new_extra["flag"] = str(int(flag))
+        updated["extra"] = new_extra
+        updated["tags"] = list(new_extra.get("tags") or [])
         updated["updatetime"] = str(int(time.time()))
         # status=2 是「本地已变更待同步」标记：回拉到的账单 status=1，
         # 原样回填会被服务端当作无变更跳过（change_total=1 但 update_ids 为空，
@@ -865,6 +1072,13 @@ class QianjiClient:
                     raise QianjiError("WRITE_UNCONFIRMED", "回拉到的类型与修改不一致")
                 if remark is not None and b["remark"] != remark:
                     raise QianjiError("WRITE_UNCONFIRMED", "回拉到的备注与修改不一致")
+                if tags is not None:
+                    got_tags = [str(t) for t in ((b.get("extra") or {}).get("tags") or [])]
+                    if got_tags != [str(t) for t in tags]:
+                        raise QianjiError("WRITE_UNCONFIRMED", "回拉到的标签与修改不一致")
+                if flag is not None:
+                    if str((b.get("extra") or {}).get("flag")) != str(int(flag)):
+                        raise QianjiError("WRITE_UNCONFIRMED", "回拉到的 flag 与修改不一致")
                 return {
                     "id": bill_id, "bookid": str(raw.get("bookid")),
                     "money": b["money"], "cateid": b["cateid"], "type": b["type"],
@@ -924,14 +1138,25 @@ class QianjiClient:
     def _num(amount):
         return int(amount) if amount == amount.to_integral_value() else float(amount)
 
+    # 信用卡资产类型表自带图标/颜色（2026-12-03 第七轮 APK 类型表实测）
+    _CREDIT_STYLE = {
+        "icon": "http://res3.qianjiapp.com/assetv2/asset_icon_credit.png",
+        "color": "56B5F0",
+    }
+
     def submit_asset(self, name=None, money=None, asset_type=1, currency=None,
-                     icon=None, color=None, remark=None, asset_id=None):
+                     icon=None, color=None, remark=None, asset_id=None,
+                     credit=None):
         """创建或编辑资产（/asset/submit，v = 资产 JSON）。
 
         实测口径（2026-12-03 测试账号）：icon/color 必填非空（缺失回字段级
         校验错误）；服务端分配短 ID、自动写 extra.initmoney=初始金额；带
         已有 id 再 submit 即编辑（name/money 可改，initmoney 不变）。
         成功标准：回拉 /asset/list 查到该资产且名称、金额一致。
+
+        信用卡（asset_type=2，stype=21）：credit 信息的线上键名是 `credit`
+        （第七轮实测确证），描述性键 {"statedate", "paydate", "statein",
+        "limit"} 原样落库；混淆键 a–h 只过存在性校验、值全取默认，不可用。
         """
         from decimal import Decimal
 
@@ -966,6 +1191,8 @@ class QianjiClient:
                 obj["color"] = color
             if remark is not None:
                 obj["remark"] = remark
+            if credit is not None:
+                obj["credit"] = self._validate_credit(credit)
             want_name = obj["name"]
             want_money = Decimal(str(obj["money"]))
         else:
@@ -974,13 +1201,25 @@ class QianjiClient:
             if money is None:
                 raise QianjiError("PARAM", "新建资产需要金额（初始余额）")
             amount = self._asset_money(money)
+            is_credit = int(asset_type) == 2
             obj = {
-                "name": name, "type": int(asset_type), "stype": 0,
+                "name": name, "type": int(asset_type),
+                "stype": 21 if is_credit else 0,
                 "money": self._num(amount), "currency": currency or "CNY",
-                "status": 0, "incount": 1, "icon": icon or "cash",
-                "color": color or "#3B82F6", "remark": remark or "",
+                "status": 0, "incount": 1,
+                "icon": icon or (self._CREDIT_STYLE["icon"] if is_credit else "cash"),
+                "color": color or (self._CREDIT_STYLE["color"] if is_credit else "#3B82F6"),
+                "remark": remark or "",
                 "sort": 0, "groupid": -1,
             }
+            if is_credit:
+                if credit is None:
+                    raise QianjiError(
+                        "PARAM",
+                        "信用卡资产需要 credit 信息（账单日 statedate / 还款日 paydate / "
+                        "免息期 statein / 额度 limit），请用 create_credit_asset",
+                    )
+                obj["credit"] = self._validate_credit(credit)
             want_name, want_money = name, amount
         data = self.call("/asset/submit", {"v": json.dumps(obj, ensure_ascii=False)})
         stored = data.get("asset") if isinstance(data, dict) else None
@@ -996,6 +1235,82 @@ class QianjiClient:
                 row["verified"] = True
                 return row
         raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该资产")
+
+    @staticmethod
+    def _validate_credit(credit):
+        """校验信用卡信息描述性键（第七轮实测口径）。"""
+        if not isinstance(credit, dict):
+            raise QianjiError("PARAM", "credit 须为对象")
+        if set(credit) - {"statedate", "paydate", "statein", "limit"}:
+            raise QianjiError("PARAM", "credit 只支持 statedate/paydate/statein/limit")
+        out = {}
+        for key in ("statedate", "statein"):
+            if key in credit:
+                try:
+                    out[key] = int(credit[key])
+                except (TypeError, ValueError):
+                    raise QianjiError("PARAM", f"credit.{key} 须为整数")
+        if "paydate" in credit:
+            out["paydate"] = credit["paydate"]
+        if "limit" in credit:
+            try:
+                out["limit"] = float(credit["limit"])
+            except (TypeError, ValueError):
+                raise QianjiError("PARAM", "credit.limit 须为数字")
+        return out
+
+    @staticmethod
+    def _parse_credit(raw):
+        """回拉的 credit 可能是对象或 JSON 字符串，统一解析为 dict。"""
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip().startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
+    def create_credit_asset(self, name, money, statedate, paydate, statein,
+                            limit, currency="CNY"):
+        """新建信用卡资产（type=2/stype=21；第七轮实测确证口径）。
+
+        credit 描述性键原样落库：statedate 账单日（int）、paydate 还款日、
+        statein 免息期天数（int）、limit 额度。成功标准：回拉资产的 credit
+        各键与提交一致。
+        """
+        credit = {
+            "statedate": statedate, "paydate": paydate,
+            "statein": statein, "limit": limit,
+        }
+        created = self.submit_asset(
+            name=name, money=money, asset_type=2, currency=currency,
+            credit=credit,
+        )
+        # /asset/info 回拉 credit 字段核验（list 行未必带 credit）
+        info = self.asset_info(created["id"])
+        got = self._parse_credit(info.get("credit") if isinstance(info, dict)
+                                 else created.get("credit"))
+        want = self._validate_credit(credit)
+        from decimal import Decimal, InvalidOperation
+
+        def _same(a, b):
+            # 服务端会把 10000.0 回成 10000（或 "10000"）：数值字段按
+            # Decimal 比，格式不同但数值相等不算不一致（v0.8.0 实测修复）。
+            try:
+                return Decimal(str(a)) == Decimal(str(b))
+            except (InvalidOperation, ValueError, TypeError):
+                return str(a) == str(b)
+
+        for key, value in want.items():
+            if not _same(got.get(key), value):
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED",
+                    f"信用卡信息回拉不一致：{key} 提交 {value}、回拉 {got.get(key)}",
+                )
+        created["credit_parsed"] = got
+        return created
 
     # 借贷类型表自带图标/颜色（APK 4.5.6 资产类型表实测；缺失或自造会被
     # 服务端字段级拒绝，如 icon is required）
@@ -1128,6 +1443,39 @@ class QianjiClient:
                 return cat
         return None
 
+    def list_categories(self, bookid="-1"):
+        """全量分类目录（公开）：/category/listv2 含子分类展开，按账本过滤。
+
+        不能用 sync_pull_all 的 categories 代替：同步只带与账单相关/增量
+        的分类子集（2026-12-03 测试账号实测：全量 39 个、sync 只回 5 个，
+        刚建好还没记过账的子分类「早餐」不在 sync 里，列表命令因此漏显）。
+        过滤口径与既有列表命令一致：保留 bookid 等于目标账本或 "-1"
+        （全局）的分类；bookid=None 表示不过滤（全部账本）。
+        返回顺序为目录树序：父分类后紧跟其子分类（listv2 的 walk 序）。
+        """
+        cats = []
+        for raw in self._all_categories():
+            cat = normalize_category(raw)
+            cat.pop("sublist", None)
+            cats.append(cat)
+        if bookid is None:
+            return cats
+        want = str(bookid)
+        return [c for c in cats if str(c.get("bookid")) in (want, "-1")]
+
+    def _merged_categories(self, sync_categories):
+        """sync 分类 ∪ 全量目录（同 id 以全量为准）：分类名/层级解析专用。
+
+        sync 只带子集，挂在新子分类下的账单在 sync 里查不到分类名；
+        全量目录兜底，sync 里独有的（目录已删但旧账单仍引用）也保留。
+        """
+        merged = {}
+        for c in sync_categories or []:
+            merged[str(c.get("id"))] = c
+        for c in self.list_categories(bookid=None):
+            merged[str(c.get("id"))] = c
+        return list(merged.values())
+
     def create_category(self, name, cate_type=0, bookid="-1", icon=None,
                         parent_id=None):
         """新建分类（/category/submitv2；2026-12-03 官方 4.5.6 APK 逆向 +
@@ -1209,7 +1557,8 @@ class QianjiClient:
         filter_id = None if str(bookid) == "-1" else str(bookid)
         try:
             rows = search_bills_local(
-                pulled["bills"], pulled["categories"], keyword,
+                pulled["bills"], self._merged_categories(pulled["categories"]),
+                keyword,
                 bookid=filter_id, date_from=date_from, date_to=date_to)
         except ValueError as exc:
             raise QianjiError("PARAM", str(exc))
@@ -1230,7 +1579,7 @@ class QianjiClient:
             if date_to and d > date_to:
                 continue
             rows.append(b)
-        return {"csv": bills_to_csv(rows, pulled["categories"]),
+        return {"csv": bills_to_csv(rows, self._merged_categories(pulled["categories"])),
                 "count": len(rows)}
 
     def find_duplicate_bills(self, bookid="-1"):
@@ -1368,10 +1717,54 @@ class QianjiClient:
         """分类图标库（/category/iconlist，只读）。"""
         return self.call("/category/iconlist", {})
 
-    def reorder_categories(self, ordered_ids):
-        """分类排序（/category/reorder3 {v}）：v 为排序后的分类对象口径未明，
-        本轮只记录契约、不实现（见 README 已知限制）。"""
-        raise QianjiError("UNSUPPORTED", "分类排序载荷未确证，本轮未实现")
+    def reorder_categories(self, ordered_groups):
+        """分类排序（/category/reorder3 {v}；2026-12-03 第七轮 APK 调用方
+        逆向 + 测试账号实测确证）。
+
+        ordered_groups 为数字嵌套数组：[[顶层分类 id…], [父 1 的子分类 id…],
+        …]，服务端按每组下标重写 sort。成功标准：回拉 listv2 后，每组内
+        sort 沿给定顺序严格递增，且扁平展开顺序中该组相对顺序一致。
+        """
+        groups = []
+        for g in ordered_groups or []:
+            if not isinstance(g, (list, tuple)) or not g:
+                raise QianjiError("PARAM", "每组排序至少需要一个分类 ID")
+            groups.append([int(x) for x in g])
+        if not groups or len(groups[0]) < 2:
+            raise QianjiError("PARAM", "分类排序至少需要两个顶层分类")
+        known = {c["id"] for c in self._all_categories()}
+        missing = [str(i) for g in groups for i in g if str(i) not in known]
+        if missing:
+            raise QianjiError("CATEGORY", f"分类不存在：{missing}")
+        self.call("/category/reorder3", {"v": json.dumps(groups)})
+        data = self.call("/category/listv2", {})
+
+        def walk(items):
+            for item in items or []:
+                yield item
+                yield from walk(item.get("sublist"))
+
+        rows = list(walk(require_list(data, "list")))
+        by_id = {str(r.get("id")): r for r in rows}
+        flat = [str(r.get("id")) for r in rows]
+        for g in groups:
+            ids = [str(i) for i in g]
+            sorts = []
+            for cid in ids:
+                row = by_id.get(cid)
+                if row is None:
+                    raise QianjiError("WRITE_UNCONFIRMED", f"排序后回拉不到分类 {cid}")
+                try:
+                    sorts.append(float(row.get("sort")))
+                except (TypeError, ValueError):
+                    sorts.append(None)
+            if any(s is None for s in sorts) or not all(
+                    sorts[k] < sorts[k + 1] for k in range(len(sorts) - 1)):
+                raise QianjiError("WRITE_UNCONFIRMED", "分类排序已提交，但回拉 sort 未按给定顺序重写")
+            pos = [flat.index(cid) for cid in ids]
+            if pos != sorted(pos):
+                raise QianjiError("WRITE_UNCONFIRMED", "分类排序已提交，但回拉顺序未确认到位")
+        return {"groups": groups, "verified": True}
 
     # ---------- 资产进阶：删除前检查 / 详情 / 排序 / 类型表 / 银行列表 ----------
     def asset_delete_check(self, asset_id):
@@ -1421,6 +1814,7 @@ class QianjiClient:
         ids = [str(x) for x in ordered_ids]
         if len(ids) < 2:
             raise QianjiError("PARAM", "排序至少需要两个标签组")
+        self._ensure_tag_enabled()
         self.call("/tag/reordergroup", {"v": json.dumps(ids)})
         returned = [str(g.get("id")) for g in self.list_tags()
                     if str(g.get("id")) in set(ids)]
@@ -1433,6 +1827,7 @@ class QianjiClient:
         ids = [str(x) for x in ordered_ids]
         if len(ids) < 2:
             raise QianjiError("PARAM", "排序至少需要两个标签")
+        self._ensure_tag_enabled()
         self.call("/tag/reordertag", {"v": json.dumps(ids)})
         found_order = []
         for group in self.list_tags():
@@ -1452,6 +1847,7 @@ class QianjiClient:
 
     def set_book_hidden(self, bookid, hidden):
         """隐藏/显示账本（/book/visible 是开关；先查状态、已是目标态不重复触发）。"""
+        self._require_member("多账本")
         all_books, visible = self._book_hidden_map()
         if str(bookid) not in all_books:
             raise QianjiError("BOOK_NOT_FOUND", "账本不存在")
@@ -1467,6 +1863,7 @@ class QianjiClient:
 
     def reorder_books(self, ordered_ids):
         """账本排序（/book/reorder {v = JSON 数组}）；回拉顺序核验。"""
+        self._require_member("多账本")
         ids = [str(x) for x in ordered_ids]
         if len(ids) < 2:
             raise QianjiError("PARAM", "排序至少需要两个账本")
@@ -1478,7 +1875,11 @@ class QianjiClient:
         return {"ids": ids, "verified": True}
 
     def book_members(self, bookid):
-        """共享账本成员列表（/book/members {bookid}，只读）。"""
+        """共享账本成员列表（/book/members {bookid}，只读）。
+
+        共享账本是会员功能：普通用户口径下前端直接拦截、不发请求。
+        """
+        self._require_member("共享账本")
         data = self.call("/book/members", {"bookid": str(bookid)})
         if isinstance(data, dict):
             rows = data.get("list") or data.get("members") or []
@@ -1486,7 +1887,11 @@ class QianjiClient:
         return data
 
     def book_invite_code(self, bookid):
-        """生成/获取共享账本邀请码（/book/invitecode {bookid}）。"""
+        """生成/获取共享账本邀请码（/book/invitecode {bookid}）。
+
+        共享账本是会员功能：普通用户口径下前端直接拦截、不发请求。
+        """
+        self._require_member("共享账本")
         return self.call("/book/invitecode", {"bookid": str(bookid)})
 
     def book_info_by_code(self, code):
@@ -1507,6 +1912,7 @@ class QianjiClient:
     def saving_deposit(self, plan_id, amount, remark="", when=None):
         """向存钱计划存入一笔（/saving/deposit {did, amount, remark, time}）。
         成功标准：提交后计划仍在列表中，并返回上游的存入结果。"""
+        self._require_member("存钱计划", suspected=True)
         amount = self._validate_money(amount)
         if self._find_saving_plan(plan_id) is None:
             raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在（需先在 App 里创建）")
@@ -1521,11 +1927,13 @@ class QianjiClient:
 
     def saving_cancel_deposit(self, deposit_id):
         """取消一笔存入（/saving/canceldeposit {did = 存入记录 ID}）。"""
+        self._require_member("存钱计划", suspected=True)
         data = self.call("/saving/canceldeposit", {"did": str(deposit_id)})
         return {"deposit_id": str(deposit_id), "result": data, "verified": True}
 
     def delete_saving_plan(self, plan_id, delete_bills=False):
         """删除存钱计划（/saving/delete {did, deleteBills}）。回拉确认消失。"""
+        self._require_member("存钱计划", suspected=True)
         if self._find_saving_plan(plan_id) is None:
             raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在")
         self.call("/saving/delete", {
@@ -1543,6 +1951,7 @@ class QianjiClient:
 
     def toggle_repeat_task(self, task_id):
         """开关周期记账任务（/repeat_task/toggle {did}，开关型端点）。"""
+        self._require_member("周期记账")
         before = self._find_repeat_task(task_id)
         if before is None:
             raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在（需先在 App 里创建）")
@@ -1555,6 +1964,7 @@ class QianjiClient:
 
     def delete_repeat_task(self, task_id):
         """删除周期记账任务（/repeat_task/delete {did}）。回拉确认消失。"""
+        self._require_member("周期记账")
         if self._find_repeat_task(task_id) is None:
             raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在")
         self.call("/repeat_task/delete", {"did": str(task_id)})
@@ -1564,6 +1974,7 @@ class QianjiClient:
 
     def reset_repeat_count(self, task_id):
         """重置周期任务计数（/repeat_task/resetcount {did}）。"""
+        self._require_member("周期记账")
         if self._find_repeat_task(task_id) is None:
             raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在")
         data = self.call("/repeat_task/resetcount", {"did": str(task_id)})
@@ -1582,6 +1993,7 @@ class QianjiClient:
 
     def delete_installment(self, plan_id):
         """删除分期计划（/installment/delete {did}）。回拉确认消失。"""
+        self._require_member("分期管理")
         if self._find_installment(plan_id) is None:
             raise QianjiError("INSTALLMENT_NOT_FOUND", "分期计划不存在")
         self.call("/installment/delete", {"did": str(plan_id)})
@@ -1595,19 +2007,131 @@ class QianjiClient:
         仍可查；字段口径未确证前不做更强的字段级断言。"""
         if not isinstance(payload, dict) or not payload:
             raise QianjiError("PARAM", "提前还款需要 payload 对象")
+        self._require_member("分期管理")
         data = self.call("/installment/prepay", {
             "v": json.dumps(payload, ensure_ascii=False)})
         return {"result": data, "verified": True}
 
     # ---------- 只读调研：usercard / 第三方导入 / 账号 ----------
     def list_user_cards(self):
-        """用户卡片列表（/usercard/listv2，只读）。卡片模型（证件/会员卡）
-        的提交 JSON 字段未确证，本轮只提供只读列表。"""
+        """用户卡片列表（/usercard/listv2）。卡包：银行卡/存折/债券/信用卡
+        的卡号整理器（非资产），2026-12-03 第七轮定性并实测。"""
         data = self.call("/usercard/listv2", {})
         if isinstance(data, dict):
             rows = data.get("list")
             return rows if isinstance(rows, list) else data
         return data
+
+    # 卡包类型（第七轮常量）：0 普通 / 1 信用卡 / 2 存折 / 3 债券 / 4 其他
+    CARD_TYPES = {"normal": 0, "credit": 1, "bankbook": 2, "bond": 3, "other": 4}
+
+    def _find_user_card(self, card_id):
+        for row in self.list_user_cards():
+            if str(row.get("id")) == str(card_id):
+                return row
+        return None
+
+    @staticmethod
+    def _card_digits(cardno):
+        return "".join(ch for ch in str(cardno or "") if ch.isdigit())
+
+    def create_user_card(self, cardno, card_type=0, bank="", owner="",
+                         remark="", images=None, bankicon=""):
+        """新建卡包卡片（/usercard/submit；第七轮实测确证）。
+
+        v = toSubmitJson，键序 id/cardno/type/bank/bankicon/owner/remark/
+        images（images 是数组的 JSON 字符串）。服务端会给卡号加空格分段、
+        缺省补默认 bankicon，故核验时卡号只比数字、bankicon 不比。
+        成功标准：回拉列表查到该卡且卡号数字、类型一致。
+        """
+        if isinstance(card_type, str):
+            if card_type not in self.CARD_TYPES:
+                raise QianjiError("PARAM", "卡片类型须为 0-4 或 normal/credit/bankbook/bond/other")
+            card_type = self.CARD_TYPES[card_type]
+        if int(card_type) not in (0, 1, 2, 3, 4):
+            raise QianjiError("PARAM", "卡片类型须为 0 普通 / 1 信用卡 / 2 存折 / 3 债券 / 4 其他")
+        if not self._card_digits(cardno):
+            raise QianjiError("PARAM", "卡号不能为空")
+        obj = {
+            "id": 0, "cardno": str(cardno), "type": int(card_type),
+            "bank": bank or "", "bankicon": bankicon or "",
+            "owner": owner or "", "remark": remark or "",
+            "images": json.dumps(images or [], ensure_ascii=False),
+        }
+        data = self.call("/usercard/submit", {"v": json.dumps(obj, ensure_ascii=False)})
+        sid = None
+        if isinstance(data, dict):
+            sid = data.get("id") or (data.get("card") or {}).get("id")
+        for row in self.list_user_cards():
+            if sid is not None and str(row.get("id")) != str(sid):
+                continue
+            if self._card_digits(row.get("cardno")) == self._card_digits(cardno) and \
+                    str(row.get("type")) == str(int(card_type)):
+                out = dict(row)
+                out["verified"] = True
+                return out
+        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该卡片")
+
+    def update_user_card(self, card_id, cardno=None, card_type=None,
+                         bank=None, owner=None, remark=None, images=None,
+                         bankicon=None):
+        """修改卡包卡片（submit 带 id，未给字段保持原值）。"""
+        current = self._find_user_card(card_id)
+        if current is None:
+            raise QianjiError("CARD_NOT_FOUND", "卡片不存在")
+        if isinstance(card_type, str):
+            card_type = self.CARD_TYPES.get(card_type, card_type)
+        obj = {
+            "id": int(card_id),
+            "cardno": cardno if cardno is not None else current.get("cardno", ""),
+            "type": int(card_type) if card_type is not None else int(current.get("type", 0)),
+            "bank": bank if bank is not None else current.get("bank", ""),
+            "bankicon": bankicon if bankicon is not None else current.get("bankicon", ""),
+            "owner": owner if owner is not None else current.get("owner", ""),
+            "remark": remark if remark is not None else current.get("remark", ""),
+            "images": "",
+        }
+        # images 提交形态是数组的 JSON 字符串；回拉值已是该形态时直接沿用，
+        # 避免二次编码。
+        if images is not None:
+            obj["images"] = json.dumps(list(images), ensure_ascii=False)
+        elif isinstance(current.get("images"), str):
+            obj["images"] = current["images"]
+        elif isinstance(current.get("images"), list):
+            obj["images"] = json.dumps(current["images"], ensure_ascii=False)
+        else:
+            obj["images"] = "[]"
+        self.call("/usercard/submit", {"v": json.dumps(obj, ensure_ascii=False)})
+        after = self._find_user_card(card_id)
+        if after is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "修改后回拉未查到该卡片")
+        if self._card_digits(after.get("cardno")) != self._card_digits(obj["cardno"]) or \
+                str(after.get("type")) != str(obj["type"]):
+            raise QianjiError("WRITE_UNCONFIRMED", "卡片修改后回拉不一致")
+        out = dict(after)
+        out["verified"] = True
+        return out
+
+    def delete_user_card(self, card_id):
+        """删除卡包卡片（/usercard/delete {did}）。"""
+        if self._find_user_card(card_id) is None:
+            raise QianjiError("CARD_NOT_FOUND", "卡片不存在")
+        self.call("/usercard/delete", {"did": str(card_id)})
+        if self._find_user_card(card_id) is not None:
+            raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该卡片")
+        return {"id": str(card_id), "deleted": True, "verified": True}
+
+    def reorder_user_cards(self, ordered_ids):
+        """卡包排序（/usercard/reorder {v = 数字 id 的 JSON 数组}；第七轮实测）。"""
+        ids = [str(x) for x in ordered_ids]
+        if len(ids) < 2:
+            raise QianjiError("PARAM", "排序至少需要两张卡片")
+        self.call("/usercard/reorder", {"v": json.dumps([int(i) for i in ids])})
+        returned = [str(r.get("id")) for r in self.list_user_cards()
+                    if str(r.get("id")) in set(ids)]
+        if returned != ids:
+            raise QianjiError("WRITE_UNCONFIRMED", "卡片排序已提交，但回拉顺序未确认到位")
+        return {"ids": ids, "verified": True}
 
     def import_platforms(self):
         """第三方账单导入平台表（/import/platforms，只读）。"""
@@ -1622,14 +2146,236 @@ class QianjiClient:
         return self.call("/import/packbills", {
             "did": str(pack_id), "page": str(int(page))})
 
+    # ---------- 写入：第三方账单导入（第七轮全流程实测确证） ----------
+    def import_upload_token(self):
+        """拿七牛上传凭证（/common/uploadtoken {dt: "3"}；桶 qianjifile）。"""
+        data = self.call("/common/uploadtoken", {"dt": "3"})
+        if not isinstance(data, dict) or not data.get("v"):
+            raise QianjiError("IMPORT_TOKEN", "未拿到七牛上传凭证")
+        return {"token": data["v"], "expireAt": data.get("expireAt")}
+
+    def _qiniu_upload(self, token, key, file_bytes, filename="import.csv"):
+        """把文件传到七牛 up-z2（http；第七轮实测：https 经 VM 代理曾超时/
+        重置，http 一次成功）。multipart 字段 token/key/file。
+        用 curl 子进程发送（本工具在受限出口下 curl 可通、直连常被拦）。"""
+        import subprocess
+
+        cmd = [
+            "curl", "-sS", "--max-time", "120",
+            "-F", f"token={token}",
+            "-F", f"key={key}",
+            "-F", f"file=@-;filename={filename};type=text/csv",
+            "http://up-z2.qiniu.com",
+        ]
+        proc = subprocess.run(cmd, input=file_bytes, capture_output=True,
+                              timeout=150)
+        out = proc.stdout.decode("utf-8", "replace")
+        if proc.returncode != 0:
+            raise QianjiError(
+                "IMPORT_UPLOAD",
+                f"七牛上传失败 rc={proc.returncode}: "
+                f"{proc.stderr.decode('utf-8', 'replace')[:200]}",
+            )
+        try:
+            result = json.loads(out)
+        except Exception:
+            raise QianjiError("IMPORT_UPLOAD", f"七牛返回无法解析：{out[:200]}")
+        if result.get("key") != key:
+            raise QianjiError("IMPORT_UPLOAD", f"七牛返回的 key 与提交不一致：{out[:200]}")
+        return result
+
+    def _pack_ids(self):
+        packs = self.import_packs()
+        rows = packs.get("list") if isinstance(packs, dict) else packs
+        if not isinstance(rows, list):
+            return {}
+        return {str(r.get("id")): r for r in rows if isinstance(r, dict)
+                and r.get("id") is not None}
+
+    def import_submit_file(self, key, pt, bookid, assetid, filename):
+        """提交导入文件（/import/submitfile {v=key, pt, bookid, assetid,
+        filename}），返回解析出的导入包（含 billlist 与分类/标签清单）。
+
+        实测（v0.8.0）：submitfile 的响应可能不带导入包（包在服务端异步
+        生成）——此时轮询 /import/packs，等提交前不存在的新包出现（上限
+        约 30 秒），拿到新包 id 后按包行返回。"""
+        before = self._pack_ids()
+        data = self.call("/import/submitfile", {
+            "v": str(key), "pt": str(pt), "bookid": str(bookid),
+            "assetid": str(assetid), "filename": str(filename),
+        })
+        if isinstance(data, dict) and data.get("id") is not None:
+            return data
+        # 实测（v0.8.0 复验）：包嵌在响应的 pack 键下，不是顶层 id；
+        # 且未确认的包不进 /import/packs 列表，轮询只能作兜底。
+        if isinstance(data, dict) and isinstance(data.get("pack"), dict) \
+                and data["pack"].get("id") is not None:
+            return data["pack"]
+        for _ in range(15):
+            time.sleep(2)
+            now = self._pack_ids()
+            new_ids = [pid for pid in now if pid not in before]
+            if new_ids:
+                row = dict(now[new_ids[0]])
+                row.setdefault("id", new_ids[0])
+                return row
+        raise QianjiError("IMPORT_SUBMIT", "提交导入文件后未返回导入包，轮询导入包列表也未见新包")
+
+    def import_confirm_pack(self, pack_id, bookid="-1", confirm=True):
+        """确认/取消导入包（/import/confirmresult {did, v: "1"确认/"0"取消}）。
+        确认后回拉核验：账单落正式账本且带 packid。"""
+        self.call("/import/confirmresult", {
+            "did": str(pack_id), "v": "1" if confirm else "0",
+        })
+        if not confirm:
+            return {"pack_id": str(pack_id), "confirmed": False, "verified": True}
+        pulled = self.sync_pull_all(str(bookid))
+        # 实测（v0.8.0 复验）：导入落账的 packid 在账单顶层字段（不在
+        # extra 里，账单甚至没有 extra）；两种位置都认，防服务端口径漂移。
+        bill_ids = [b["id"] for b in pulled["bills"]
+                    if str(b.get("packid")) == str(pack_id)
+                    or str((b.get("extra") or {}).get("packid")) == str(pack_id)]
+        if not bill_ids:
+            raise QianjiError("WRITE_UNCONFIRMED", "导入已确认，但回拉未查到带该 packid 的账单")
+        return {"pack_id": str(pack_id), "confirmed": True,
+                "bill_ids": bill_ids, "verified": True}
+
+    def import_delete_pack(self, pack_id):
+        """删除导入包（/import/deletepack {did}）。"""
+        self.call("/import/deletepack", {"did": str(pack_id)})
+        packs = self.import_packs()
+        rows = packs.get("list") if isinstance(packs, dict) else packs
+        if isinstance(rows, list) and any(
+                str(r.get("id")) == str(pack_id) for r in rows):
+            raise QianjiError("WRITE_UNCONFIRMED", "删包后回拉仍能查到该导入包")
+        return {"pack_id": str(pack_id), "deleted": True, "verified": True}
+
+    def import_template_file(self, csv_text, bookid="-1", assetid="-1",
+                             filename="import.csv", pt=77):
+        """模板导入全链路（pt=77，CSV 列序：日期,类型,金额,分类,子分类,
+        账户,备注）：拿 token → 七牛上传 → submitfile → 确认落账。
+        返回导入包与落账账单 ID；清理（删账单、删包）由调用方另行处理。"""
+        import secrets
+
+        if not csv_text or not str(csv_text).strip():
+            raise QianjiError("PARAM", "导入内容不能为空")
+        token_info = self.import_upload_token()
+        uid = str(self.session.get("uid") or "u")
+        key = (f"importfile/{uid}_"
+               f"{int(time.time())}{secrets.randbelow(1000)}.csv")
+        self._qiniu_upload(token_info["token"], key,
+                           str(csv_text).encode("utf-8"), filename)
+        pack = self.import_submit_file(key, pt, bookid, assetid, filename)
+        pack_id = str(pack.get("id"))
+        confirmed = self.import_confirm_pack(pack_id, bookid=bookid)
+        return {"pack": pack, "pack_id": pack_id,
+                "bill_ids": confirmed["bill_ids"], "verified": True}
+
+    # ---------- 写入小件：资产统计截止月 / 个人资料 ----------
+    def set_asset_statend(self, asset_id, year_month):
+        """资产统计截止月（/asset/statend {did, v=YYYYMM}；第七轮实测）。
+
+        仅隐藏资产可用（可见资产服务端回 9002）；落 extra.emonth。
+        成功标准：回拉该资产 extra.emonth 等于给定月份。
+        """
+        ym = str(year_month)
+        if len(ym) != 6 or not ym.isdigit() or not 1 <= int(ym[4:6]) <= 12:
+            raise QianjiError("PARAM", "月份格式应为 YYYYMM（如 202612）")
+        current = None
+        for a in self.list_assets(include_hidden=True):
+            if a["id"] == str(asset_id):
+                current = a
+                break
+        if current is None:
+            raise QianjiError("ASSET_NOT_FOUND", "资产不存在")
+        if str(current.get("status")) != "2":
+            raise QianjiError(
+                "ASSET_NOT_HIDDEN",
+                "statend 仅隐藏资产可用：请先隐藏该资产再设置统计截止月",
+            )
+        self.call("/asset/statend", {"did": str(asset_id), "v": ym})
+        for a in self.list_assets(include_hidden=True):
+            if a["id"] == str(asset_id):
+                extra = a.get("extra")
+                if isinstance(extra, str):
+                    try:
+                        extra = json.loads(extra)
+                    except Exception:
+                        extra = {}
+                if isinstance(extra, dict) and str(extra.get("emonth")) == ym:
+                    out = dict(a)
+                    out["verified"] = True
+                    return out
+                raise QianjiError("WRITE_UNCONFIRMED", "设置后回拉 extra.emonth 未更新")
+        raise QianjiError("WRITE_UNCONFIRMED", "设置后回拉未查到该资产")
+
+    def update_user_profile(self, name=None, avatar=None):
+        """改个人资料（/user/update {v = 只含变更字段的 JSON}；第七轮实测
+        改名往返）。成功标准：/client/init 回拉 userinfo 一致。"""
+        changes = {}
+        if name is not None:
+            changes["name"] = name
+        if avatar is not None:
+            changes["avatar"] = avatar
+        if not changes:
+            raise QianjiError("PARAM", "至少提供 name 或 avatar 其一")
+        self.call("/user/update", {"v": json.dumps(changes, ensure_ascii=False)})
+        user = (self.client_init().get("userinfo") or {})
+        for key, value in changes.items():
+            if str(user.get(key)) != str(value):
+                raise QianjiError("WRITE_UNCONFIRMED", f"改资料后回拉 {key} 未更新")
+        return {"updated": changes, "verified": True}
+
     def login_records(self):
         """登录记录（/account/loginrecords2，只读）。"""
         return self.call("/account/loginrecords2", {})
 
     def user_profile(self):
-        """个人资料（只读，取自 /client/init 的 userinfo 与 userconfigs）。"""
+        """个人资料（只读，取自 /client/init 的 userinfo 与 userconfigs）。
+
+        附带 membership：由 userinfo.vip* 字段判定的账号档位
+        （free / member / unknown，见 membership_from_userinfo）。
+        """
         init = self.client_init()
-        return {"user": init.get("userinfo"), "configs": init.get("userconfigs")}
+        user = init.get("userinfo")
+        return {"user": user, "configs": init.get("userconfigs"),
+                "membership": membership_from_userinfo(user)}
+
+    def account_membership(self):
+        """账号会员档位（实例内缓存）：{tier, viptype, vipstart, vipend, basis}。
+
+        tier 为 member 才按会员口径放行会员门槛操作；free 与 unknown
+        （接口字段缺失、无法判定）都按普通用户保守口径执行。
+        """
+        if self._membership is None:
+            self._membership = self.user_profile()["membership"]
+        return self._membership
+
+    def entitlements(self):
+        """权限边界表（普通用户 vs 会员）与本账号档位（只读）。
+
+        表格内容即模块级 ENTITLEMENTS 单一事实源，与 README、接口文档
+        的同名章节保持一致。
+        """
+        return {"membership": self.account_membership(), "limits": ENTITLEMENTS}
+
+    def _require_member(self, feature, suspected=False):
+        """前端拦截：会员功能在普通用户口径下不发任何业务请求、直接拦下。
+
+        这是主防线（Pai 2026-12-04 口径）；服务端 8888/9002 的翻译
+        （call 层）只作兜底。档位为 member 才放行；free 与 unknown
+        一律按普通用户保守口径拦截。
+        """
+        tier = self.account_membership()["tier"]
+        if tier == "member":
+            return
+        who = ("当前账号是普通用户" if tier == "free"
+               else "当前账号档位无法从接口确认，按普通用户口径处理")
+        note = "（该判断基于服务端整族拦截形态推断、疑为会员门槛）" if suspected else ""
+        raise QianjiError(
+            "MEMBERSHIP",
+            f"「{feature}」是会员功能{note}：{who}，已在本地拦截、"
+            "未向服务端发出请求；开通钱迹会员后可用")
 
     # ---------- 写入：批量改账/删账（billbatch） ----------
     def _check_batchable(self, bill_ids):
@@ -1651,12 +2397,16 @@ class QianjiClient:
         return raws
 
     def batch_modify_bills(self, bill_ids, category_id=None, remark=None,
-                           when=None, bookid=None):
+                           when=None, bookid=None, tags=None, flag=None):
         """批量改账（/billbatch/modify；2026-12-03 官方 4.5.6 逆向 + 实测）。
 
         values 的键名以 App 为准：分类键是 category（不是 cateid）、时间键
         time（秒）、账本键 bookid、备注键 remark；只带要改的键。成功标准：
         回拉逐笔核对改动字段一致。
+
+        标签（2026-12-03 第七轮实测）：values.tags = tagId 字符串数组，
+        [] 清空；values.flag = int，落库为 extra.flag 字符串；位义 1=不计
+        收支、2=不计预算，可叠加。
         """
         ids = [str(b) for b in bill_ids]
         if not ids:
@@ -1670,6 +2420,14 @@ class QianjiClient:
             values["time"] = int(when)
         if bookid is not None:
             values["bookid"] = int(bookid)
+        if tags is not None:
+            if not isinstance(tags, (list, tuple)):
+                raise QianjiError("PARAM", "tags 须为标签 ID 列表")
+            self._check_tag_count([str(t) for t in tags])
+            self._ensure_tag_enabled()
+            values["tags"] = [str(t) for t in tags]
+        if flag is not None:
+            values["flag"] = int(flag)
         if not values:
             raise QianjiError("PARAM", "至少提供一项要改的内容（分类/备注/日期/账本）")
         self._check_batchable(ids)
@@ -1690,6 +2448,13 @@ class QianjiClient:
                 raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的日期未改到位")
             if bookid is not None and str(after.get("bookid")) != str(bookid):
                 raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的账本未改到位")
+            if tags is not None:
+                got_tags = [str(t) for t in ((after.get("extra") or {}).get("tags") or [])]
+                if got_tags != [str(t) for t in tags]:
+                    raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的标签未改到位")
+            if flag is not None:
+                if str((after.get("extra") or {}).get("flag")) != str(int(flag)):
+                    raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的 flag 未改到位")
         return {"ids": ids, "values": values, "modified": len(ids), "verified": True}
 
     def batch_delete_bills(self, bill_ids):
@@ -1782,6 +2547,28 @@ class QianjiClient:
         return self._paged_list("/installment/list", {"did": "-1"})
 
     # ---------- 标签（全套） ----------
+    def _ensure_tag_enabled(self):
+        """使用标签功能时自动开启账号标签开关（tagon）。
+
+        开关在账号配置 userconfigs.tagon（经 /client/init 回拉）。与报销
+        的一次性迁移 upgradev2 不同，tagon 只是普通用户开关、可开可关、
+        无不可逆风险；Pai 2026-12-03 拍板：写标签 / 给账单挂标签时自动
+        开启、不再加确认门槛。已开启直接返回；未开启调
+        /user/updateconfig 置 1 并回拉确认，回拉仍不是 1 报
+        WRITE_UNCONFIRMED。结果在实例内缓存，避免每次都拉 init。
+        纯读操作不调用本方法，避免只读产生写副作用。
+        """
+        if self._tagon_on:
+            return
+        configs = self.user_profile().get("configs") or {}
+        if str(configs.get("tagon")) != "1":
+            self.call("/user/updateconfig", {"v": json.dumps({"tagon": 1})})
+            configs = self.user_profile().get("configs") or {}
+            if str(configs.get("tagon")) != "1":
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED", "标签开关开启后回拉 tagon 未变为 1")
+        self._tagon_on = True
+
     def list_tags(self):
         """标签组列表，每组带其 tags（/tag/list）。"""
         data = self.call("/tag/list", {})
@@ -1796,6 +2583,7 @@ class QianjiClient:
 
     def create_tag_group(self, name):
         """新建标签组（/tag/submitgroup：v = 组名纯字符串，传 JSON 会被当作组名存下）。"""
+        self._ensure_tag_enabled()
         data = self.call("/tag/submitgroup", {"v": name})
         if not isinstance(data, dict) or data.get("id") is None:
             raise QianjiError("WRITE_UNCONFIRMED", "上游未返回标签组对象，写入未确认")
@@ -1809,6 +2597,7 @@ class QianjiClient:
 
     def update_tag_group(self, group_id, name):
         """改标签组名（submitgroup 带 did）。"""
+        self._ensure_tag_enabled()
         self.call("/tag/submitgroup", {"did": str(group_id), "v": name})
         for group in self.list_tags():
             if str(group.get("id")) == str(group_id):
@@ -1821,14 +2610,44 @@ class QianjiClient:
 
     def delete_tag_group(self, group_id):
         """删除标签组（/tag/deletegroup，did 参数）。"""
+        self._ensure_tag_enabled()
         self.call("/tag/deletegroup", {"did": str(group_id)})
         for group in self.list_tags():
             if str(group.get("id")) == str(group_id):
                 raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该标签组")
         return {"id": str(group_id), "deleted": True, "verified": True}
 
+    def tag_count(self):
+        """当前账号标签总数（/tag/list 全组计数，含已归档——归档标签
+        仍在列表中占位；上限口径与 Pai 实测的超限事故一致）。"""
+        return sum(len(g.get("tags") or []) for g in self.list_tags())
+
+    def _check_tag_total_limit(self):
+        """权限边界：普通用户标签总数上限 FREE_TAG_LIMIT 个（实证）。
+
+        2026-12-03 探针把测试账号标签堆到 7 个后，App 标签页直接
+        空白——超限不是服务端报错、是把账号数据弄脏。因此普通用户
+        口径下在提交前先计数拦截，绝不先提交再说。会员档位下放行
+        （会员上限未验），提交后仍有回拉核验。
+        """
+        if self.account_membership()["tier"] == "member":
+            return
+        total = self.tag_count()
+        if total >= FREE_TAG_LIMIT:
+            raise QianjiError(
+                "TAG_LIMIT",
+                f"普通用户标签上限 {FREE_TAG_LIMIT} 个，当前已有 {total} 个："
+                "再建会让 App 标签页异常（超限后标签页空白，2026-12-03 实测），"
+                "已在提交前拦截；请先删除不用的标签（会员上限未验）")
+
     def create_tag(self, name, group_id, color="#3B82F6"):
-        """新建标签（/tag/submittag：v = JSON{groupid, name, color}）。"""
+        """新建标签（/tag/submittag：v = JSON{groupid, name, color}）。
+
+        普通用户口径下先过标签总数上限拦截（_check_tag_total_limit），
+        再自动开启标签开关、提交并回拉核验。
+        """
+        self._check_tag_total_limit()
+        self._ensure_tag_enabled()
         payload = json.dumps(
             {"groupid": str(group_id), "name": name, "color": color},
             ensure_ascii=False)
@@ -1847,6 +2666,7 @@ class QianjiClient:
         group, tag = self._find_tag(tag_id)
         if tag is None:
             raise QianjiError("TAG", "标签不存在")
+        self._ensure_tag_enabled()
         payload = json.dumps({
             "groupid": str(group_id) if group_id is not None else str(group.get("id")),
             "name": name if name is not None else tag.get("name"),
@@ -1862,6 +2682,7 @@ class QianjiClient:
 
     def delete_tag(self, tag_id):
         """删除标签（/tag/deletetag，did 参数）。"""
+        self._ensure_tag_enabled()
         self.call("/tag/deletetag", {"did": str(tag_id)})
         _g, tag = self._find_tag(tag_id)
         if tag is not None:
@@ -1878,6 +2699,7 @@ class QianjiClient:
         _g, tag = self._find_tag(tag_id)
         if tag is None:
             raise QianjiError("TAG", "标签不存在")
+        self._ensure_tag_enabled()
         if str(tag.get("status")) == "2":
             return {"id": str(tag_id), "archived": True, "verified": True}
         self.call("/tag/archivetag", {"did": str(tag_id)})
@@ -2046,6 +2868,9 @@ class QianjiClient:
         )
 
     def budget_list(self, bookid="-1", kind="month", year=None, month=None):
+        # 预算是会员功能：普通用户口径下前端直接拦截，不发请求
+        # （服务端对普通账号连列表也回 8888，翻译层只是兜底）。
+        self._require_member("预算")
         if kind == "month":
             if year is None or month is None:
                 raise QianjiError("PERIOD", "月预算需要 year 与 month")

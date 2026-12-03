@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from qianji_mcp.client import QianjiClient, QianjiError, signature, md5  # noqa: E402
+from qianji_mcp.client import membership_from_userinfo  # noqa: E402
 from qianji_mcp.stats import compute_stats  # noqa: E402
 
 
@@ -169,6 +170,11 @@ class BudgetTest(unittest.TestCase):
             return envelope({"list": [{"budgetid": "1", "money": "1000", "used": "125.50", "flag": 1}]})
 
         fake.add("/budget/list", budget)
+        # 预算是会员功能、budget_list 前端先查档位：给会员档位的 init
+        fake.add("/client/init", lambda h, b: envelope({
+            "userinfo": {"id": "1", "name": "t", "viptype": "1",
+                         "vipstart": "1700000000", "vipend": "4999999999"},
+            "userconfigs": {}, "books": []}))
         client = make_client(fake)
         client.session = {"uid": "1", "utoken": "t", "devid": "mac-0"}
         out = client.budget_list(bookid="-1", kind="month", year=2026, month=1)
@@ -182,6 +188,86 @@ class BudgetTest(unittest.TestCase):
         client.session = {"uid": "1", "utoken": "t", "devid": "mac-0"}
         with self.assertRaises(QianjiError):
             client.book_list()
+
+
+class MembershipTierTest(unittest.TestCase):
+    """档位判定（userinfo.vip*）：实测普通账号三字段均为 -1。"""
+
+    def test_free_account_shape(self):
+        m = membership_from_userinfo(
+            {"viptype": "-1", "vipstart": "-1", "vipend": "-1"})
+        self.assertEqual(m["tier"], "free")
+
+    def test_missing_fields_unknown(self):
+        self.assertEqual(membership_from_userinfo({})["tier"], "unknown")
+        self.assertEqual(membership_from_userinfo(None)["tier"], "unknown")
+
+    def test_member_active(self):
+        m = membership_from_userinfo(
+            {"viptype": "2", "vipstart": "1700000000", "vipend": "4999999999"},
+            now_ts=1700000000)
+        self.assertEqual(m["tier"], "member")
+
+    def test_member_no_end_value(self):
+        m = membership_from_userinfo({"viptype": "2", "vipend": "-1"},
+                                     now_ts=1700000000)
+        self.assertEqual(m["tier"], "member")
+
+    def test_expired_member_is_free(self):
+        m = membership_from_userinfo(
+            {"viptype": "2", "vipstart": "1600000000", "vipend": "1650000000"},
+            now_ts=1700000000)
+        self.assertEqual(m["tier"], "free")
+
+
+def _env_em(ec, em):
+    return json.dumps({"ec": ec, "em": em, "data": None})
+
+
+class MembershipTranslationTest(unittest.TestCase):
+    """服务端码翻译（兜底层）：会员门槛的 8888/9002 翻成 MEMBERSHIP，
+    其余情形（版本门槛、通用 9002、登录失败）保持原有报错口径。"""
+
+    def _client(self, path, ec, em):
+        fake = FakeTransport()
+        fake.add(path, lambda h, b: _env_em(ec, em))
+        client = make_client(fake)
+        client.session = {"uid": "1", "utoken": "t", "devid": "mac-0"}
+        return client
+
+    def test_8888_member_wording_translated(self):
+        client = self._client("/book/submit", 8888, "请升级会员后再使用此功能")
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/book/submit", {})
+        self.assertEqual(ctx.exception.code, "MEMBERSHIP")
+        self.assertIn("多账本", ctx.exception.message)
+
+    def test_8888_on_gated_path_translated_without_em(self):
+        client = self._client("/budget/list", 8888, "")
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/budget/list", {})
+        self.assertEqual(ctx.exception.code, "MEMBERSHIP")
+        self.assertIn("预算", ctx.exception.message)
+
+    def test_8888_version_wording_not_translated(self):
+        client = self._client("/budget/list", 8888, "当前版本太旧，请从应用市场更新")
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/budget/list", {})
+        self.assertEqual(ctx.exception.code, "QIANJI_8888")
+
+    def test_9002_saving_family_translated(self):
+        client = self._client("/saving/deposit", 9002, "")
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/saving/deposit", {})
+        self.assertEqual(ctx.exception.code, "MEMBERSHIP")
+        self.assertIn("存钱计划", ctx.exception.message)
+        self.assertIn("未坐实", ctx.exception.message)
+
+    def test_9002_generic_path_not_translated(self):
+        client = self._client("/asset/statend", 9002, "参数错误")
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/asset/statend", {})
+        self.assertEqual(ctx.exception.code, "QIANJI_9002")
 
 
 class NormalizeBillTest(unittest.TestCase):

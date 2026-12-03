@@ -115,10 +115,21 @@ class FakeServer:
         self.repeat_tasks = []
         self.installments = []
         self.deposits = {}
+        self.cards = []
+        self.user_name = "测试用户"
+        self.import_packs = []
+        self.tagon = "0"
+        # 账号档位：缺省按会员账号造数（viptype 为会员类型、vipend 远期），
+        # 既有功能测试在会员口径下跑；权限边界测试自行改成普通用户。
+        self.viptype = "1"
+        self.vipstart = "1700000000"
+        self.vipend = "4999999999"
+        self.calls = []
 
     def __call__(self, url, headers, body_str):
         path = url.replace("https://api.qianjiapp.com", "")
         form = urllib.parse.parse_qs(body_str)
+        self.calls.append(path)
         if path == "/bill/syncall":
             payload = json.loads(form["v"][0], parse_int=str, parse_float=str)
             bills = payload.get("bills", {})
@@ -215,6 +226,13 @@ class FakeServer:
                     bill["time"] = str(values["time"])
                 if "bookid" in values:
                     bill["bookid"] = str(values["bookid"])
+                if "tags" in values or "flag" in values:
+                    extra = dict(bill.get("extra") or {"flag": 0, "tags": [], "transfee": 0})
+                    if "tags" in values:
+                        extra["tags"] = [str(t) for t in values["tags"]]
+                    if "flag" in values:
+                        extra["flag"] = str(values["flag"])
+                    bill["extra"] = extra
             return json.dumps({"ec": 200, "data": {}})
         if path == "/billbatch/deletev2":
             for bid in json.loads(form["billIds"][0]):
@@ -344,20 +362,97 @@ class FakeServer:
         if path == "/book/typelist":
             return json.dumps({"ec": 200, "data": {"list": [{"type": "1", "name": "日常"}]}})
         if path == "/usercard/listv2":
-            return json.dumps({"ec": 200, "data": {"list": []}})
+            return json.dumps({"ec": 200, "data": {"list": [dict(c) for c in self.cards]}})
+        if path == "/usercard/submit":
+            obj = json.loads(form["v"][0])
+            cid = str(obj.get("id") or "")
+            if cid and cid != "0":
+                card = next(c for c in self.cards if c["id"] == cid)
+                card.update({k: v for k, v in obj.items() if k != "id"})
+                return json.dumps({"ec": 200, "data": dict(card)})
+            card = dict(obj)
+            card["id"] = str(194000 + len(self.cards) + 1)
+            card["cardno"] = " ".join(
+                card["cardno"][i:i + 4] for i in range(0, len(card["cardno"]), 4))
+            self.cards.append(card)
+            return json.dumps({"ec": 200, "data": dict(card)})
+        if path == "/usercard/delete":
+            self.cards = [c for c in self.cards if c["id"] != form["did"][0]]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/usercard/reorder":
+            order = [str(x) for x in json.loads(form["v"][0])]
+            self.cards.sort(key=lambda c: order.index(c["id"]))
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/category/reorder3":
+            groups = json.loads(form["v"][0])
+            self.last_reorder3_v = form["v"][0]
+            by_id = {c["id"]: c for c in self.categories}
+            for group in groups:
+                for idx, cid in enumerate(group):
+                    by_id[str(cid)]["sort"] = str(idx)
+            ordered = []
+            for group in groups:
+                ordered += [by_id[str(cid)] for cid in group]
+            rest = [c for c in self.categories if c not in ordered]
+            self.categories = ordered + rest
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/common/uploadtoken":
+            return json.dumps({"ec": 200, "data": {"v": "fake-qiniu-token", "expireAt": 9999999999}})
+        if path == "/import/submitfile":
+            pack = {"id": "p1", "count": 2, "billlist": []}
+            self.import_packs.append(pack)
+            if getattr(self, "submitfile_silent", False):
+                # 模拟实测到的异步生成：响应不带包，包稍后出现在列表里
+                return json.dumps({"ec": 200, "data": {}})
+            if getattr(self, "submitfile_nested", False):
+                # 实测真实形状：包嵌在 pack 键下（v0.8.0 复验确证）
+                return json.dumps({"ec": 200, "data": {"pack": dict(pack)}})
+            return json.dumps({"ec": 200, "data": dict(pack)})
+        if path == "/import/confirmresult":
+            if form["v"][0] == "1":
+                for i in (1, 2):
+                    bid = f"179000000000000000{i}"
+                    self.store[bid] = dict(
+                        PLAIN_BILL, id=bid, money="1.00", remark=f"导入账单{i}",
+                        packid=form["did"][0],
+                        extra={"flag": 0, "tags": [], "transfee": 0})
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/import/deletepack":
+            self.import_packs = [p for p in self.import_packs if p["id"] != form["did"][0]]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/asset/statend":
+            asset = self.assets[form["did"][0]]
+            extra = dict(asset.get("extra") or {})
+            extra["emonth"] = form["v"][0]
+            asset["extra"] = extra
+            return json.dumps({"ec": 200, "data": {"extra": extra}})
+        if path == "/user/update":
+            changes = json.loads(form["v"][0])
+            if "name" in changes:
+                self.user_name = changes["name"]
+            return json.dumps({"ec": 200, "data": {}})
         if path == "/import/platforms":
             return json.dumps({"ec": 200, "data": {"list": [
                 {"name": "支付宝", "pt": "1"}]}})
         if path == "/import/packs":
-            return json.dumps({"ec": 200, "data": {"list": []}})
+            return json.dumps({"ec": 200, "data": {"list": [dict(p) for p in self.import_packs]}})
         if path == "/import/packbills":
             return json.dumps({"ec": 200, "data": {"list": []}})
         if path == "/account/loginrecords2":
             return json.dumps({"ec": 200, "data": {"list": []}})
+        if path == "/user/updateconfig":
+            changes = json.loads(form["v"][0])
+            if "tagon" in changes:
+                self.tagon = str(changes["tagon"])
+            return json.dumps({"ec": 200, "data": {"tagon": self.tagon}})
         if path == "/client/init":
             return json.dumps({"ec": 200, "data": {
-                "userinfo": {"id": "u-test", "name": "测试用户"},
-                "userconfigs": {"mcurrency": "CNY"}, "books": []}})
+                "userinfo": {"id": "u-test", "name": self.user_name,
+                             "viptype": self.viptype,
+                             "vipstart": self.vipstart,
+                             "vipend": self.vipend},
+                "userconfigs": {"mcurrency": "CNY", "tagon": self.tagon},
+                "books": []}})
         if path == "/category/submitv2":
             did = form.get("did", [None])[0]
             if did:
@@ -961,6 +1056,425 @@ class ReadonlyResearchTest(unittest.TestCase):
         profile = client.user_profile()
         self.assertEqual(profile["user"]["name"], "测试用户")
         self.assertIn("list", client.book_types())
+
+
+class V080Test(unittest.TestCase):
+    """v0.8.0：分类排序 / 账单标签 / 信用卡资产 / 卡包写入 / 导入链路 / 小件。"""
+
+    def test_create_bill_with_tags(self):
+        client, server = server_client([])
+        created = client.create_bill("-1", "10", "5.00", 0, "带标签账单", tags=["t1"])
+        self.assertTrue(created["verified"])
+        stored = server.store[created["id"]]
+        self.assertEqual(stored["extra"]["tags"], ["t1"])
+
+    def test_multi_tag_rejected_before_submit(self):
+        # 权限边界（普通用户每笔限 1 个标签）+ 实测确证：2 个以上标签
+        # 提交后服务端会丢弃整段 extra（改账还会清掉原有标签），客户端
+        # 必须在提交前拒绝、账单保持原样。本用例在普通用户档位下跑。
+        bill = dict(PLAIN_BILL, extra={"flag": 0, "tags": ["t5"], "transfee": 0})
+        client, server = server_client([bill])
+        server.viptype, server.vipend = "-1", "-1"
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bill("-1", "10", "5.00", 0, "多标签", tags=["t1", "t2"])
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        with self.assertRaises(QianjiError) as ctx:
+            client.update_bill(bill["id"], tags=["t1", "t2"])
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        with self.assertRaises(QianjiError) as ctx:
+            client.batch_modify_bills([bill["id"]], tags=["t1", "t2"])
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        self.assertEqual(server.store[bill["id"]]["extra"]["tags"], ["t5"])
+        self.assertEqual(len(server.store), 1)
+
+    def test_update_bill_tags_iron_rule(self):
+        bill = dict(PLAIN_BILL, extra={"flag": 0, "tags": [], "transfee": 0})
+        client, server = server_client([bill])
+        out = client.update_bill(bill["id"], tags=["t9"], flag=3)
+        self.assertTrue(out["verified"])
+        stored = server.store[bill["id"]]
+        # 铁律：顶层 tags 与 extra.tags 必须同时出现
+        self.assertEqual(stored["tags"], ["t9"])
+        self.assertEqual(stored["extra"]["tags"], ["t9"])
+        self.assertEqual(str(stored["extra"]["flag"]), "3")
+
+    def test_update_bill_preserves_tags_when_not_given(self):
+        bill = dict(PLAIN_BILL, extra={"flag": 0, "tags": ["t5"], "transfee": 0})
+        client, server = server_client([bill])
+        client.update_bill(bill["id"], money="21.00")
+        self.assertEqual(server.store[bill["id"]]["extra"]["tags"], ["t5"])
+        self.assertEqual(server.store[bill["id"]]["tags"], ["t5"])
+
+    def test_batch_modify_tags_and_flag(self):
+        b1 = dict(PLAIN_BILL, id="1700000000000100001")
+        b2 = dict(PLAIN_BILL, id="1700000000000100002")
+        client, server = server_client([b1, b2])
+        out = client.batch_modify_bills(
+            [b1["id"], b2["id"]], tags=["t1"], flag=1)
+        self.assertTrue(out["verified"])
+        for bid in (b1["id"], b2["id"]):
+            self.assertEqual(server.store[bid]["extra"]["tags"], ["t1"])
+            self.assertEqual(str(server.store[bid]["extra"]["flag"]), "1")
+        out = client.batch_modify_bills([b1["id"]], tags=[])
+        self.assertEqual(server.store[b1["id"]]["extra"]["tags"], [])
+
+    def test_reorder_categories_nested_groups(self):
+        client, server = server_client([])
+        server.categories = [
+            {"id": "101", "name": "甲", "type": 0, "bookid": "-1", "parentid": "-1",
+             "level": 1, "sort": "0"},
+            {"id": "102", "name": "乙", "type": 0, "bookid": "-1", "parentid": "-1",
+             "level": 1, "sort": "1"},
+            {"id": "103", "name": "丙", "type": 0, "bookid": "-1", "parentid": "-1",
+             "level": 1, "sort": "2"},
+            {"id": "201", "name": "子一", "type": 0, "bookid": "-1", "parentid": "101",
+             "level": 2, "sort": "0"},
+            {"id": "202", "name": "子二", "type": 0, "bookid": "-1", "parentid": "101",
+             "level": 2, "sort": "1"},
+        ]
+        out = client.reorder_categories([["103", "101", "102"], ["202", "201"]])
+        self.assertTrue(out["verified"])
+        self.assertEqual(json.loads(server.last_reorder3_v), [[103, 101, 102], [202, 201]])
+
+    def test_create_credit_asset(self):
+        client, server = server_client([])
+        out = client.create_credit_asset("测试信用卡", "0.00", statedate=1,
+                                         paydate="10", statein=0, limit=10000)
+        self.assertTrue(out["verified"])
+        stored = server.assets[out["id"]]
+        self.assertEqual(str(stored["type"]), "2")
+        self.assertEqual(str(stored["stype"]), "21")
+        self.assertEqual(float(stored["credit"]["limit"]), 10000.0)
+        self.assertEqual(str(stored["credit"]["statedate"]), "1")
+
+    def test_create_credit_asset_limit_numeric_format(self):
+        # 实测：服务端把 limit 10000.0 回成整数 10000，核验须按数值比，
+        # 不能按字符串判不一致（v0.8.0 修复的核验误报）。
+        client, server = server_client([])
+        orig_info = client.asset_info
+        def patched(asset_id):
+            info = dict(orig_info(asset_id))
+            credit = dict(info.get("credit") or {})
+            credit["limit"] = 10000  # 整数格式回拉
+            info["credit"] = credit
+            return info
+        client.asset_info = patched
+        out = client.create_credit_asset("测试信用卡", "0.00", statedate=1,
+                                         paydate="10", statein=0, limit=10000)
+        self.assertTrue(out["verified"])
+
+    def test_usercard_full_cycle(self):
+        client, server = server_client([])
+        c1 = client.create_user_card("6222020200112233", card_type=0, bank="测试银行")
+        self.assertTrue(c1["verified"])
+        self.assertEqual(c1["cardno"], "6222 0202 0011 2233")
+        c2 = client.create_user_card("6222020200112244", card_type=1, bank="测试银行")
+        out = client.reorder_user_cards([c2["id"], c1["id"]])
+        self.assertTrue(out["verified"])
+        self.assertEqual([c["id"] for c in server.cards], [c2["id"], c1["id"]])
+        edited = client.update_user_card(c1["id"], remark="改备注")
+        self.assertTrue(edited["verified"])
+        self.assertEqual(edited["remark"], "改备注")
+        out = client.delete_user_card(c1["id"])
+        self.assertTrue(out["deleted"])
+        self.assertEqual([c["id"] for c in client.list_user_cards()], [c2["id"]])
+
+    def test_asset_statend_hidden_only(self):
+        client, server = server_client([])
+        server.assets["a1"] = {"id": "a1", "name": "隐藏资产", "money": "0",
+                               "status": "2", "type": 1, "stype": 0,
+                               "extra": {}}
+        out = client.set_asset_statend("a1", "202612")
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.assets["a1"]["extra"]["emonth"], "202612")
+        with self.assertRaises(QianjiError) as ctx:
+            client.set_asset_statend("a1", "2026-12")
+        self.assertEqual(ctx.exception.code, "PARAM")
+
+    def test_update_user_profile_roundtrip(self):
+        client, server = server_client([])
+        out = client.update_user_profile(name="新名字")
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.user_name, "新名字")
+        client.update_user_profile(name="测试用户")
+        self.assertEqual(server.user_name, "测试用户")
+
+    def test_import_template_file_chain(self):
+        client, server = server_client([])
+        client._qiniu_upload = lambda token, key, data, filename="import.csv": {"key": key}
+        csv_text = ("日期,类型,金额,分类,子分类,账户,备注\n"
+                    "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入探针一\n")
+        out = client.import_template_file(csv_text, bookid="-1", assetid="-1")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["pack_id"], "p1")
+        self.assertEqual(len(out["bill_ids"]), 2)
+        deleted = client.import_delete_pack("p1")
+        self.assertTrue(deleted["deleted"])
+
+    def test_import_submit_nested_pack(self):
+        # 实测真实响应：包嵌在 data.pack 下、顶层无 id（v0.8.0 复验确证），
+        # 客户端须解包而不是误报「未返回导入包」。
+        client, server = server_client([])
+        server.submitfile_nested = True
+        client._qiniu_upload = lambda token, key, data, filename="import.csv": {"key": key}
+        csv_text = ("日期,类型,金额,分类,子分类,账户,备注\n"
+                    "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入探针一\n")
+        out = client.import_template_file(csv_text, bookid="-1", assetid="-1")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["pack_id"], "p1")
+        self.assertEqual(len(out["bill_ids"]), 2)
+        deleted = client.import_delete_pack("p1")
+        self.assertTrue(deleted["deleted"])
+
+    def test_import_submit_silent_then_poll(self):
+        # 实测：submitfile 响应可能不带包（异步生成），客户端须轮询
+        # /import/packs 等新包出现后再确认（v0.8.0 修复）。
+        client, server = server_client([])
+        server.submitfile_silent = True
+        client._qiniu_upload = lambda token, key, data, filename="import.csv": {"key": key}
+        csv_text = ("日期,类型,金额,分类,子分类,账户,备注\n"
+                    "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入探针一\n")
+        out = client.import_template_file(csv_text, bookid="-1", assetid="-1")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["pack_id"], "p1")
+        self.assertEqual(len(out["bill_ids"]), 2)
+        deleted = client.import_delete_pack("p1")
+        self.assertTrue(deleted["deleted"])
+
+
+class TagOnTest(unittest.TestCase):
+    """标签开关（tagon）自动开启：写标签/挂标签前先开开关，只读不触发。"""
+
+    def test_tag_write_enables_switch_first(self):
+        client, server = server_client([])
+        self.assertEqual(server.tagon, "0")
+        client.create_tag_group("开关组")
+        self.assertEqual(server.tagon, "1")
+        # updateconfig 必须排在业务写请求之前
+        self.assertLess(server.calls.index("/user/updateconfig"),
+                        server.calls.index("/tag/submitgroup"))
+
+    def test_no_updateconfig_when_already_on(self):
+        client, server = server_client([])
+        server.tagon = "1"
+        client.create_tag_group("已开组")
+        self.assertNotIn("/user/updateconfig", server.calls)
+
+    def test_switch_state_cached_per_client(self):
+        client, server = server_client([])
+        client.create_tag_group("组一")
+        client.create_tag_group("组二")
+        self.assertEqual(server.calls.count("/user/updateconfig"), 1)
+
+    def test_read_ops_do_not_enable(self):
+        client, server = server_client([])
+        client.list_tags()
+        self.assertEqual(server.tagon, "0")
+        self.assertNotIn("/user/updateconfig", server.calls)
+
+    def test_bill_with_tags_enables_switch(self):
+        client, server = server_client([])
+        client.create_bill("-1", "10", "5.00", 0, "带标签", tags=["t1"])
+        self.assertEqual(server.tagon, "1")
+        self.assertLess(server.calls.index("/user/updateconfig"),
+                        server.calls.index("/bill/syncall"))
+
+    def test_bill_without_tags_does_not_enable(self):
+        client, server = server_client([])
+        client.create_bill("-1", "10", "5.00", 0, "无标签")
+        self.assertEqual(server.tagon, "0")
+        self.assertNotIn("/user/updateconfig", server.calls)
+
+
+def _directory_server():
+    """目录里有父子分类、sync 却一个分类都不回（复现 2026-12-03 实测：
+    sync 只带子集，刚建的子分类不在 sync 里）。"""
+    bill = dict(PLAIN_BILL)
+    bill["cateid"] = "177228823"
+    bill["remark"] = "豆浆油条"
+    client, server = server_client([bill])
+    server.categories = [
+        {"id": "177160204", "name": "三餐", "type": "0", "bookid": "-1",
+         "parentid": "-1", "level": "1", "icon": None, "sort": "500",
+         "userid": "u-test", "editable": "1",
+         "sublist": [
+             {"id": "177228823", "name": "早餐", "type": "0", "bookid": "-1",
+              "parentid": "177160204", "level": "2", "icon": None,
+              "sort": "500", "userid": "u-test", "editable": "1"}]},
+        {"id": "177300001", "name": "他账本分类", "type": "0", "bookid": "999",
+         "parentid": "-1", "level": "1", "icon": None, "sort": "500",
+         "userid": "u-test", "editable": "1"},
+    ]
+    return client, server
+
+
+class CategoryDirectoryTest(unittest.TestCase):
+    def test_sync_premise_categories_subset(self):
+        client, _server = _directory_server()
+        pulled = client.sync_pull_all("-1")
+        self.assertEqual(pulled["categories"], [])
+
+    def test_list_categories_includes_subcategory_with_level2(self):
+        client, _server = _directory_server()
+        cats = client.list_categories()
+        by_name = {c["name"]: c for c in cats}
+        self.assertIn("早餐", by_name)
+        self.assertEqual(by_name["早餐"]["level"], 2)
+        self.assertEqual(by_name["早餐"]["parentid"], "177160204")
+        self.assertNotIn("sublist", by_name["三餐"])
+        # 树序：父分类紧跟其子分类
+        names = [c["name"] for c in cats]
+        self.assertEqual(names.index("早餐"), names.index("三餐") + 1)
+
+    def test_list_categories_bookid_filter(self):
+        client, _server = _directory_server()
+        default_names = {c["name"] for c in client.list_categories()}
+        self.assertNotIn("他账本分类", default_names)
+        all_names = {c["name"] for c in client.list_categories(bookid=None)}
+        self.assertIn("他账本分类", all_names)
+        other = {c["name"] for c in client.list_categories(bookid="999")}
+        self.assertIn("他账本分类", other)
+        self.assertIn("三餐", other)  # 全局分类对所有账本可见
+
+    def test_bill_on_subcategory_resolves_name_in_search(self):
+        client, _server = _directory_server()
+        out = client.search_bills("早餐")
+        self.assertEqual(out["count"], 1)
+        self.assertEqual(out["list"][0]["category_name"], "早餐")
+
+    def test_bill_on_subcategory_resolves_name_in_csv(self):
+        client, _server = _directory_server()
+        out = client.export_bills_csv()
+        self.assertEqual(out["count"], 1)
+        self.assertIn("早餐", out["csv"])
+
+
+def _free_client(bills=()):
+    """普通用户档位的 (client, server)：viptype/vipend 均为 -1。"""
+    client, server = server_client(bills)
+    server.viptype, server.vipstart, server.vipend = "-1", "-1", "-1"
+    return client, server
+
+
+def _seed_tags(server, count, group_id="g1"):
+    server.tag_groups = [{
+        "id": group_id, "name": "组一", "sort": "500", "userid": "u-test",
+        "tags": [{"id": f"t{i}", "name": f"标签{i}", "color": "#000000",
+                  "groupid": group_id, "sort": "1000", "userid": "u-test"}
+                 for i in range(1, count + 1)],
+    }]
+
+
+class EntitlementGateTest(unittest.TestCase):
+    """权限边界（Pai 2026-12-04）：普通用户的越权操作在前端拦截、
+    被拦操作自身零业务请求；会员档位放行（上限按未验处理、保留核验）。"""
+
+    def _warmed_free_client(self, bills=()):
+        client, server = _free_client(bills)
+        self.assertEqual(client.account_membership()["tier"], "free")
+        server.calls.clear()  # 档位识别的一次 init 只读不计入被拦操作
+        return client, server
+
+    def test_tag_total_limit_blocks_before_submit(self):
+        client, server = _free_client()
+        _seed_tags(server, 6)
+        client.account_membership()
+        server.calls.clear()
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_tag("第七个", "g1")
+        self.assertEqual(ctx.exception.code, "TAG_LIMIT")
+        self.assertIn("上限 6 个", ctx.exception.message)
+        # 只发了计数用的一次 /tag/list 只读，写请求 /tag/submittag 零发出
+        self.assertEqual(server.calls, ["/tag/list"])
+        self.assertEqual(client.tag_count(), 6)
+
+    def test_tag_total_limit_allows_below_limit(self):
+        client, _server = _free_client()
+        _seed_tags(_server, 5)
+        out = client.create_tag("第六个", "g1")
+        self.assertTrue(out["verified"])
+        self.assertEqual(client.tag_count(), 6)
+
+    def test_multi_tag_blocked_with_zero_requests(self):
+        client, server = self._warmed_free_client()
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bill("-1", "10", "5.00", 0, "多标签", tags=["t1", "t2"])
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        self.assertIn("普通用户每笔账单只能挂 1 个标签", ctx.exception.message)
+        self.assertEqual(server.calls, [])
+        with self.assertRaises(QianjiError) as ctx:
+            client.batch_modify_bills(["1"], tags=["t1", "t2"])
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        self.assertEqual(server.calls, [])
+
+    def test_member_gated_ops_blocked_with_zero_requests(self):
+        ops = [
+            ("预算", lambda c: c.budget_list("-1", "month", 2026, 1)),
+            ("存钱计划", lambda c: c.saving_deposit("sp1", "1.00")),
+            ("存钱计划", lambda c: c.saving_cancel_deposit("d1")),
+            ("存钱计划", lambda c: c.delete_saving_plan("sp1")),
+            ("周期记账", lambda c: c.toggle_repeat_task("rt1")),
+            ("周期记账", lambda c: c.delete_repeat_task("rt1")),
+            ("周期记账", lambda c: c.reset_repeat_count("rt1")),
+            ("分期管理", lambda c: c.delete_installment("in1")),
+            ("分期管理", lambda c: c.prepay_installment({"id": "in1"})),
+            ("多账本", lambda c: c.set_book_hidden("100", True)),
+            ("多账本", lambda c: c.reorder_books(["100", "-1"])),
+            ("共享账本", lambda c: c.book_members("-1")),
+            ("共享账本", lambda c: c.book_invite_code("-1")),
+        ]
+        for feature, op in ops:
+            with self.subTest(feature=feature):
+                client, server = self._warmed_free_client()
+                with self.assertRaises(QianjiError) as ctx:
+                    op(client)
+                self.assertEqual(ctx.exception.code, "MEMBERSHIP")
+                self.assertIn(feature, ctx.exception.message)
+                self.assertIn("未向服务端发出请求", ctx.exception.message)
+                self.assertEqual(server.calls, [])
+
+    def test_unknown_tier_treated_as_free(self):
+        client, server = server_client([])
+        server.viptype = ""  # userinfo 无有效 viptype → unknown → 保守口径
+        self.assertEqual(client.account_membership()["tier"], "unknown")
+        server.calls.clear()
+        with self.assertRaises(QianjiError) as ctx:
+            client.toggle_repeat_task("rt1")
+        self.assertEqual(ctx.exception.code, "MEMBERSHIP")
+        self.assertEqual(server.calls, [])
+
+    def test_member_multi_tag_passes_front_check(self):
+        client, _server = server_client([])  # 缺省会员档位
+        self.assertEqual(client.account_membership()["tier"], "member")
+        created = client.create_bill("-1", "10", "5.00", 0, "会员多标签",
+                                     tags=["t1", "t2"])
+        self.assertTrue(created["verified"])
+        stored = _server.store[created["id"]]
+        self.assertEqual(stored["extra"]["tags"], ["t1", "t2"])
+
+    def test_member_tag_limit_not_applied(self):
+        client, server = server_client([])
+        _seed_tags(server, 6)
+        out = client.create_tag("会员第七个", "g1")
+        self.assertTrue(out["verified"])
+        self.assertEqual(client.tag_count(), 7)
+
+    def test_member_gated_op_reaches_server(self):
+        client, server = server_client([])
+        server.saving_plans = [{"id": "sp1", "name": "计划一"}]
+        out = client.saving_deposit("sp1", "10.00")
+        self.assertTrue(out["verified"])
+        self.assertIn("/saving/deposit", server.calls)
+
+    def test_profile_carries_membership(self):
+        client, _server = _free_client()
+        profile = client.user_profile()
+        self.assertEqual(profile["membership"]["tier"], "free")
+        self.assertEqual(profile["membership"]["viptype"], "-1")
+        table = client.entitlements()
+        self.assertEqual(table["membership"]["tier"], "free")
+        self.assertTrue(any(row["feature"] == "标签总数"
+                            for row in table["limits"]))
 
 
 if __name__ == "__main__":

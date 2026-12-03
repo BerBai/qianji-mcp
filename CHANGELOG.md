@@ -6,6 +6,32 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.8.0] - 2026-12-04
+
+### Added
+
+- **分类排序**：`qianji category-reorder` 命令与 `qianji_reorder_categories` 工具（`/category/reorder3`，v = 数字嵌套数组 `[[顶层 id…], [父 1 的子 id…], …]`，服务端按下标重写 sort；回拉 sort 与顺序核验）。
+- **账单标签**：新建账单支持带标签（`qianji add --tags` / `qianji_add_bill` 的 tags 参数，extra.tags = tagId 字符串数组）；改账支持标签与 flag（`qianji edit --tags/--flag` / `qianji_update_bill`，按铁律——changelist 更新项顶层 `"tags"` 与 extra.tags 同时出现才落库，缺一则 extra 被清；flag 位义 1=不计收支、2=不计预算，可叠加）；批量改账支持 `values.tags`（`[]` 清空）与 `values.flag`（`qianji batch-modify --tags/--flag` / `qianji_batch_modify_bills`）。未传 tags/flag 时原值保留。
+- **信用卡资产创建**：`qianji asset-add --credit` 命令与 `qianji_create_credit_asset` 工具（`/asset/submit`，type=2/stype=21；credit 线上键名是 `credit`，描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库，混淆键 a–h 不可用；icon/color 取类型表）。写入后经 `/asset/info` 回拉 credit 核验。
+- **卡包写入**：卡包（银行卡/存折/债券/信用卡的卡号整理器，非资产）增删改排序全套——`qianji card-add/card-edit/card-delete/card-reorder` 与 `qianji_create_user_card` / `qianji_update_user_card` / `qianji_delete_user_card` / `qianji_reorder_user_cards`（`/usercard/submit` 的 v=toSubmitJson，images 是数组的 JSON 字符串；服务端给卡号加空格分段、缺省补默认 bankicon，核验时卡号只比数字）。
+- **第三方导入写链路**：`qianji import-file` 命令与 `qianji_import_file` / `qianji_import_delete_pack` 工具（`/common/uploadtoken {dt: "3"}` 拿七牛 token → 七牛 http 表单上传（key 用 `importfile/` 前缀）→ `/import/submitfile` → `/import/confirmresult` 确认落账（回拉带 packid 的账单核验）→ `/import/deletepack` 清理；模板 pt=77 的 CSV 列序：日期,类型,金额,分类,子分类,账户,备注）。
+- **小件**：资产统计截止月 `qianji asset-statend` / `qianji_set_asset_statend`（`/asset/statend`，v=YYYYMM，仅隐藏资产可用，落 extra.emonth）；改个人资料 `qianji profile-update` / `qianji_update_user_profile`（`/user/update`，v 只含变更字段）。
+- **标签开关自动开启**：写标签 / 给账单挂标签时，工具自动开启账号标签开关（tagon）：先查 `/client/init` 的 userconfigs.tagon，未开启则调 `/user/updateconfig` 置 `{"tagon": 1}` 并回拉确认（结果在客户端实例内缓存）；纯读操作不触发。tagon 只是普通用户开关（可开可关），与报销的一次性迁移不同，无需确认。
+- **建分类提示 App 出现时延**：建分类成功提示中说明 App 侧约 30 分钟节流（App 分类只存本地库、非强制刷新 30 分钟内不重复拉 listv2，账单页下拉刷新不碰分类），避免新建分类后在 App 里一时看不到被误认为失败。
+- **普通用户与会员权限边界落地**：client 新增 `ENTITLEMENTS` 权限边界表单一事实源（逐项标注普通/会员口径与证据等级：实证、官方会员清单、未验）；账号档位由 `/client/init` 的 `userinfo.viptype/vipstart/vipend` 判定（2026-12-04 实测普通账号三者均为 -1），`qianji profile` / `qianji_user_profile` 返回带 `membership`，另有 `client.entitlements()` 只读出口。**前端拦截（主防线）**：普通用户口径下——建标签前先数标签总数、达上限 6 个直接拦截（超限会让 App 标签页空白，绝不先提交）；预算读取、存钱计划写（存入/取消/删除，疑似会员口径）、周期记账写（开关/删除/重置）、分期写（删除/提前还款）、多账本（隐藏/排序）、共享账本（成员/邀请码）在发出任何业务请求之前直接拦下并提示会员功能；账单多标签拦截文案改为权限边界口径（普通用户每笔限 1 个标签、会员未验，不再表述为服务端问题）。会员档位下上述限额类拦截全部放行（不臆造会员上限）、保留回拉核验；档位无法判定时按普通用户保守口径。**服务端码翻译（兜底）**：`call` 层把会员门槛的 8888（em 含会员字样或路径在门控表内、且非版本文案）与存钱写家族的 9002 统一翻成 MEMBERSHIP 错误并点名功能，其余 8888/9002 保持原口径。
+
+### Fixed（发版前实测修复，未发布）
+
+- **信用卡资产核验误报**：服务端把提交的 limit 10000.0 回成 10000，核验改按 Decimal 数值比较，不再因格式不同误报 WRITE_UNCONFIRMED。
+- **导入链路**：submitfile 的包实际嵌在响应 `data.pack` 下（顶层无 id），且未确认的包不进 packs 列表——客户端改为解包 `data.pack`（并保留轮询 packs 作兜底）；确认落账的核验改认账单**顶层** `packid` 字段（实测导入账单没有 extra）。
+- **账单多标签防损**：实测确证 extra.tags 传 2 个以上标签时服务端会丢弃整段 extra（改账还会连带清掉账单原有标签/flag）——新建/改账/批量改账在提交前直接拒绝 2 个以上标签（UNSUPPORTED），一笔账单经接口只能挂 1 个标签；单标签的新建/改账/批量与「只改金额保留标签」均已实测通过。
+- **分类列表漏显子分类**：CLI `categories` 与 MCP `qianji_categories` 此前从同步结果拼分类列表，而 sync 只带与账单相关/增量的分类子集（实测全量 39 个、sync 只回 5 个），刚建的子分类（如「三餐」下的「早餐」）不显示。改走 `/category/listv2` 全量目录（client 新增公开方法 `list_categories`），按目录树序展示（父分类后紧跟其子分类）；账单列表（CLI 与 MCP `qianji_bills` 新增 `category_name`）、搜索、CSV 导出与统计的分类名/层级解析改为 sync ∪ 全量目录合并（以全量为准），挂在新子分类下的账单不再显示空分类名、统计归并一级分类正确。
+
+### Notes
+
+- 实测证据：离线测试 126 个全过（含权限边界新增 19 个：档位判定、普通用户前端拦截的零请求断言——预热档位缓存后被拦操作在 FakeServer 侧请求计数为 0、会员放行、8888/9002 翻译兜底）。真实账号实测（`qj_verify_v080.py`）11/13 PASS：标签组与单标签新建、批量改 tags+flag、分类 reorder3、信用卡资产、usercard 全周期、导入全链路、statend、改名往返、清理与终态回基线均 PASS；仅 B2/B3 两项 FAIL——脚本预期「一笔账单挂 2 个标签」，与服务端多标签丢弃 extra 的实测行为冲突（详见 Fixed 第三条）；后经 Pai 在 App 实证，单标签为普通用户权限口径（每笔限 1 个标签），口径已定，按此发布。权限边界专项实测（2026-12-04，零写脏）：测试账号档位识别为 free（vip 三字段 -1）、标签计数 4 与账号实际一致、2 标签建账被提交前拦截且账单数前后不变、预算读取被前端拦截（MEMBERSHIP，未发请求）。
+- MCP 工具 76 → 86（新增 10 个）。
+
 ## [0.7.0] - 2026-12-03
 
 ### Added

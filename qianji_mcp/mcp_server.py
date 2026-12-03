@@ -6,7 +6,7 @@
   qianji_status     登录态 + 账本列表 + 主币种（/client/init）
   qianji_books      账本列表与成员（/book/list）
   qianji_bills      按账本+日期范围拉账单（/syncv2/pull 全量分页后本地过滤）
-  qianji_categories 分类层级（同步结果）
+  qianji_categories 分类层级（/category/listv2 全量目录）
   qianji_budget     月/年预算与剩余（/budget/list）
   qianji_stats      本地统计（不对上游发统计请求，上游无此 API）
   qianji_add_bill   记一笔普通账单（唯一写工具；写入后回拉核验才算成功）
@@ -17,7 +17,7 @@
 import json
 import sys
 
-from .client import QianjiClient, QianjiError
+from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
 from .session_store import load_session
 from .stats import compute_stats, bill_date
 
@@ -87,6 +87,10 @@ def tool_bills(args):
     date_to = args.get("to")
     limit = int(args.get("limit", 200))
     result = _fetch_bills(client, bookid)
+    # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
+    cat_names = {str(c.get("id")): c.get("name") for c in result["categories"]}
+    for c in client.list_categories(bookid=None):
+        cat_names[str(c.get("id"))] = c.get("name")
     bills = []
     for b in result["bills"]:
         d = bill_date(b["time"])
@@ -96,6 +100,7 @@ def tool_bills(args):
             continue
         item = dict(b)
         item["date"] = d
+        item["category_name"] = cat_names.get(str(b.get("cateid")), "")
         bills.append(item)
     bills.sort(key=lambda x: (x["time"], x["id"]))
     total = len(bills)
@@ -112,12 +117,9 @@ def tool_bills(args):
 def tool_categories(args):
     client = get_client()
     bookid = str(args.get("bookid", "-1"))
-    result = _fetch_bills(client, bookid)
-    cats = [
-        c for c in result["categories"]
-        if str(c.get("bookid")) in (bookid, "-1")
-    ]
-    cats.sort(key=lambda c: (c.get("level") or 1, str(c.get("id"))))
+    # 全量目录（/category/listv2）：sync 只带子集，新建子分类不在里面。
+    # 顺序为目录树序：父分类后紧跟其子分类，不再按 (level, id) 平铺排序。
+    cats = client.list_categories(bookid=bookid)
     return {"list": cats, "count": len(cats), "bookid": bookid}
 
 
@@ -177,6 +179,7 @@ def tool_add_bill(args):
         when=_when_from_date(args.get("date")),
         currency=args.get("currency"),
         base_money=args.get("base_money"),
+        tags=args.get("tags"),
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
@@ -205,6 +208,7 @@ def tool_add_bills(args):
             "when": _when_from_date(item.get("date")),
             "currency": item.get("currency"),
             "base_money": item.get("base_money"),
+            "tags": item.get("tags"),
         })
     created = client.create_bills(specs)
     return {"bills": created, "count": len(created)}
@@ -236,6 +240,8 @@ def tool_update_bill(args):
         bill_type=bill_type,
         remark=str(args["remark"]) if args.get("remark") is not None else None,
         when=_when_from_date(args.get("date")),
+        tags=args.get("tags"),
+        flag=args.get("flag"),
     )
 
 
@@ -305,7 +311,8 @@ def tool_create_category(args):
         parent_id = str(client.resolve_category(bookid, str(args["parent"]), cate_type)["id"])
     return {"category": client.create_category(
         name=args.get("name"), cate_type=cate_type,
-        bookid=bookid, icon=args.get("icon"), parent_id=parent_id)}
+        bookid=bookid, icon=args.get("icon"), parent_id=parent_id),
+        "note": CATEGORY_SYNC_NOTE}
 
 
 def tool_update_category(args):
@@ -381,7 +388,8 @@ def tool_batch_modify(args):
     return client.batch_modify_bills(
         [str(x) for x in args.get("ids") or []],
         category_id=category_id, remark=args.get("remark"),
-        when=_when_from_date(args.get("date")), bookid=bookid)
+        when=_when_from_date(args.get("date")), bookid=bookid,
+        tags=args.get("tags"), flag=args.get("flag"))
 
 
 def tool_batch_delete(args):
@@ -524,7 +532,8 @@ def tool_create_categories(args):
     if args.get("parent"):
         parent_id = str(client.resolve_category(bookid, str(args["parent"]), cate_type)["id"])
     return {"categories": client.create_categories(
-        names, cate_type=cate_type, bookid=bookid, parent_id=parent_id)}
+        names, cate_type=cate_type, bookid=bookid, parent_id=parent_id),
+        "note": CATEGORY_SYNC_NOTE}
 
 
 def tool_move_subcategory(args):
@@ -692,6 +701,90 @@ def tool_user_cards(args):
     return {"cards": get_client().list_user_cards()}
 
 
+def tool_create_user_card(args):
+    if not args.get("cardno"):
+        raise QianjiError("PARAM", "新建卡片需要卡号 cardno")
+    return {"card": get_client().create_user_card(
+        cardno=str(args["cardno"]), card_type=args.get("type", 0),
+        bank=str(args.get("bank", "")), owner=str(args.get("owner", "")),
+        remark=str(args.get("remark", "")))}
+
+
+def tool_update_user_card(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "改卡片需要卡片 id")
+    return {"card": get_client().update_user_card(
+        str(args["id"]), cardno=args.get("cardno"), card_type=args.get("type"),
+        bank=args.get("bank"), owner=args.get("owner"), remark=args.get("remark"))}
+
+
+def tool_delete_user_card(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "删卡片需要卡片 id")
+    return get_client().delete_user_card(str(args["id"]))
+
+
+def tool_reorder_user_cards(args):
+    ids = args.get("ids")
+    if not isinstance(ids, list) or len(ids) < 2:
+        raise QianjiError("PARAM", "排序需要至少两张卡片（ID 数组）")
+    return get_client().reorder_user_cards([str(x) for x in ids])
+
+
+def tool_reorder_categories(args):
+    groups = args.get("groups")
+    if not isinstance(groups, list) or not groups:
+        raise QianjiError("PARAM", "分类排序需要 groups（数字嵌套数组，第一组为顶层分类）")
+    return get_client().reorder_categories(groups)
+
+
+def tool_create_credit_asset(args):
+    for key in ("name", "money", "statedate", "paydate", "statein", "limit"):
+        if args.get(key) in (None, ""):
+            raise QianjiError("PARAM", f"信用卡资产需要 {key}")
+    return {"asset": get_client().create_credit_asset(
+        name=args.get("name"), money=args.get("money"),
+        statedate=args.get("statedate"), paydate=args.get("paydate"),
+        statein=args.get("statein"), limit=args.get("limit"),
+        currency=args.get("currency") or "CNY")}
+
+
+def tool_import_file(args):
+    csv_text = args.get("csv_text") or args.get("csv")
+    if not csv_text:
+        raise QianjiError("PARAM", "导入需要 csv_text（模板 CSV 全文）")
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("book"))
+    assetid = "-1"
+    if args.get("asset"):
+        assetid = _asset_by_ref(client, str(args["asset"]))["id"]
+    return client.import_template_file(
+        str(csv_text), bookid=bookid, assetid=assetid,
+        filename=str(args.get("filename") or "import.csv"),
+        pt=int(args.get("pt", 77)))
+
+
+def tool_import_delete_pack(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "删导入包需要包 id")
+    return get_client().import_delete_pack(str(args["id"]))
+
+
+def tool_set_asset_statend(args):
+    if not args.get("asset") or not args.get("month"):
+        raise QianjiError("PARAM", "需要资产名称或 id 与 month（YYYYMM）")
+    client = get_client()
+    asset = _asset_by_ref(client, str(args["asset"]))
+    return client.set_asset_statend(asset["id"], str(args["month"]))
+
+
+def tool_update_user_profile(args):
+    if args.get("name") is None and args.get("avatar") is None:
+        raise QianjiError("PARAM", "至少提供 name 或 avatar 其一")
+    return get_client().update_user_profile(
+        name=args.get("name"), avatar=args.get("avatar"))
+
+
 def tool_import_platforms(args):
     return get_client().import_platforms()
 
@@ -719,9 +812,14 @@ def tool_stats(args):
     # 口径与 CLI/验收一致：不传 bookid = 全部账本合计；传了（含 "-1" 主账本）才按账本过滤。
     bookid_arg = args.get("bookid")
     result = _fetch_bills(client, str(bookid_arg) if bookid_arg is not None else "-1")
+    # 分类层级以全量目录为准（sync 子集缺子分类时归并到一级会算错）。
+    cats = {(str(c.get("bookid")), str(c.get("id"))): c
+            for c in result["categories"]}
+    for c in client.list_categories(bookid=None):
+        cats[(str(c.get("bookid")), str(c.get("id")))] = c
     return compute_stats(
         result["bills"],
-        result["categories"],
+        list(cats.values()),
         date_from=args.get("from"),
         date_to=args.get("to"),
         bookid=str(bookid_arg) if bookid_arg is not None else None,
@@ -760,7 +858,7 @@ TOOLS = [
     },
     {
         "name": "qianji_categories",
-        "description": "列出指定账本的分类层级（只读，来自同步结果）",
+        "description": "列出指定账本的分类层级（只读，来自 /category/listv2 全量目录，含同步结果里没有的新子分类）",
         "inputSchema": {
             "type": "object",
             "properties": {"bookid": {"type": "string"}},
@@ -796,6 +894,7 @@ TOOLS = [
                 "date": {"type": "string"},
                 "currency": {"type": "string"},
                 "base_money": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["money", "category"],
         },
@@ -821,6 +920,7 @@ TOOLS = [
                             "date": {"type": "string"},
                             "currency": {"type": "string"},
                             "base_money": {"type": "string"},
+                            "tags": {"type": "array", "items": {"type": "string"}},
                         },
                         "required": ["money", "category"],
                     },
@@ -838,7 +938,7 @@ TOOLS = [
     },
     {
         "name": "qianji_update_bill",
-        "description": "修改一笔普通账单（写入）。id 必填；money/category/type/remark/date 均为可选，只改给出的项；改 type 时必须同时给 category。带资产关联/图片/外币/标签或已关联退款报销的账单会拒绝。写入后回拉核验",
+        "description": "修改一笔普通账单（写入）。id 必填；money/category/type/remark/date 均为可选，只改给出的项；改 type 时必须同时给 category。tags 为标签 ID 数组（[] 清空，不给保留原标签）；flag 为位掩码（1=不计收支、2=不计预算，可叠加）。带资产关联/图片/外币或已关联退款报销的账单会拒绝。写入后回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -848,6 +948,8 @@ TOOLS = [
                 "type": {"type": "integer", "enum": [0, 1, 5]},
                 "remark": {"type": "string"},
                 "date": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "flag": {"type": "integer"},
             },
             "required": ["id"],
         },
@@ -1031,7 +1133,7 @@ TOOLS = [
     },
     {
         "name": "qianji_batch_modify_bills",
-        "description": "批量改账（写入）：对多笔普通账单统一改分类/备注/日期/账本。ids 为账单 ID 数组；带退款/报销关联或资产关联的账单会被整体拒绝。写入后逐笔回拉核验",
+        "description": "批量改账（写入）：对多笔普通账单统一改分类/备注/日期/账本。ids 为账单 ID 数组；带退款/报销关联或资产关联的账单会被整体拒绝。tags 为标签 ID 数组（[] 清空）；flag 为位掩码（1=不计收支、2=不计预算，可叠加）。写入后逐笔回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1041,6 +1143,8 @@ TOOLS = [
                 "remark": {"type": "string"},
                 "date": {"type": "string"},
                 "book": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "flag": {"type": "integer"},
             },
             "required": ["ids"],
         },
@@ -1513,9 +1617,137 @@ TOOLS = [
     },
     {
         "name": "qianji_user_cards",
-        "description": "用户卡片列表（只读；usercard，疑似证件/会员卡管理，写口径未确证）",
+        "description": "卡包卡片列表（只读；usercard：银行卡/存折/债券/信用卡的卡号整理器，非资产）",
         "inputSchema": {"type": "object", "properties": {}},
         "handler": tool_user_cards,
+    },
+    {
+        "name": "qianji_create_user_card",
+        "description": "新建卡包卡片（写入）。cardno 卡号必填；type 0=普通（默认）/1=信用卡/2=存折/3=债券/4=其他；bank/owner/remark 可选。服务端会给卡号加空格分段。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cardno": {"type": "string"},
+                "type": {"type": "integer", "enum": [0, 1, 2, 3, 4]},
+                "bank": {"type": "string"},
+                "owner": {"type": "string"},
+                "remark": {"type": "string"},
+            },
+            "required": ["cardno"],
+        },
+        "handler": tool_create_user_card,
+    },
+    {
+        "name": "qianji_update_user_card",
+        "description": "修改卡包卡片（写入）。id 必填；cardno/type/bank/owner/remark 只改给出的项。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "cardno": {"type": "string"},
+                "type": {"type": "integer", "enum": [0, 1, 2, 3, 4]},
+                "bank": {"type": "string"},
+                "owner": {"type": "string"},
+                "remark": {"type": "string"},
+            },
+            "required": ["id"],
+        },
+        "handler": tool_update_user_card,
+    },
+    {
+        "name": "qianji_delete_user_card",
+        "description": "删除卡包卡片（写入）。id 必填；删除后回拉确认不存在",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_delete_user_card,
+    },
+    {
+        "name": "qianji_reorder_user_cards",
+        "description": "卡包卡片排序（写入）。ids 为卡片 ID 数组，按给定顺序提交；回拉顺序核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+            "required": ["ids"],
+        },
+        "handler": tool_reorder_user_cards,
+    },
+    {
+        "name": "qianji_reorder_categories",
+        "description": "分类排序（写入）。groups 为数字嵌套数组：第一组为顶层分类 ID 顺序，其后每组为一个父分类的子分类 ID 顺序；服务端按下标重写 sort。写入后回拉 sort 与顺序核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "groups": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+            },
+            "required": ["groups"],
+        },
+        "handler": tool_reorder_categories,
+    },
+    {
+        "name": "qianji_create_credit_asset",
+        "description": "新建信用卡资产（写入，type=2/stype=21）。name/money 必填；statedate 账单日、paydate 还款日、statein 免息期天数、limit 额度必填；credit 信息原样落库。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "money": {"type": "string"},
+                "statedate": {"type": "integer"},
+                "paydate": {"type": "string"},
+                "statein": {"type": "integer"},
+                "limit": {"type": "number"},
+                "currency": {"type": "string"},
+            },
+            "required": ["name", "money", "statedate", "paydate", "statein", "limit"],
+        },
+        "handler": tool_create_credit_asset,
+    },
+    {
+        "name": "qianji_import_file",
+        "description": "第三方模板导入写链路（写入）。csv_text 为模板 CSV 全文（列序：日期,类型,金额,分类,子分类,账户,备注；pt 缺省 77）；book/asset 可填名称或 ID。流程：拿七牛凭证 → 上传 → 提交 → 确认落账，返回导入包与落账账单 ID",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "csv_text": {"type": "string"},
+                "book": {"type": "string"},
+                "asset": {"type": "string"},
+                "filename": {"type": "string"},
+                "pt": {"type": "integer"},
+            },
+            "required": ["csv_text"],
+        },
+        "handler": tool_import_file,
+    },
+    {
+        "name": "qianji_import_delete_pack",
+        "description": "删除第三方账单导入包（写入）。id 为导入包 ID；删除后回拉确认不存在",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_import_delete_pack,
+    },
+    {
+        "name": "qianji_set_asset_statend",
+        "description": "设置资产统计截止月（写入，仅隐藏资产可用）。asset 为资产名称或 ID，month 为 YYYYMM（如 202612）；落 extra.emonth。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"asset": {"type": "string"}, "month": {"type": "string"}},
+            "required": ["asset", "month"],
+        },
+        "handler": tool_set_asset_statend,
+    },
+    {
+        "name": "qianji_update_user_profile",
+        "description": "改个人资料（写入）。name 或 avatar 至少给一个；只含变更字段提交。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "avatar": {"type": "string"}},
+        },
+        "handler": tool_update_user_profile,
     },
     {
         "name": "qianji_import_platforms",
