@@ -6,6 +6,20 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- 转账与信用卡还款：`qianji transfer` / `qianji repay` 命令与 `qianji_transfer` / `qianji_repayment` 工具。money 为来源总出账，可带手续费或优惠（二选一），账单金额 = 出账 − |手续费/优惠| 即目标实际入账；成功标准含回拉账单核对与两资产余额变动核对。协议依据官方 4.5.6 客户端逆向与参考实现，含费情形已在真实服务端验证余额口径。
+- 资产删除：`qianji asset-delete` 与 `qianji_delete_asset`（`/asset/delete`，参数名为 did；回拉核验确实消失）。
+- 分类全套：创建改走现行端点 `/category/submitv2`，`category-add --parent` 支持子分类；新增 `category-edit` / `category-delete` 命令与 `qianji_update_category` / `qianji_delete_category` 工具。
+- 标签全套：`qianji tags`、`tag-group-add/edit/delete`、`tag-add/edit/delete/archive` 命令与对应的 8 个 MCP 工具（submitgroup 的 v 为组名纯字符串；submittag 的 v 为 JSON；归档端点为状态开关，本工具做了幂等处理）。
+
+### Notes
+
+- 本版多项协议来自官方 Android 4.5.6 客户端网络层的全量逆向（端点名与参数名逐一核对），全部写操作均已在测试账号实测并回拉核验。
+- 仍未提供：借贷创建（登记通道未研究通）、账本创建与预算写入（接口与载荷已确证，但需钱迹会员账号验证）。
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

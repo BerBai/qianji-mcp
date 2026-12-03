@@ -106,6 +106,7 @@ class FakeServer:
         self.store = {str(b["id"]): dict(b) for b in bills}
         self.assets = {}
         self.categories = []
+        self.tag_groups = []
 
     def __call__(self, url, headers, body_str):
         path = url.replace("https://api.qianjiapp.com", "")
@@ -119,6 +120,16 @@ class FakeServer:
                 bid = str(bill["id"])
                 result["update_ids" if bid in self.store else "new_ids"].append(bid)
                 self.store[bid] = dict(bill)
+                if str(bill.get("type")) in ("2", "3"):
+                    from decimal import Decimal
+                    adj = Decimal(str((bill.get("extra") or {}).get("transfee", 0)))
+                    stored_amt = Decimal(str(bill["money"]))
+                    src = self.assets.get(str(bill.get("fromid")))
+                    dst = self.assets.get(str(bill.get("targetid")))
+                    if src is not None:
+                        src["money"] = str(Decimal(str(src["money"])) - stored_amt - abs(adj))
+                    if dst is not None:
+                        dst["money"] = str(Decimal(str(dst["money"])) + stored_amt)
             for bid in bills.get("dellist", []):
                 self.store.pop(str(bid), None)
                 result["del_ids"].append(str(bid))
@@ -176,17 +187,80 @@ class FakeServer:
         if path == "/asset/list":
             return json.dumps({"ec": 200, "data": {
                 "list": [dict(a) for a in self.assets.values()], "groups": []}})
-        if path == "/category/submit":
+        if path == "/category/submitv2":
+            did = form.get("did", [None])[0]
+            if did:
+                cat = next(c for c in self.categories if c["id"] == did)
+                cat["name"] = form["v"][0]
+                if form.get("icon"):
+                    cat["icon"] = form["icon"][0]
+                return json.dumps({"ec": 200, "data": dict(cat)})
+            parentid = form.get("parentid", ["-1"])[0]
             cat = {
                 "id": str(177000000 + len(self.categories) + 1),
                 "name": form["v"][0], "type": form.get("t", ["0"])[0],
                 "bookid": form.get("bookid", ["-1"])[0],
                 "icon": form.get("icon", [None])[0],
-                "parentid": "-1", "level": "1", "sort": "500",
-                "userid": "u-test", "editable": "1",
+                "parentid": parentid,
+                "level": "2" if parentid != "-1" else "1",
+                "sort": "500", "userid": "u-test", "editable": "1",
             }
             self.categories.append(cat)
             return json.dumps({"ec": 200, "data": dict(cat)})
+        if path == "/category/deletev2":
+            did = form["did"][0]
+            self.categories = [c for c in self.categories if c["id"] != did]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/asset/delete":
+            self.assets.pop(form["did"][0], None)
+            return json.dumps({"ec": 200, "data": {
+                "list": [dict(a) for a in self.assets.values()]}})
+        if path == "/tag/list":
+            return json.dumps({"ec": 200, "data": {
+                "list": [dict(g, tags=[dict(t) for t in g["tags"]])
+                         for g in self.tag_groups]}})
+        if path == "/tag/submitgroup":
+            did = form.get("did", [None])[0]
+            if did:
+                group = next(g for g in self.tag_groups if g["id"] == did)
+                group["name"] = form["v"][0]
+                return json.dumps({"ec": 200, "data": dict(group)})
+            group = {"id": f"g{len(self.tag_groups) + 1}", "name": form["v"][0],
+                     "sort": "500", "userid": "u-test", "tags": []}
+            self.tag_groups.append(group)
+            return json.dumps({"ec": 200, "data": {k: v for k, v in group.items() if k != "tags"}})
+        if path == "/tag/submittag":
+            spec = json.loads(form["v"][0])
+            did = form.get("did", [None])[0]
+            if did:
+                for g in self.tag_groups:
+                    for t in g["tags"]:
+                        if t["id"] == did:
+                            t.update({"name": spec["name"], "color": spec["color"]})
+                            return json.dumps({"ec": 200, "data": dict(t)})
+                raise AssertionError("tag not found")
+            group = next(g for g in self.tag_groups if g["id"] == str(spec["groupid"]))
+            tag = {"id": f"t{sum(len(g['tags']) for g in self.tag_groups) + 1}",
+                   "name": spec["name"], "color": spec["color"],
+                   "groupid": group["id"], "sort": "1000", "userid": "u-test"}
+            group["tags"].append(tag)
+            return json.dumps({"ec": 200, "data": dict(tag)})
+        if path == "/tag/deletetag":
+            did = form["did"][0]
+            for g in self.tag_groups:
+                g["tags"] = [t for t in g["tags"] if t["id"] != did]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/tag/deletegroup":
+            did = form["did"][0]
+            self.tag_groups = [g for g in self.tag_groups if g["id"] != did]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/tag/archivetag":
+            did = form["did"][0]
+            for g in self.tag_groups:
+                for t in g["tags"]:
+                    if t["id"] == did:
+                        t["status"] = "1" if t.get("status") == "2" else "2"
+            return json.dumps({"ec": 200, "data": {}})
         if path == "/category/listv2":
             return json.dumps({"ec": 200, "data": {
                 "list": [dict(c) for c in self.categories]}})
@@ -379,6 +453,79 @@ class CurrencyBatchTest(unittest.TestCase):
         self.assertTrue(all(b["verified"] for b in created))
         self.assertEqual(created[1]["money"], "85.19")
         self.assertEqual(len(server.store), 2)
+
+    def _two_assets(self, client):
+        a = client.submit_asset(name="甲账户", money="200")
+        b = client.submit_asset(name="乙账户", money="50")
+        return a, b
+
+    def test_transfer_moves_balances(self):
+        client, server = server_client([])
+        a, b = self._two_assets(client)
+        out = client.create_transfer("-1", a["id"], b["id"], "30")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["stored_money"], "30")
+        assets = {x["id"]: x for x in client.list_assets()}
+        self.assertEqual(assets[a["id"]]["money"], "170")
+        self.assertEqual(assets[b["id"]]["money"], "80")
+
+    def test_transfer_with_fee(self):
+        client, server = server_client([])
+        a, b = self._two_assets(client)
+        out = client.create_transfer("-1", a["id"], b["id"], "100", fee="2.5")
+        self.assertEqual(out["stored_money"], "97.5")
+        self.assertEqual(out["transfee"], "2.5")
+        from decimal import Decimal
+        assets = {x["id"]: x for x in client.list_assets()}
+        self.assertEqual(Decimal(assets[a["id"]]["money"]), Decimal("100"))
+        self.assertEqual(Decimal(assets[b["id"]]["money"]), Decimal("147.5"))
+
+    def test_transfer_fee_and_discount_conflict(self):
+        client, _ = server_client([])
+        a, b = self._two_assets(client)
+        with self.assertRaises(QianjiError):
+            client.create_transfer("-1", a["id"], b["id"], "10",
+                                   fee="1", discount="1")
+
+    def test_repayment_type(self):
+        client, server = server_client([])
+        a, b = self._two_assets(client)
+        out = client.create_transfer("-1", a["id"], b["id"], "10", credit=True)
+        self.assertEqual(out["type"], 3)
+
+    def test_delete_asset(self):
+        client, server = server_client([])
+        a, _b = self._two_assets(client)
+        out = client.delete_asset(a["id"])
+        self.assertTrue(out["verified"])
+        self.assertNotIn(a["id"], [x["id"] for x in client.list_assets(include_hidden=True)])
+
+    def test_subcategory_and_category_edit_delete(self):
+        client, _ = server_client([])
+        parent = client.create_category(name="父类目")
+        sub = client.create_category(name="子类目", parent_id=parent["id"])
+        self.assertEqual(str(sub["parentid"]), str(parent["id"]))
+        self.assertEqual(str(sub["level"]), "2")
+        renamed = client.update_category(sub["id"], name="子类目改")
+        self.assertEqual(renamed["name"], "子类目改")
+        gone = client.delete_category(sub["id"])
+        self.assertTrue(gone["verified"])
+
+    def test_tags_full_cycle(self):
+        client, _ = server_client([])
+        group = client.create_tag_group("场景")
+        self.assertTrue(group["verified"])
+        tag = client.create_tag("出差", group["id"], color="#FF0000")
+        self.assertEqual(tag["name"], "出差")
+        renamed = client.update_tag(tag["id"], name="差旅")
+        self.assertEqual(renamed["name"], "差旅")
+        group2 = client.update_tag_group(group["id"], "场景改")
+        self.assertEqual(group2["name"], "场景改")
+        archived = client.archive_tag(tag["id"])
+        self.assertTrue(archived["verified"])
+        tag2 = client.create_tag("临时", group["id"])
+        self.assertTrue(client.delete_tag(tag2["id"])["verified"])
+        self.assertTrue(client.delete_tag_group(group["id"])["verified"])
 
 
 if __name__ == "__main__":

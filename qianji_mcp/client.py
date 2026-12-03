@@ -599,6 +599,106 @@ class QianjiClient:
             raise QianjiError("PARAM", "批量记账至少需要一笔")
         return self._submit_bills(specs, verify=True)
 
+    # ---------- 写入：转账与信用卡还款 ----------
+    def create_transfer(self, bookid, from_id, target_id, money, fee=0,
+                        discount=0, remark="", when=None, credit=False):
+        """转账（type=2）或信用卡还款（type=3），资产间划转。
+
+        金额口径（参考实现对 APK 行为的还原，沙箱实测无费情形）：
+        money 为来源资产的总出账；transfee = 手续费（正）或优惠（负），
+        两者不能同时大于 0；账单 money = 总出账 − |transfee|，即目标资产
+        的实际入账。成功标准：回拉账单字段一致，且两资产余额变动与口径
+        一致（来源 −money、目标 +账单 money）。
+        """
+        from decimal import Decimal
+
+        amount = self._validate_money(money)
+
+        def _amt(value, label):
+            from decimal import Decimal as D, InvalidOperation
+
+            try:
+                d = D(str(value))
+            except InvalidOperation:
+                raise QianjiError("MONEY", f"{label}无效")
+            if d < 0 or d > D("999999999.99") or d != d.quantize(D("0.01")):
+                raise QianjiError("MONEY", f"{label}必须不小于 0、最多两位小数")
+            return d
+
+        fee_d = _amt(fee, "手续费")
+        dis_d = _amt(discount, "优惠金额")
+        if fee_d > 0 and dis_d > 0:
+            raise QianjiError("PARAM", "手续费与优惠不能同时大于 0")
+        if fee_d > amount or dis_d > amount:
+            raise QianjiError("PARAM", "手续费/优惠不能大于转账金额")
+        adjustment = fee_d if fee_d > 0 else -dis_d
+        stored = amount - abs(adjustment)
+        assets = {a["id"]: a for a in self.list_assets(include_hidden=True)}
+        if str(from_id) not in assets:
+            raise QianjiError("ASSET_NOT_FOUND", "来源资产不存在")
+        if str(target_id) not in assets:
+            raise QianjiError("ASSET_NOT_FOUND", "目标资产不存在")
+        if str(from_id) == str(target_id):
+            raise QianjiError("PARAM", "来源与目标资产不能相同")
+        src, dst = assets[str(from_id)], assets[str(target_id)]
+        before_src = Decimal(str(src["money"]))
+        before_dst = Decimal(str(dst["money"]))
+        now = int(time.time())
+        ts = int(when) if when is not None else now
+        bill_id = self.new_bill_id()
+        bill_type = 3 if credit else 2
+        adj_token = str(int(adjustment)) if adjustment == adjustment.to_integral_value() \
+            else format(adjustment, "f")
+        parts = [
+            f'"id":{bill_id}',
+            f'"userid":{json.dumps(self.session.get("uid", ""))}',
+            f'"bookid":{int(bookid)}',
+            f'"time":{ts}',
+            f'"type":{bill_type}',
+            f'"money":{format(stored, "f")}',
+            f'"remark":{json.dumps(remark or "", ensure_ascii=False)}',
+            '"status":2',
+            '"cateid":-1',
+            '"assetid":-1',
+            f'"fromid":{int(from_id)}',
+            f'"targetid":{int(target_id)}',
+            f'"fromact":{json.dumps(src.get("name", ""), ensure_ascii=False)}',
+            f'"targetact":{json.dumps(dst.get("name", ""), ensure_ascii=False)}',
+            f'"descinfo":{json.dumps(str(src.get("name", "")) + "->" + str(dst.get("name", "")), ensure_ascii=False)}',
+            f'"createtime":{now}',
+            f'"updatetime":{now}',
+            '"platform":0',
+            '"images":[]',
+            f'"extra":{{"transfee":{adj_token}}}',
+        ]
+        payload = '{"bills":{"changelist":[{' + ",".join(parts) + "}]}}"
+        data = self.call("/bill/syncall", {"v": payload})
+        self._check_sync_result(data, "new_ids", bill_id)
+        pulled = self.sync_pull_all(str(bookid))
+        found = None
+        for b in pulled["bills"]:
+            if b["id"] == bill_id:
+                found = b
+                break
+        if found is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "写入已被上游接受，但回拉未查到这笔转账，请核查后再重试")
+        if found["type"] != bill_type or str(found.get("fromid")) != str(from_id) or \
+                str(found.get("targetid")) != str(target_id) or \
+                Decimal(str(found["money"])) != stored:
+            raise QianjiError("WRITE_UNCONFIRMED", "回拉到的转账字段与写入不一致")
+        after = {a["id"]: a for a in self.list_assets(include_hidden=True)}
+        if Decimal(str(after[str(from_id)]["money"])) != before_src - amount or \
+                Decimal(str(after[str(target_id)]["money"])) != before_dst + stored:
+            raise QianjiError("WRITE_UNCONFIRMED", "转账已落账，但资产余额变动与预期不一致，请核查")
+        return {
+            "id": bill_id, "type": bill_type, "bookid": str(bookid),
+            "fromid": str(from_id), "targetid": str(target_id),
+            "from_name": src.get("name"), "target_name": dst.get("name"),
+            "money": format(amount, "f"), "stored_money": format(stored, "f"),
+            "transfee": format(adjustment, "f"), "remark": remark or "",
+            "time": ts, "verified": True,
+        }
+
     # ---------- 写入：改账与删账 ----------
     _NUMERIC_KEYS = {
         "id", "bookid", "cateid", "assetid", "fromid", "targetid", "time",
@@ -897,34 +997,217 @@ class QianjiClient:
                 return row
         raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该资产")
 
-    def create_category(self, name, cate_type=0, bookid="-1", icon=None):
-        """新建一级分类（/category/submit：v = 名称字符串，t = 类型）。
+    def _all_categories(self):
+        """全量分类目录（/category/listv2，含子分类展开）。"""
+        data = self.call("/category/listv2", {})
 
-        实测口径（2026-12-03 测试账号）：v 不是 JSON、就是名称本身；
-        收支类型走表单字段 t（0 支出 / 1 收入），图标走 icon；parentid 等
-        字段不被接受，子分类创建未研究通，本方法只建一级分类；带 id 提交
-        也不会改名（会新建），故不提供分类编辑。成功标准：回拉
-        /category/listv2 查到该分类且名称、类型、账本一致。
+        def walk(items):
+            for item in items or []:
+                yield item
+                yield from walk(item.get("sublist"))
+
+        return list(walk(require_list(data, "list")))
+
+    def _find_category(self, category_id):
+        for cat in self._all_categories():
+            if str(cat.get("id")) == str(category_id):
+                return cat
+        return None
+
+    def create_category(self, name, cate_type=0, bookid="-1", icon=None,
+                        parent_id=None):
+        """新建分类（/category/submitv2；2026-12-03 官方 4.5.6 APK 逆向 +
+        测试账号实测）：v = 名称字符串，t = 类型（0 支出 / 1 收入），
+        parent_id 给出时建子分类，icon 可选。旧端点 /category/submit 不
+        接受 parentid，已弃用。成功标准：回拉目录查到且字段一致。
         """
         if int(cate_type) not in (0, 1):
             raise QianjiError("TYPE", "分类类型只支持 0 支出 / 1 收入")
         body = {"v": name, "t": str(int(cate_type)), "bookid": str(bookid)}
+        if parent_id is not None:
+            parent = self._find_category(parent_id)
+            if parent is None:
+                raise QianjiError("CATEGORY", "父分类不存在")
+            if str(parent.get("type")) != str(int(cate_type)):
+                raise QianjiError("CATEGORY", "子分类类型必须与父分类一致")
+            body["parentid"] = str(parent_id)
         if icon:
             body["icon"] = icon
-        data = self.call("/category/submit", body)
+        data = self.call("/category/submitv2", body)
         if not isinstance(data, dict) or data.get("id") is None:
             raise QianjiError("WRITE_UNCONFIRMED", "上游未返回分类对象，写入未确认")
         cid = str(data["id"])
-        cats = self.call("/category/listv2", {})
-        for cat in require_list(cats, "list"):
-            if str(cat.get("id")) == cid:
-                if cat.get("name") != name or str(cat.get("type")) != str(int(cate_type)) \
-                        or str(cat.get("bookid")) != str(bookid):
-                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的分类与提交不一致")
-                row = dict(cat)
+        cat = self._find_category(cid)
+        if cat is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该分类")
+        want_parent = str(parent_id) if parent_id is not None else "-1"
+        if cat.get("name") != name or str(cat.get("type")) != str(int(cate_type)) \
+                or str(cat.get("bookid")) != str(bookid) \
+                or str(cat.get("parentid")) != want_parent:
+            raise QianjiError("WRITE_UNCONFIRMED", "回拉到的分类与提交不一致")
+        row = dict(cat)
+        row["verified"] = True
+        return row
+
+    def update_category(self, category_id, name=None, icon=None):
+        """改分类名称/图标（submitv2 带 did；类型与父级保持不变）。"""
+        current = self._find_category(category_id)
+        if current is None:
+            raise QianjiError("CATEGORY", "分类不存在")
+        if name is None and icon is None:
+            raise QianjiError("PARAM", "至少提供新名称或新图标")
+        body = {
+            "v": name if name is not None else current.get("name"),
+            "t": str(current.get("type")),
+            "bookid": str(current.get("bookid")),
+            "did": str(category_id),
+        }
+        if str(current.get("parentid")) not in ("-1", "None", None):
+            body["parentid"] = str(current.get("parentid"))
+        if icon is not None:
+            body["icon"] = icon
+        elif current.get("icon"):
+            body["icon"] = current["icon"]
+        self.call("/category/submitv2", body)
+        after = self._find_category(category_id)
+        if after is None or after.get("name") != body["v"] or \
+                (icon is not None and after.get("icon") != icon):
+            raise QianjiError("WRITE_UNCONFIRMED", "分类修改后回拉不一致")
+        row = dict(after)
+        row["verified"] = True
+        return row
+
+    def delete_category(self, category_id):
+        """删除分类（/category/deletev2，did 参数）。成功标准：回拉目录已无此分类。"""
+        if self._find_category(category_id) is None:
+            raise QianjiError("CATEGORY", "分类不存在")
+        self.call("/category/deletev2", {"did": str(category_id)})
+        if self._find_category(category_id) is not None:
+            raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该分类")
+        return {"id": str(category_id), "deleted": True, "verified": True}
+
+    # ---------- 写入：资产删除 ----------
+    def delete_asset(self, asset_id):
+        """删除资产（/asset/delete，did 参数；2026-12-03 APK 逆向 + 实测）。
+        成功标准：回拉资产列表已无此资产。"""
+        current = None
+        for a in self.list_assets(include_hidden=True):
+            if a["id"] == str(asset_id):
+                current = a
+                break
+        if current is None:
+            raise QianjiError("ASSET_NOT_FOUND", "资产不存在")
+        self.call("/asset/delete", {"did": str(asset_id)})
+        for a in self.list_assets(include_hidden=True):
+            if a["id"] == str(asset_id):
+                raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该资产")
+        return {"id": str(asset_id), "name": current.get("name"),
+                "deleted": True, "verified": True}
+
+    # ---------- 标签（全套） ----------
+    def list_tags(self):
+        """标签组列表，每组带其 tags（/tag/list）。"""
+        data = self.call("/tag/list", {})
+        return require_list(data, "list")
+
+    def _find_tag(self, tag_id):
+        for group in self.list_tags():
+            for tag in group.get("tags") or []:
+                if str(tag.get("id")) == str(tag_id):
+                    return group, tag
+        return None, None
+
+    def create_tag_group(self, name):
+        """新建标签组（/tag/submitgroup：v = 组名纯字符串，传 JSON 会被当作组名存下）。"""
+        data = self.call("/tag/submitgroup", {"v": name})
+        if not isinstance(data, dict) or data.get("id") is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游未返回标签组对象，写入未确认")
+        gid = str(data["id"])
+        for group in self.list_tags():
+            if str(group.get("id")) == gid and group.get("name") == name:
+                row = dict(group)
                 row["verified"] = True
                 return row
-        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该分类")
+        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该标签组")
+
+    def update_tag_group(self, group_id, name):
+        """改标签组名（submitgroup 带 did）。"""
+        self.call("/tag/submitgroup", {"did": str(group_id), "v": name})
+        for group in self.list_tags():
+            if str(group.get("id")) == str(group_id):
+                if group.get("name") != name:
+                    raise QianjiError("WRITE_UNCONFIRMED", "标签组改名后回拉不一致")
+                row = dict(group)
+                row["verified"] = True
+                return row
+        raise QianjiError("WRITE_UNCONFIRMED", "回拉未查到该标签组")
+
+    def delete_tag_group(self, group_id):
+        """删除标签组（/tag/deletegroup，did 参数）。"""
+        self.call("/tag/deletegroup", {"did": str(group_id)})
+        for group in self.list_tags():
+            if str(group.get("id")) == str(group_id):
+                raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该标签组")
+        return {"id": str(group_id), "deleted": True, "verified": True}
+
+    def create_tag(self, name, group_id, color="#3B82F6"):
+        """新建标签（/tag/submittag：v = JSON{groupid, name, color}）。"""
+        payload = json.dumps(
+            {"groupid": str(group_id), "name": name, "color": color},
+            ensure_ascii=False)
+        data = self.call("/tag/submittag", {"v": payload})
+        if not isinstance(data, dict) or data.get("id") is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游未返回标签对象，写入未确认")
+        _g, tag = self._find_tag(str(data["id"]))
+        if tag is None or tag.get("name") != name:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该标签")
+        row = dict(tag)
+        row["verified"] = True
+        return row
+
+    def update_tag(self, tag_id, name=None, color=None, group_id=None):
+        """改标签（submittag 带 did，未给的字段保持原值）。"""
+        group, tag = self._find_tag(tag_id)
+        if tag is None:
+            raise QianjiError("TAG", "标签不存在")
+        payload = json.dumps({
+            "groupid": str(group_id) if group_id is not None else str(group.get("id")),
+            "name": name if name is not None else tag.get("name"),
+            "color": color if color is not None else tag.get("color"),
+        }, ensure_ascii=False)
+        self.call("/tag/submittag", {"did": str(tag_id), "v": payload})
+        _g2, after = self._find_tag(tag_id)
+        if after is None or after.get("name") != (name if name is not None else tag.get("name")):
+            raise QianjiError("WRITE_UNCONFIRMED", "标签修改后回拉不一致")
+        row = dict(after)
+        row["verified"] = True
+        return row
+
+    def delete_tag(self, tag_id):
+        """删除标签（/tag/deletetag，did 参数）。"""
+        self.call("/tag/deletetag", {"did": str(tag_id)})
+        _g, tag = self._find_tag(tag_id)
+        if tag is not None:
+            raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该标签")
+        return {"id": str(tag_id), "deleted": True, "verified": True}
+
+    def archive_tag(self, tag_id):
+        """归档标签（/tag/archivetag，did 参数）。
+
+        实测口径（2026-12-03）：该端点是开关——归档后标签仍在 /tag/list
+        中，status 由 "1"（启用）变 "2"（归档），再调一次会切回启用。
+        本方法先查状态：已归档则直接返回，不重复触发开关。
+        """
+        _g, tag = self._find_tag(tag_id)
+        if tag is None:
+            raise QianjiError("TAG", "标签不存在")
+        if str(tag.get("status")) == "2":
+            return {"id": str(tag_id), "archived": True, "verified": True}
+        self.call("/tag/archivetag", {"did": str(tag_id)})
+        _g, after = self._find_tag(tag_id)
+        if after is not None and str(after.get("status")) != "2":
+            raise QianjiError("WRITE_UNCONFIRMED", "归档后标签状态未变为已归档")
+        return {"id": str(tag_id), "archived": True, "verified": True}
 
     # ---------- 写入：退款与报销 ----------
     @staticmethod

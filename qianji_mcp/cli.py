@@ -372,17 +372,160 @@ def cmd_asset_edit(client, args):
     return 0
 
 
+def _resolve_asset(client, arg):
+    assets = client.list_assets(include_hidden=True)
+    for a in assets:
+        if a["id"] == str(arg):
+            return a
+    for a in assets:
+        if a.get("name") == arg:
+            return a
+    names = "、".join(str(a.get("name")) for a in assets)
+    raise QianjiError("ASSET_NOT_FOUND", f"找不到资产「{arg}」。现有资产：{names}")
+
+
+def _resolve_category_id(client, bookid, arg, bill_type):
+    cate = client.resolve_category(bookid, arg, bill_type)
+    return str(cate["id"])
+
+
+def cmd_transfer(client, args, credit=False):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    bookid = filter_id if filter_id is not None else "-1"
+    src = _resolve_asset(client, args.from_asset)
+    dst = _resolve_asset(client, args.to_asset)
+    created = client.create_transfer(
+        bookid=bookid, from_id=src["id"], target_id=dst["id"],
+        money=args.money, fee=args.fee or 0, discount=args.discount or 0,
+        remark=args.remark or "", when=_date_when(args.date), credit=credit,
+    )
+    label = "信用卡还款" if credit else "转账"
+    human = (f"已{label}并核验通过：{src.get('name')} → {dst.get('name')}"
+             f"｜出账 {created['money']}｜入账 {created['stored_money']}"
+             f"｜账单 ID {created['id']}")
+    emit(args, created, human)
+    return 0
+
+
+def cmd_repay(client, args):
+    return cmd_transfer(client, args, credit=True)
+
+
+def cmd_asset_delete(client, args):
+    asset = _resolve_asset(client, args.id)
+    out = client.delete_asset(asset["id"])
+    human = f"已删除资产并核验通过：{out.get('name')}｜资产 ID {out['id']}"
+    emit(args, out, human)
+    return 0
+
+
 def cmd_category_add(client, args):
     _pull_id, filter_id = resolve_book(client, args.book)
     bookid = filter_id if filter_id is not None else "-1"
+    cate_type = 1 if args.income else 0
+    parent_id = None
+    if getattr(args, "parent", None):
+        parent_id = _resolve_category_id(client, bookid, args.parent, cate_type)
     created = client.create_category(
-        name=args.name, cate_type=1 if args.income else 0,
-        bookid=bookid, icon=args.icon,
+        name=args.name, cate_type=cate_type,
+        bookid=bookid, icon=args.icon, parent_id=parent_id,
     )
     label = "收入" if args.income else "支出"
     human = (f"已创建{label}分类并核验通过：{created.get('name')}"
-             f"｜账本 {bookid}｜分类 ID {created['id']}")
+             f"｜账本 {bookid}｜分类 ID {created['id']}"
+             + (f"｜父分类 {args.parent}" if parent_id else ""))
     emit(args, created, human)
+    return 0
+
+
+def cmd_category_edit(client, args):
+    updated = client.update_category(args.id, name=args.name, icon=args.icon)
+    human = (f"已修改分类并核验通过：{updated.get('name')}｜分类 ID {updated['id']}")
+    emit(args, updated, human)
+    return 0
+
+
+def cmd_category_delete(client, args):
+    out = client.delete_category(args.id)
+    human = f"已删除分类并核验通过：分类 ID {out['id']}"
+    emit(args, out, human)
+    return 0
+
+
+def cmd_tags(client, args):
+    groups = client.list_tags()
+    if args.json:
+        emit(args, {"groups": groups}, "")
+        return 0
+    if not groups:
+        print("（暂无标签组）")
+        return 0
+    for g in groups:
+        print(f"组 {g.get('name')}（{g.get('id')}）")
+        for t in g.get("tags") or []:
+            print(f"  - {t.get('name')}（{t.get('id')}）{t.get('color') or ''}")
+    return 0
+
+
+def _resolve_tag_group(client, arg):
+    for g in client.list_tags():
+        if str(g.get("id")) == str(arg) or g.get("name") == arg:
+            return g
+    raise QianjiError("TAG", f"找不到标签组「{arg}」")
+
+
+def cmd_tag_group_add(client, args):
+    created = client.create_tag_group(args.name)
+    human = f"已创建标签组并核验通过：{created.get('name')}｜组 ID {created['id']}"
+    emit(args, created, human)
+    return 0
+
+
+def cmd_tag_group_edit(client, args):
+    updated = client.update_tag_group(args.id, args.name)
+    human = f"已修改标签组并核验通过：{updated.get('name')}｜组 ID {updated['id']}"
+    emit(args, updated, human)
+    return 0
+
+
+def cmd_tag_group_delete(client, args):
+    out = client.delete_tag_group(args.id)
+    human = f"已删除标签组并核验通过：组 ID {out['id']}"
+    emit(args, out, human)
+    return 0
+
+
+def cmd_tag_add(client, args):
+    group = _resolve_tag_group(client, args.group)
+    created = client.create_tag(args.name, group["id"], color=args.color or "#3B82F6")
+    human = (f"已创建标签并核验通过：{created.get('name')}"
+             f"｜组 {group.get('name')}｜标签 ID {created['id']}")
+    emit(args, created, human)
+    return 0
+
+
+def cmd_tag_edit(client, args):
+    group_id = None
+    if getattr(args, "group", None):
+        group_id = _resolve_tag_group(client, args.group)["id"]
+    updated = client.update_tag(args.id, name=args.name, color=args.color,
+                                group_id=group_id)
+    human = f"已修改标签并核验通过：{updated.get('name')}｜标签 ID {updated['id']}"
+    emit(args, updated, human)
+    return 0
+
+
+def cmd_tag_delete(client, args):
+    out = client.delete_tag(args.id)
+    human = f"已删除标签并核验通过：标签 ID {out['id']}"
+    emit(args, out, human)
+    return 0
+
+
+def cmd_tag_archive(client, args):
+    out = client.archive_tag(args.id)
+    human = f"已归档标签并核验通过：标签 ID {out['id']}"
+    emit(args, out, human)
     return 0
 
 
@@ -606,13 +749,100 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_asset_edit)
 
-    sp = sub.add_parser("category-add", help="新建一级分类（子分类暂不支持）")
+    sp = sub.add_parser("category-add", help="新建分类（--parent 建子分类）")
     sp.add_argument("--name", required=True, help="分类名称")
     sp.add_argument("--income", action="store_true", help="收入分类（缺省为支出）")
     sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
     sp.add_argument("--icon", help="图标名（如 cateic_lingshi.png）")
+    sp.add_argument("--parent", help="父分类名称或 ID（建子分类时）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_category_add)
+
+    sp = sub.add_parser("category-edit", help="修改分类名称/图标")
+    sp.add_argument("--id", required=True, help="分类 ID")
+    sp.add_argument("--name", help="新名称")
+    sp.add_argument("--icon", help="新图标")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_edit)
+
+    sp = sub.add_parser("category-delete", help="删除分类")
+    sp.add_argument("--id", required=True, help="分类 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_delete)
+
+    sp = sub.add_parser("transfer", help="资产间转账")
+    sp.add_argument("--from", dest="from_asset", required=True, help="来源资产名称或 ID")
+    sp.add_argument("--to", dest="to_asset", required=True, help="目标资产名称或 ID")
+    sp.add_argument("--money", required=True, help="出账金额（两位小数以内）")
+    sp.add_argument("--fee", help="手续费（与优惠二选一）")
+    sp.add_argument("--discount", help="优惠金额（与手续费二选一）")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--date", help="日期 YYYY-MM-DD（缺省今天）")
+    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_transfer)
+
+    sp = sub.add_parser("repay", help="信用卡还款（资产间划转）")
+    sp.add_argument("--from", dest="from_asset", required=True, help="来源资产名称或 ID")
+    sp.add_argument("--to", dest="to_asset", required=True, help="目标资产名称或 ID")
+    sp.add_argument("--money", required=True, help="出账金额（两位小数以内）")
+    sp.add_argument("--fee", help="手续费（与优惠二选一）")
+    sp.add_argument("--discount", help="优惠金额（与手续费二选一）")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--date", help="日期 YYYY-MM-DD（缺省今天）")
+    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_repay)
+
+    sp = sub.add_parser("asset-delete", help="删除资产")
+    sp.add_argument("--id", required=True, help="资产名称或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_delete)
+
+    sp = sub.add_parser("tags", help="标签组与标签列表")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tags)
+
+    sp = sub.add_parser("tag-group-add", help="新建标签组")
+    sp.add_argument("--name", required=True, help="组名")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_group_add)
+
+    sp = sub.add_parser("tag-group-edit", help="修改标签组名")
+    sp.add_argument("--id", required=True, help="组 ID")
+    sp.add_argument("--name", required=True, help="新组名")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_group_edit)
+
+    sp = sub.add_parser("tag-group-delete", help="删除标签组")
+    sp.add_argument("--id", required=True, help="组 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_group_delete)
+
+    sp = sub.add_parser("tag-add", help="新建标签")
+    sp.add_argument("--name", required=True, help="标签名")
+    sp.add_argument("--group", required=True, help="标签组名称或 ID")
+    sp.add_argument("--color", help="颜色，如 #FF0000（缺省 #3B82F6）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_add)
+
+    sp = sub.add_parser("tag-edit", help="修改标签")
+    sp.add_argument("--id", required=True, help="标签 ID")
+    sp.add_argument("--name", help="新名称")
+    sp.add_argument("--color", help="新颜色")
+    sp.add_argument("--group", help="移动到标签组（名称或 ID）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_edit)
+
+    sp = sub.add_parser("tag-delete", help="删除标签")
+    sp.add_argument("--id", required=True, help="标签 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_delete)
+
+    sp = sub.add_parser("tag-archive", help="归档标签")
+    sp.add_argument("--id", required=True, help="标签 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_archive)
 
     sp = sub.add_parser("refund", help="对一笔支出退款")
     sp.add_argument("--id", required=True, help="原支出账单 ID")

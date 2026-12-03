@@ -9,7 +9,7 @@
 
 ## 特性
 
-- **查询 + 常用写操作**：记账、改账、删账、退款、报销/取消报销（均限普通账单：无资产关联、无图片、无外币/手续费；已关联退款报销的账单拒绝改/删）。每次写入后自动回拉核验，核验通过才算成功。转账与外币账单暂不支持。
+- **查询 + 常用写操作**：记账（含外币与批量导入）、改账、删账、退款、报销/取消报销、转账、信用卡还款、资产增删改、分类增删改（含子分类）、标签全套。每次写入后自动回拉核验，核验通过才算成功。
 - **零依赖**：只用 Python 3 标准库，系统自带 `python3` 即可运行，不需要 venv / pip install。
 - **金额无损**：ID 与金额全程按字符串 + Decimal 处理，不用 float。
 - **诚实报错**：上游返回未知结构时直接报错，绝不把异常说成「没有数据」；写入结果不明确时报「未确认」，绝不谎报成功。
@@ -32,7 +32,15 @@
 | `qianji_assets` | 资产账户列表（余额与分组） |
 | `qianji_create_asset` | **新建资产账户**（名称 + 初始余额；写入后回拉核验） |
 | `qianji_update_asset` | **修改资产账户**（名称/余额/图标/颜色/备注） |
-| `qianji_create_category` | **新建一级分类**（支出/收入，可指定账本；子分类暂不支持） |
+| `qianji_create_category` | **新建分类**（支出/收入，可指定账本；parent 给父分类时建子分类） |
+| `qianji_update_category` | **修改分类**（名称/图标） |
+| `qianji_delete_category` | **删除分类** |
+| `qianji_transfer` | **资产间转账**（可带手续费/优惠；余额变动核验） |
+| `qianji_repayment` | **信用卡还款**（资产间划转） |
+| `qianji_delete_asset` | **删除资产** |
+| `qianji_tags` | 标签组与标签列表 |
+| `qianji_create_tag_group` / `qianji_update_tag_group` / `qianji_delete_tag_group` | **标签组增删改** |
+| `qianji_create_tag` / `qianji_update_tag` / `qianji_delete_tag` / `qianji_archive_tag` | **标签增删改与归档** |
 | `qianji_debts` | 借入/借出记录 |
 | `qianji_create_refund` | **对一笔支出退款**（可部分退） |
 | `qianji_reimburse_bill` | **报销一笔待报销账单** |
@@ -129,8 +137,16 @@ qianji import --file bills.csv                  # CSV 批量导入（见下）
 qianji assets                                   # 资产账户与余额
 qianji asset-add --name 现金钱包 --money 100    # 新建资产（写入后自动核验）
 qianji asset-edit --id <资产ID> --money 250     # 改资产余额/名称等
+qianji asset-delete --id <资产ID>               # 删资产
+qianji transfer --from 现金钱包 --to 银行卡 --money 100   # 转账（--fee/--discount 可选）
+qianji repay --from 银行卡 --to 信用卡 --money 500        # 信用卡还款
 qianji category-add --name 宠物                 # 新建支出一级分类
-qianji category-add --name 工资外 --income      # 新建收入分类
+qianji category-add --name 猫粮 --parent 宠物   # 新建子分类
+qianji category-edit --id <分类ID> --name 宠物用品        # 改分类
+qianji category-delete --id <分类ID>            # 删分类
+qianji tags                                     # 标签组与标签
+qianji tag-group-add --name 场景                # 新建标签组
+qianji tag-add --name 出差 --group 场景 --color "#FF0000" # 新建标签
 qianji debts                                    # 借入/借出
 ```
 
@@ -154,7 +170,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-14 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）。
+47 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/资产与分类与标签的增删改，含回拉核验口径）。
 
 ## 版本规范
 
@@ -162,9 +178,8 @@ python3 -m unittest discover -s tests -v
 
 ## 已知限制
 
-- **标签不能通过接口创建**：已逐项探测，未找到标签的创建通道；标签请先在钱迹 App 内建好，本工具可读取并引用。
-- **子分类不能通过接口创建**：分类创建只支持一级分类，子分类的父级字段经多组实测均不被接受。
-- **账本暂不能创建**：创建接口存在，但该功能需要钱迹会员，且载荷尚未在会员账号上验证，本工具暂不提供。
+- **借贷（借入/借出）暂不能创建**：借贷资产经资产提交通道可建出普通资产，但不进借贷列表；借贷登记的通道尚未研究通，本工具只提供借贷的只读查询。
+- **账本与预算写入暂不能用**：创建/写入接口与载荷均已确证（`/book/submit`、`/budget/submitv2`），但两项功能都需要钱迹会员，尚未在会员账号上验证，本工具暂不提供（预算读取不受影响）。
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
 
 ## 协议笔记（踩过的坑）

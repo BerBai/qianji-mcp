@@ -274,9 +274,112 @@ def tool_update_asset(args):
 def tool_create_category(args):
     client = get_client()
     bookid = _resolve_book_id(client, args.get("book"))
+    cate_type = int(args.get("type", 0))
+    parent_id = None
+    if args.get("parent"):
+        parent_id = str(client.resolve_category(bookid, str(args["parent"]), cate_type)["id"])
     return {"category": client.create_category(
-        name=args.get("name"), cate_type=int(args.get("type", 0)),
-        bookid=bookid, icon=args.get("icon"))}
+        name=args.get("name"), cate_type=cate_type,
+        bookid=bookid, icon=args.get("icon"), parent_id=parent_id)}
+
+
+def tool_update_category(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "改分类需要分类 id")
+    return {"category": get_client().update_category(
+        str(args["id"]), name=args.get("name"), icon=args.get("icon"))}
+
+
+def tool_delete_category(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "删分类需要分类 id")
+    return get_client().delete_category(str(args["id"]))
+
+
+def _asset_by_ref(client, ref):
+    for a in client.list_assets(include_hidden=True):
+        if a["id"] == str(ref) or a.get("name") == ref:
+            return a
+    raise QianjiError("ASSET_NOT_FOUND", f"找不到资产「{ref}」")
+
+
+def _do_transfer_tool(args, credit):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("book"))
+    src = _asset_by_ref(client, args.get("from_asset"))
+    dst = _asset_by_ref(client, args.get("to_asset"))
+    return {"transfer": client.create_transfer(
+        bookid=bookid, from_id=src["id"], target_id=dst["id"],
+        money=args.get("money"), fee=args.get("fee") or 0,
+        discount=args.get("discount") or 0,
+        remark=args.get("remark") or "", credit=credit)}
+
+
+def tool_transfer(args):
+    return _do_transfer_tool(args, credit=False)
+
+
+def tool_repayment(args):
+    return _do_transfer_tool(args, credit=True)
+
+
+def tool_delete_asset(args):
+    if not args.get("asset"):
+        raise QianjiError("PARAM", "删资产需要资产名称或 id")
+    client = get_client()
+    asset = _asset_by_ref(client, str(args["asset"]))
+    return client.delete_asset(asset["id"])
+
+
+def tool_tags(args):
+    return {"groups": get_client().list_tags()}
+
+
+def tool_create_tag_group(args):
+    return {"group": get_client().create_tag_group(args.get("name"))}
+
+
+def tool_update_tag_group(args):
+    return {"group": get_client().update_tag_group(
+        str(args.get("id")), args.get("name"))}
+
+
+def tool_delete_tag_group(args):
+    return get_client().delete_tag_group(str(args.get("id")))
+
+
+def _group_by_ref(client, ref):
+    for g in client.list_tags():
+        if str(g.get("id")) == str(ref) or g.get("name") == ref:
+            return g
+    raise QianjiError("TAG", f"找不到标签组「{ref}」")
+
+
+def tool_create_tag(args):
+    client = get_client()
+    group = _group_by_ref(client, args.get("group"))
+    return {"tag": client.create_tag(
+        args.get("name"), group["id"], color=args.get("color") or "#3B82F6")}
+
+
+def tool_update_tag(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "改标签需要标签 id")
+    client = get_client()
+    group_id = None
+    if args.get("group"):
+        group_id = _group_by_ref(client, args["group"])["id"]
+    return {"tag": client.update_tag(
+        str(args["id"]), name=args.get("name"), color=args.get("color"),
+        group_id=group_id)}
+
+
+def tool_delete_tag(args):
+    return get_client().delete_tag(str(args.get("id")))
+
+
+def tool_archive_tag(args):
+    return get_client().archive_tag(str(args.get("id")))
 
 
 def tool_create_refund(args):
@@ -511,7 +614,7 @@ TOOLS = [
     },
     {
         "name": "qianji_create_category",
-        "description": "新建一级分类（写入）。name 必填；type 0 支出（缺省）/ 1 收入；book 账本名或 ID（缺省默认账本）；icon 图标名可选。子分类暂不支持。写入后回拉核验",
+        "description": "新建分类（写入）。name 必填；type 0 支出（缺省）/ 1 收入；book 账本名或 ID（缺省默认账本）；icon 图标名可选；parent 为父分类名或 ID 时建子分类（类型须与父分类一致）。写入后回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -519,10 +622,166 @@ TOOLS = [
                 "type": {"type": "integer"},
                 "book": {"type": "string"},
                 "icon": {"type": "string"},
+                "parent": {"type": "string"},
             },
             "required": ["name"],
         },
         "handler": tool_create_category,
+    },
+    {
+        "name": "qianji_update_category",
+        "description": "修改分类名称或图标（写入）。id 必填，name/icon 至少给一项。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "icon": {"type": "string"},
+            },
+            "required": ["id"],
+        },
+        "handler": tool_update_category,
+    },
+    {
+        "name": "qianji_delete_category",
+        "description": "删除分类（写入）。写入后回拉核验确实消失",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_delete_category,
+    },
+    {
+        "name": "qianji_transfer",
+        "description": "资产间转账（写入）。from_asset/to_asset 为资产名称或 ID；money 为来源总出账；fee/discount 二选一，账单金额 = 出账 − |手续费或优惠| 即目标实际入账。成功标准含两资产余额变动核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_asset": {"type": "string"},
+                "to_asset": {"type": "string"},
+                "money": {"type": "string"},
+                "fee": {"type": "string"},
+                "discount": {"type": "string"},
+                "remark": {"type": "string"},
+                "book": {"type": "string"},
+            },
+            "required": ["from_asset", "to_asset", "money"],
+        },
+        "handler": tool_transfer,
+    },
+    {
+        "name": "qianji_repayment",
+        "description": "信用卡还款（写入，资产间划转）。参数与转账相同",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_asset": {"type": "string"},
+                "to_asset": {"type": "string"},
+                "money": {"type": "string"},
+                "fee": {"type": "string"},
+                "discount": {"type": "string"},
+                "remark": {"type": "string"},
+                "book": {"type": "string"},
+            },
+            "required": ["from_asset", "to_asset", "money"],
+        },
+        "handler": tool_repayment,
+    },
+    {
+        "name": "qianji_delete_asset",
+        "description": "删除资产（写入）。asset 为资产名称或 ID。写入后回拉核验确实消失",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"asset": {"type": "string"}},
+            "required": ["asset"],
+        },
+        "handler": tool_delete_asset,
+    },
+    {
+        "name": "qianji_tags",
+        "description": "标签组与标签列表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_tags,
+    },
+    {
+        "name": "qianji_create_tag_group",
+        "description": "新建标签组（写入）。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+        "handler": tool_create_tag_group,
+    },
+    {
+        "name": "qianji_update_tag_group",
+        "description": "修改标签组名（写入）。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+            "required": ["id", "name"],
+        },
+        "handler": tool_update_tag_group,
+    },
+    {
+        "name": "qianji_delete_tag_group",
+        "description": "删除标签组（写入）。写入后回拉核验确实消失",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_delete_tag_group,
+    },
+    {
+        "name": "qianji_create_tag",
+        "description": "新建标签（写入）。group 为标签组名称或 ID；color 缺省 #3B82F6。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "group": {"type": "string"},
+                "color": {"type": "string"},
+            },
+            "required": ["name", "group"],
+        },
+        "handler": tool_create_tag,
+    },
+    {
+        "name": "qianji_update_tag",
+        "description": "修改标签（写入）：改名、改色或移动到另一标签组。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "color": {"type": "string"},
+                "group": {"type": "string"},
+            },
+            "required": ["id"],
+        },
+        "handler": tool_update_tag,
+    },
+    {
+        "name": "qianji_delete_tag",
+        "description": "删除标签（写入）。写入后回拉核验确实消失",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_delete_tag,
+    },
+    {
+        "name": "qianji_archive_tag",
+        "description": "归档标签（写入）：归档后不再出现在活动标签列表。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_archive_tag,
     },
     {
         "name": "qianji_create_refund",
