@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-钱迹只读 MCP（v1）：纯 Python 标准库实现 MCP stdio（JSON-RPC），零第三方依赖。
-工具（全部只读，无任何写接口）：
+钱迹 MCP：纯 Python 标准库实现 MCP stdio（JSON-RPC），零第三方依赖。
+工具：
   qianji_status     登录态 + 账本列表 + 主币种（/client/init）
   qianji_books      账本列表与成员（/book/list）
   qianji_bills      按账本+日期范围拉账单（/syncv2/pull 全量分页后本地过滤）
   qianji_categories 分类层级（同步结果）
   qianji_budget     月/年预算与剩余（/budget/list）
   qianji_stats      本地统计（不对上游发统计请求，上游无此 API）
+  qianji_add_bill   记一笔普通账单（唯一写工具；写入后回拉核验才算成功）
 
 会话来自同目录 session.json（由 login.py 生成，0600）。未登录时工具返回明确错误，
 不会假装空数据。
@@ -21,7 +22,9 @@ from .session_store import load_session
 from .stats import compute_stats, bill_date
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "qianji-readonly", "version": "0.1.0"}
+from . import __version__  # noqa: E402
+
+SERVER_INFO = {"name": "qianji", "version": __version__}
 
 
 def get_client():
@@ -130,6 +133,54 @@ def tool_budget(args):
     return result
 
 
+def _resolve_book_id(client, book_arg):
+    if not book_arg:
+        return "-1"
+    books = client.book_list(include_hidden=True)
+    for b in books:
+        if str(b.get("bookid")) == str(book_arg):
+            return str(book_arg)
+    for b in books:
+        if b.get("name") == book_arg:
+            return str(b.get("bookid"))
+    raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」")
+
+
+def _when_from_date(date_str):
+    if not date_str:
+        return None
+    import datetime
+
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    try:
+        d = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        raise QianjiError("PERIOD", f"日期格式应为 YYYY-MM-DD：{date_str}")
+    return int(d.replace(hour=12, tzinfo=tz).timestamp())
+
+
+def tool_add_bill(args):
+    client = get_client()
+    money = args.get("money")
+    category = args.get("category")
+    if money in (None, "") or category in (None, ""):
+        raise QianjiError("PARAM", "记账需要 money（金额）与 category（分类名或 ID）")
+    bill_type = int(args.get("type", 0))
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    cate = client.resolve_category(bookid, str(category), bill_type)
+    created = client.create_bill(
+        bookid=bookid,
+        cateid=str(cate["id"]),
+        money=str(money),
+        bill_type=bill_type,
+        remark=str(args.get("remark", "")),
+        when=_when_from_date(args.get("date")),
+    )
+    created["category_name"] = cate.get("name")
+    created["bookid"] = bookid
+    return created
+
+
 def tool_stats(args):
     client = get_client()
     # 口径与 CLI/验收一致：不传 bookid = 全部账本合计；传了（含 "-1" 主账本）才按账本过滤。
@@ -196,6 +247,24 @@ TOOLS = [
             },
         },
         "handler": tool_budget,
+    },
+    {
+        "name": "qianji_add_bill",
+        "description": "记一笔普通账单（写入）。money 金额（最多两位小数），category 分类名或 ID，type 0=支出（默认）/1=收入，bookid/book 可填账本名或 ID（缺省主账本），remark 备注，date 可选 YYYY-MM-DD（缺省今天）。写入后自动回拉核验，核验通过才返回成功",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "money": {"type": "string"},
+                "category": {"type": "string"},
+                "type": {"type": "integer", "enum": [0, 1]},
+                "bookid": {"type": "string"},
+                "book": {"type": "string"},
+                "remark": {"type": "string"},
+                "date": {"type": "string"},
+            },
+            "required": ["money", "category"],
+        },
+        "handler": tool_add_bill,
     },
     {
         "name": "qianji_stats",

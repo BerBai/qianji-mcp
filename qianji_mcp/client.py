@@ -14,9 +14,13 @@ vs 就按版本 0 处理，一切已认证接口统一回 ec=8888「当前版本
 fetch（fangzhengjin 实现）按规范发小写头名所以可用。本模块改用
 http.client 逐字发送小写头名，已用真实账号实测 init/book/list 通过。
 
-硬约束（v1 只读）：
-- 本模块没有任何写接口调用：不包含 /bill/syncall、/bill/refund2、/baoxiao/*。
-- ID 与金额全程字符串：响应 JSON 用 parse_int=str / parse_float=str 无损解析。
+约束：
+- 写入只开放「新建普通账单」一条路径（/bill/syncall 的 changelist）：
+  无资产关联、无图片、无外币/手续费；不包含编辑、删除、退款（/bill/refund2）、
+  报销（/baoxiao/*）。写入后必须回拉核验，未核验成功绝不报告成功。
+- ID 与金额全程字符串：响应 JSON 用 parse_int=str / parse_float=str 无损解析；
+  写入载荷里的数字字段按上游要求以真正的 JSON 数字 token 编码（金额用
+  Decimal 原文，不经 float）。
 - 未知结构抛错，绝不把空结果伪装成「没有数据」。
 - 密码只在 login() 调用处以明文传入并立即 MD5，明文不落盘、不进日志。
 """
@@ -315,6 +319,125 @@ class QianjiClient:
             "deletes": deletes,
             "cursors": cursors,
         }
+
+    # ---------- 写入：新建普通账单（唯一开放的写路径） ----------
+    @staticmethod
+    def new_bill_id(now_ms=None):
+        """钱迹客户端账单 ID 约定：毫秒 * 1_000_000 + [100000, 200000) 随机数。"""
+        import secrets
+
+        ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        return str(ms * 1_000_000 + 100_000 + secrets.randbelow(100_000))
+
+    def create_bill(self, bookid, cateid, money, bill_type=0, remark="",
+                    when=None, verify=True):
+        """新建一笔普通账单（支出 type=0 / 收入 type=1）。
+
+        载荷与两个公开参考实现（cloverstd/qianji-bridge writes.ts、
+        fangzhengjin/qianji-mcp qianji-service.ts）逐字段一致。
+        成功标准：上游 sync_result.bill.new_ids 明确包含新 ID、无冲突，
+        且回拉同步能查到该账单并逐字段一致；任一不满足都抛错，不报成功。
+        """
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            amount = Decimal(str(money))
+        except InvalidOperation:
+            raise QianjiError("MONEY", "金额无效")
+        if amount <= 0 or amount > Decimal("999999999.99") or \
+                amount != amount.quantize(Decimal("0.01")):
+            raise QianjiError("MONEY", "金额必须大于 0、最多两位小数")
+        if bill_type not in (0, 1):
+            raise QianjiError("TYPE", "记账 v1 只支持支出（0）与收入（1）")
+        if not str(bookid).lstrip("-").isdigit() or not str(cateid).lstrip("-").isdigit():
+            raise QianjiError("PAYLOAD", "bookid / cateid 必须是数字 ID")
+        now = int(time.time())
+        ts = int(when) if when is not None else now
+        bill_id = self.new_bill_id()
+        money_token = format(amount, "f")
+        # 数字字段必须是真正的 JSON 数字 token（长 ID 不能过 float）；
+        # 账单结构扁平，逐字段拼装以保证精确编码。
+        fields = [
+            ("id", bill_id, "num"),
+            ("userid", self.session.get("uid", ""), "str"),
+            ("bookid", str(bookid), "num"),
+            ("time", str(ts), "num"),
+            ("type", str(bill_type), "num"),
+            ("money", money_token, "num"),
+            ("remark", remark or "", "str"),
+            ("status", "2", "num"),
+            ("cateid", str(cateid), "num"),
+            ("assetid", "-1", "num"),
+            ("fromid", "-1", "num"),
+            ("targetid", "-1", "num"),
+            ("createtime", str(now), "num"),
+            ("updatetime", str(now), "num"),
+            ("platform", "0", "num"),
+            ("images", None, "empty_list"),
+        ]
+        parts = []
+        for key, value, kind in fields:
+            if kind == "num":
+                parts.append(f"{json.dumps(key)}:{value}")
+            elif kind == "str":
+                parts.append(f"{json.dumps(key)}:{json.dumps(str(value), ensure_ascii=False)}")
+            else:
+                parts.append(f"{json.dumps(key)}:[]")
+        payload = '{"bills":{"changelist":[{' + ",".join(parts) + "}]}}"
+        data = self.call("/bill/syncall", {"v": payload})
+        result = None
+        if isinstance(data, dict):
+            sync_result = data.get("sync_result")
+            if isinstance(sync_result, dict):
+                result = sync_result.get("bill")
+        if not isinstance(result, dict):
+            raise QianjiError("WRITE_UNCONFIRMED", "钱迹未返回明确的写入结果，请先核查账本再重试")
+        new_ids = [str(x) for x in result.get("new_ids") or []]
+        conf_ids = [str(x) for x in result.get("conf_ids") or []]
+        if bill_id not in new_ids or conf_ids or \
+                str(result.get("has_failed")) in ("1", "True", "true"):
+            raise QianjiError(
+                "WRITE_REJECTED",
+                f"钱迹未接受这笔账单（new_ids={new_ids}，conf_ids={conf_ids}），请核查账本",
+            )
+        created = {
+            "id": bill_id, "bookid": str(bookid), "cateid": str(cateid),
+            "type": bill_type, "money": money_token, "remark": remark or "",
+            "time": ts,
+        }
+        if not verify:
+            return created
+        pulled = self.sync_pull_all(str(bookid))
+        for b in pulled["bills"]:
+            if b["id"] == bill_id:
+                # 金额按 Decimal 比较：上游可能把 12.50 回成 12.5，数值一致即可。
+                # cateid 只在传了真实分类时严查：传 -1 时上游会自动映射到默认分类
+                # （测试账号实测 -1 → 177160224），属服务端归一化，不算不一致。
+                if Decimal(b["money"]) != amount or b["type"] != bill_type or \
+                        (str(cateid) != "-1" and b["cateid"] != str(cateid)):
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的账单字段与写入不一致")
+                created["verified"] = True
+                return created
+        raise QianjiError("WRITE_UNCONFIRMED", "写入已被上游接受，但回拉未查到这笔账单，请核查后再重试")
+
+    def resolve_category(self, bookid, category, bill_type):
+        """在目标账本（含全局分类）里按 ID 或精确名称找分类，并校验收支类型。"""
+        pulled = self.sync_pull_all("-1")
+        want_type = 1 if bill_type == 1 else 0
+        cands = [
+            c for c in pulled["categories"]
+            if str(c.get("bookid")) in (str(bookid), "-1") and c.get("type") == want_type
+        ]
+        for c in cands:
+            if str(c.get("id")) == str(category):
+                return c
+        for c in cands:
+            if c.get("name") == category:
+                return c
+        kind = "收入" if bill_type == 1 else "支出"
+        raise QianjiError(
+            "CATEGORY", f"在该账本找不到{kind}分类「{category}」，请先用 categories 查看可用分类"
+        )
 
     def budget_list(self, bookid="-1", kind="month", year=None, month=None):
         if kind == "month":

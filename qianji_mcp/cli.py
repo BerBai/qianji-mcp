@@ -191,6 +191,35 @@ def cmd_budget(client, args):
     return 0
 
 
+def cmd_add(client, args):
+    import datetime
+
+    bill_type = 1 if args.income else 0
+    _pull_id, filter_id = resolve_book(client, args.book)
+    bookid = filter_id if filter_id is not None else "-1"
+    cate = client.resolve_category(bookid, args.category, bill_type)
+    when = None
+    if args.date:
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+        try:
+            d = datetime.datetime.strptime(args.date, "%Y-%m-%d")
+        except ValueError:
+            raise QianjiError("PERIOD", f"日期格式应为 YYYY-MM-DD：{args.date}")
+        when = int(d.replace(hour=12, tzinfo=tz).timestamp())
+    created = client.create_bill(
+        bookid=bookid, cateid=str(cate["id"]), money=args.money,
+        bill_type=bill_type, remark=args.remark or "", when=when,
+    )
+    created["category_name"] = cate.get("name")
+    created["bookid"] = bookid
+    label = "收入" if bill_type == 1 else "支出"
+    human = (f"已记账并核验通过：{label} {created['money']} 元"
+             f"｜分类 {cate.get('name')}｜账本 {bookid}"
+             f"｜备注 {created['remark'] or '（无）'}｜账单 ID {created['id']}")
+    emit(args, created, human)
+    return 0
+
+
 def cmd_stats(client, args):
     result, filter_id = _pull(client, args)
     date_from, date_to = resolve_range(args)
@@ -303,6 +332,15 @@ def build_parser():
     sp.add_argument("--month", help="YYYY-MM（缺省 = 本月）")
     sp.add_argument("--year", type=int, help="YYYY（只给年 = 年预算）")
     sp.set_defaults(fn=cmd_budget)
+
+    sp = sub.add_parser("add", help="记一笔账（支出/收入，写入后自动核验）")
+    common(sp)
+    sp.add_argument("--money", required=True, help="金额，最多两位小数")
+    sp.add_argument("--category", required=True, help="分类名或 ID")
+    sp.add_argument("--income", action="store_true", help="收入（缺省为支出）")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
+    sp.set_defaults(fn=cmd_add)
 
     sp = sub.add_parser("stats", help="本地统计收支")
     common(sp, month=True)
