@@ -1,0 +1,76 @@
+name: Auto release
+
+# 每次推送到 main 自动发版：
+# - 无任何 tag 时，用 pyproject 当前版本打第一个 tag
+# - 之后每次自动递增 patch 版本号，回写 pyproject.toml 与 qianji_mcp/__init__.py
+# - 构建 wheel + sdist，创建 GitHub Release 并附产物（Release notes 自动生成）
+# 发版提交由 GITHUB_TOKEN 推送，不会再次触发本工作流（GitHub 的防循环机制）。
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: ver
+        run: |
+          CURRENT=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          LATEST=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+          if [ -z "$LATEST" ]; then
+            NEXT="$CURRENT"
+          else
+            BASE="${LATEST#v}"
+            IFS='.' read -r MA MI PA <<< "$BASE"
+            NEXT="$MA.$MI.$((PA + 1))"
+          fi
+          echo "next=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "current=$CURRENT latest=${LATEST:-none} next=$NEXT"
+
+      - name: Bump version files
+        run: |
+          NEXT="${{ steps.ver.outputs.next }}"
+          sed -i -E "s/^version = \".*\"/version = \"$NEXT\"/" pyproject.toml
+          sed -i -E "s/^__version__ = \".*\"/__version__ = \"$NEXT\"/" qianji_mcp/__init__.py
+          grep -m1 '^version' pyproject.toml
+          grep '__version__' qianji_mcp/__init__.py
+
+      - name: Commit, tag and push
+        run: |
+          NEXT="${{ steps.ver.outputs.next }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml qianji_mcp/__init__.py
+          git diff --cached --quiet || git commit -m "chore: release v$NEXT [skip ci]"
+          git tag -a "v$NEXT" -m "Release v$NEXT"
+          git push origin main
+          git push origin "v$NEXT"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build distributions
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NEXT="${{ steps.ver.outputs.next }}"
+          gh release create "v$NEXT" dist/* --title "v$NEXT" --generate-notes

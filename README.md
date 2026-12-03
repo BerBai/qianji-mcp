@@ -1,0 +1,135 @@
+# qianji-mcp
+
+钱迹（Qianji）**只读** MCP 服务器：纯 Python 3 标准库实现，零第三方依赖。
+让支持 MCP 的客户端（Muse、Codex 等）直接查询你的钱迹账本、账单、分类、预算，并做本地统计。
+
+> ⚠️ **非官方项目**，与钱迹官方无关。钱迹没有公开的云端 API，本项目基于公开研究资料
+> 调用其私有网页登录接口，接口随时可能变更。**仅供个人学习与自用查询**，
+> 请勿用于批量/后台同步等异常调用模式，账号风险自负。
+
+## 特性
+
+- **严格只读**：代码中不存在任何写接口调用（无记账、改账、删账路径）。
+- **零依赖**：只用 Python 3 标准库，系统自带 `python3` 即可运行，不需要 venv / pip install。
+- **金额无损**：ID 与金额全程按字符串 + Decimal 处理，不用 float。
+- **诚实报错**：上游返回未知结构时直接报错，绝不把异常说成「没有数据」。
+
+## 工具一览
+
+| 工具 | 作用 |
+|---|---|
+| `qianji_status` | 登录态、主币种、账本列表 |
+| `qianji_books` | 账本列表（可含隐藏账本） |
+| `qianji_bills` | 按账本 + 日期范围查账单 |
+| `qianji_categories` | 分类层级 |
+| `qianji_budget` | 月/年预算、已用、剩余 |
+| `qianji_stats` | 本地统计：收支汇总、分类汇总、月度趋势（退款在发生期抵扣原分类；转账/信用卡还款/报销单列） |
+
+## 安装
+
+推荐用 [pipx](https://pipx.pypa.io/) 或 [uv](https://docs.astral.sh/uv/) 安装为独立命令：
+
+```bash
+pipx install git+https://github.com/BerBai/qianji-mcp.git
+# 或
+uv tool install git+https://github.com/BerBai/qianji-mcp.git
+```
+
+装好后得到两个命令：`qianji`（CLI）和 `qianji-mcp`（MCP 服务器）。
+也可以克隆仓库后在仓库目录 `pip install .`。
+
+## 快速开始
+
+### 1. 登录（只做一次）
+
+```bash
+qianji login
+```
+
+- 邮箱普通输入，密码无回显输入；密码只在本机即时 MD5 后发送，**明文不落盘、不进日志**。
+- 会话存 `~/.config/qianji-mcp/session.json`（0600，只含 uid / utoken / devid），
+  设备 ID 存同目录 `device.json`（0600）；可用环境变量 `QIANJI_CONFIG_DIR` 改目录。
+- 旧版脚本模式放在 `~/qianji-mcp/` 的会话文件会被自动读取（回退兼容）。
+- 这两个文件是敏感文件，**不要提交、不要分享**。`qianji logout` 可删除本机会话。
+
+### 2. 自检（可选）
+
+```bash
+qianji status        # 登录态与账本列表
+qianji stats --month 2026-11
+```
+
+### 3. 接入 MCP 客户端
+
+Muse：
+
+```bash
+Muse mcp add --scope user qianji -- qianji-mcp
+Muse mcp list   # 应显示 qianji ✓ Connected
+```
+
+通用 MCP 配置（JSON）：
+
+```json
+{
+  "mcpServers": {
+    "qianji": {
+      "command": "qianji-mcp"
+    }
+  }
+}
+```
+
+Codex `~/.codex/config.toml`：
+
+```toml
+[mcp_servers.qianji]
+command = "qianji-mcp"
+```
+
+会话过期时重跑 `qianji login` 再重启客户端会话即可。
+
+## 命令行（CLI）
+
+终端里直接查（与 MCP 工具同一口径）：
+
+```bash
+qianji status                                   # 登录态与账本
+qianji books                                    # 账本列表
+qianji bills --month 2026-11                    # 某月账单
+qianji stats --month 2026-11                    # 某月收支统计
+qianji stats --from 2026-01-01 --to 2026-03-31  # 区间统计
+qianji budget --month 2026-11                   # 预算与剩余
+qianji categories                               # 分类层级
+```
+
+- 不带 `--book` = 全部账本合计；`--book 账本名或 bookid` 只看单个账本。
+- 所有命令支持 `--json` 输出机器可读结果。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+14 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）。
+
+## 协议笔记（踩过的坑）
+
+- 签名与画像依据公开参考实现（见致谢），并与官方 Android 4.5.6 客户端的原生签名库反汇编结果交叉核对，公式一致。
+- **请求头大小写坑**：钱迹服务端按**全小写**头名读取 `vs` 等画像字段且大小写敏感。
+  Python `urllib` 会把头名首字母大写（`vs` → `Vs`），服务端读不到版本号，
+  一切已认证接口统一返回 `ec=8888`「当前版本太旧」。本项目因此用 `http.client`
+  逐字发送小写头名。`ec=8888` 也复用为登录失败码，排查时先看 `em` 原文。
+- 无账本的新账号 `/client/init` 不返回 `books` 字段，缺失即空列表。
+
+## 致谢
+
+协议研究参考了以下公开项目：
+
+- [cloverstd/qianji-bridge](https://github.com/cloverstd/qianji-bridge) — 认证与签名文档、接口参考
+- [fangzhengjin/qianji-mcp](https://github.com/fangzhengjin/qianji-mcp) — 经真实账号验证的客户端画像
+
+## License
+
+MIT

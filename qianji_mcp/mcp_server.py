@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+钱迹只读 MCP（v1）：纯 Python 标准库实现 MCP stdio（JSON-RPC），零第三方依赖。
+工具（全部只读，无任何写接口）：
+  qianji_status     登录态 + 账本列表 + 主币种（/client/init）
+  qianji_books      账本列表与成员（/book/list）
+  qianji_bills      按账本+日期范围拉账单（/syncv2/pull 全量分页后本地过滤）
+  qianji_categories 分类层级（同步结果）
+  qianji_budget     月/年预算与剩余（/budget/list）
+  qianji_stats      本地统计（不对上游发统计请求，上游无此 API）
+
+会话来自同目录 session.json（由 login.py 生成，0600）。未登录时工具返回明确错误，
+不会假装空数据。
+"""
+import json
+import sys
+
+from .client import QianjiClient, QianjiError
+from .session_store import load_session
+from .stats import compute_stats, bill_date
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "qianji-readonly", "version": "0.1.0"}
+
+
+def get_client():
+    session = load_session()
+    if session is None:
+        raise QianjiError(
+            "NOT_LOGGED_IN",
+            "尚未登录：请先运行 qianji login 完成一次登录（密码只在本机输入）",
+        )
+    return QianjiClient(session=session)
+
+
+def tool_status(_args):
+    client = get_client()
+    init = client.client_init()
+    user = init.get("userinfo") or {}
+    configs = init.get("userconfigs") or {}
+    books = [
+        {"bookid": str(b.get("bookid")), "name": b.get("name")}
+        for b in init.get("books", [])
+        if isinstance(b, dict)
+    ]
+    return {
+        "logged_in": True,
+        "uid": str(user.get("id")),
+        "user_name": user.get("name"),
+        "main_currency": configs.get("mcurrency"),
+        "books": books,
+        "book_count": len(books),
+    }
+
+
+def tool_books(args):
+    client = get_client()
+    include_hidden = bool(args.get("include_hidden", False))
+    books = client.book_list(include_hidden=include_hidden)
+    init = client.client_init()
+    members_by_book = {}
+    for b in init.get("books", []):
+        if isinstance(b, dict):
+            members_by_book[str(b.get("bookid"))] = b.get("members")
+    out = []
+    for b in books:
+        item = dict(b)
+        item["bookid"] = str(b.get("bookid"))
+        if members_by_book.get(item["bookid"]) is not None:
+            item.setdefault("members", members_by_book[item["bookid"]])
+        out.append(item)
+    return {"list": out, "count": len(out), "include_hidden": include_hidden}
+
+
+def _fetch_bills(client, bookid):
+    return client.sync_pull_all(bookid=str(bookid))
+
+
+def tool_bills(args):
+    client = get_client()
+    bookid = str(args.get("bookid", "-1"))
+    date_from = args.get("from")
+    date_to = args.get("to")
+    limit = int(args.get("limit", 200))
+    result = _fetch_bills(client, bookid)
+    bills = []
+    for b in result["bills"]:
+        d = bill_date(b["time"])
+        if date_from and d < date_from:
+            continue
+        if date_to and d > date_to:
+            continue
+        item = dict(b)
+        item["date"] = d
+        bills.append(item)
+    bills.sort(key=lambda x: (x["time"], x["id"]))
+    total = len(bills)
+    return {
+        "total": total,
+        "returned": min(total, limit),
+        "truncated": total > limit,
+        "list": bills[:limit],
+        "range": {"from": date_from, "to": date_to, "bookid": bookid},
+        "note": "total 为该范围内全量条数；truncated=true 时 list 只是前 limit 条，不能据此做全量统计，请用 qianji_stats",
+    }
+
+
+def tool_categories(args):
+    client = get_client()
+    bookid = str(args.get("bookid", "-1"))
+    result = _fetch_bills(client, bookid)
+    cats = [
+        c for c in result["categories"]
+        if str(c.get("bookid")) in (bookid, "-1")
+    ]
+    cats.sort(key=lambda c: (c.get("level") or 1, str(c.get("id"))))
+    return {"list": cats, "count": len(cats), "bookid": bookid}
+
+
+def tool_budget(args):
+    client = get_client()
+    kind = args.get("kind", "month")
+    result = client.budget_list(
+        bookid=str(args.get("bookid", "-1")),
+        kind=kind,
+        year=args.get("year"),
+        month=args.get("month"),
+    )
+    return result
+
+
+def tool_stats(args):
+    client = get_client()
+    # 口径与 CLI/验收一致：不传 bookid = 全部账本合计；传了（含 "-1" 主账本）才按账本过滤。
+    bookid_arg = args.get("bookid")
+    result = _fetch_bills(client, str(bookid_arg) if bookid_arg is not None else "-1")
+    return compute_stats(
+        result["bills"],
+        result["categories"],
+        date_from=args.get("from"),
+        date_to=args.get("to"),
+        bookid=str(bookid_arg) if bookid_arg is not None else None,
+    )
+
+
+TOOLS = [
+    {
+        "name": "qianji_status",
+        "description": "查看钱迹登录态、主币种与账本列表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_status,
+    },
+    {
+        "name": "qianji_books",
+        "description": "列出账本及成员（只读）。include_hidden=true 时含隐藏账本",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"include_hidden": {"type": "boolean"}},
+        },
+        "handler": tool_books,
+    },
+    {
+        "name": "qianji_bills",
+        "description": "按账本与日期范围查询账单（只读）。from/to 为 YYYY-MM-DD（含两端），日期按 Asia/Shanghai。返回 total 全量条数，list 受 limit 截断",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bookid": {"type": "string"},
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+        "handler": tool_bills,
+    },
+    {
+        "name": "qianji_categories",
+        "description": "列出指定账本的分类层级（只读，来自同步结果）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"bookid": {"type": "string"}},
+        },
+        "handler": tool_categories,
+    },
+    {
+        "name": "qianji_budget",
+        "description": "查询月/年预算、已用与剩余（只读）。kind=month 需 year+month，kind=year 需 year",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bookid": {"type": "string"},
+                "kind": {"type": "string", "enum": ["month", "year"]},
+                "year": {"type": "integer"},
+                "month": {"type": "integer"},
+            },
+        },
+        "handler": tool_budget,
+    },
+    {
+        "name": "qianji_stats",
+        "description": "本地统计指定范围的收支、分类汇总与月度趋势（只读，基于全量拉取后本地计算；退款在发生期抵扣原分类支出，转账/还款/报销单列）。不传 bookid = 全部账本合计；传 bookid 只统计该账本",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bookid": {"type": "string"},
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+            },
+        },
+        "handler": tool_stats,
+    },
+]
+
+TOOL_MAP = {t["name"]: t for t in TOOLS}
+
+
+def make_result(payload):
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(payload, ensure_ascii=False, indent=2),
+            }
+        ],
+        "isError": False,
+    }
+
+
+def make_error(message):
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def handle(request):
+    method = request.get("method")
+    rid = request.get("id")
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+    if method in ("notifications/initialized", "notifications/cancelled"):
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "tools": [
+                    {k: t[k] for k in ("name", "description", "inputSchema")}
+                    for t in TOOLS
+                ]
+            },
+        }
+    if method == "tools/call":
+        params = request.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        tool = TOOL_MAP.get(name)
+        if tool is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": make_error(f"未知工具：{name}"),
+            }
+        try:
+            payload = tool["handler"](args)
+            return {"jsonrpc": "2.0", "id": rid, "result": make_result(payload)}
+        except QianjiError as e:
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": make_error(f"[{e.code}] {e.message}"),
+            }
+        except Exception as e:  # 不吞未知错误，如实报出类型
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": make_error(f"[INTERNAL] {type(e).__name__}: {e}"),
+            }
+    return {
+        "jsonrpc": "2.0",
+        "id": rid,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        response = handle(request)
+        if response is not None:
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

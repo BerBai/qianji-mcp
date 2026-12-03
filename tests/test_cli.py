@@ -1,0 +1,98 @@
+# -*- coding: utf-8 -*-
+"""CLI 离线测试：用桩客户端，不连真实账号。"""
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+
+sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
+from qianji_mcp import cli  # noqa: E402
+from qianji_mcp.client import QianjiError  # noqa: E402
+
+TS_NOV = 1793462400  # 2026-11-01 00:00 +08 附近（仅用于落入 2026-11）
+
+
+class StubClient:
+    def client_init(self):
+        return {
+            "userinfo": {"id": "u1", "name": "tester"},
+            "userconfigs": {"mcurrency": "CNY"},
+            "books": [{"bookid": "-1", "name": "主账本"},
+                      {"bookid": "42", "name": "副账本"}],
+        }
+
+    def book_list(self, include_hidden=False):
+        return [{"bookid": "-1", "name": "主账本"},
+                {"bookid": "42", "name": "副账本"}]
+
+    def sync_pull_all(self, bookid="-1"):
+        bills = [
+            {"id": "1", "bookid": "-1", "cateid": "10", "type": 0,
+             "money": "100.00", "time": TS_NOV, "desc": "午餐"},
+            {"id": "2", "bookid": "42", "cateid": "10", "type": 0,
+             "money": "50.00", "time": TS_NOV, "desc": "书"},
+            {"id": "3", "bookid": "-1", "cateid": "11", "type": 1,
+             "money": "1000.00", "time": TS_NOV, "desc": "工资"},
+        ]
+        cats = [
+            {"id": "10", "bookid": "-1", "parentid": "-1", "name": "餐饮", "type": 0, "level": 1},
+            {"id": "11", "bookid": "-1", "parentid": "-1", "name": "工资", "type": 1, "level": 1},
+        ]
+        return {"bills": bills, "categories": cats, "deletes": [], "cursors": {}}
+
+    def budget_list(self, bookid="-1", kind="month", year=None, month=None):
+        return {"list": [{"money": "3000", "used": "150", "remaining": "2850"}],
+                "daystats": None}
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(argv, client_factory=lambda: StubClient())
+    return code, out.getvalue(), err.getvalue()
+
+
+class CliTest(unittest.TestCase):
+    def test_status(self):
+        code, out, _ = run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("主账本", out)
+
+    def test_stats_all_books_default(self):
+        code, out, _ = run_cli(["stats", "--month", "2026-11", "--json"])
+        self.assertEqual(code, 0)
+        s = json.loads(out)
+        # 全部账本：支出 100+50，收入 1000
+        self.assertEqual(s["totals"]["expense"], "150.00")
+        self.assertEqual(s["totals"]["income"], "1000.00")
+        self.assertEqual(s["count"], 3)
+
+    def test_stats_single_book_by_name(self):
+        code, out, _ = run_cli(["stats", "--month", "2026-11",
+                                "--book", "副账本", "--json"])
+        self.assertEqual(code, 0)
+        s = json.loads(out)
+        self.assertEqual(s["totals"]["expense"], "50.00")
+        self.assertEqual(s["count"], 1)
+
+    def test_bills_human(self):
+        code, out, _ = run_cli(["bills", "--month", "2026-11"])
+        self.assertEqual(code, 0)
+        self.assertIn("共 3 笔", out)
+        self.assertIn("午餐", out)
+
+    def test_book_not_found(self):
+        code, _out, err = run_cli(["stats", "--book", "不存在"])
+        self.assertEqual(code, 1)
+        self.assertIn("BOOK_NOT_FOUND", err)
+
+    def test_month_range(self):
+        self.assertEqual(cli.month_range("2026-11"), ("2026-11-01", "2026-11-30"))
+        self.assertEqual(cli.month_range("2024-02"), ("2024-02-01", "2024-02-29"))
+        with self.assertRaises(QianjiError):
+            cli.month_range("2026-13")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+# 敏感会话文件：绝不提交
+session.json
+device.json
+
+__pycache__/
+*.pyc
+.DS_Store
+dist/
+build/
+*.egg-info/

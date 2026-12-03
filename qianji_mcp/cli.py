@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+钱迹只读 CLI（命令名 qianji）：与 MCP 工具同一套口径，终端里直接查。
+
+  qianji login          # 首次登录（密码无回显，只发 MD5）
+  qianji status         # 登录态与账本
+  qianji books          # 账本列表
+  qianji bills --month 2026-11
+  qianji stats --month 2026-11
+  qianji budget --month 2026-11
+  qianji categories
+  qianji logout         # 删除本机会话文件
+
+约定：
+- 不带 --book = 全部账本合计；--book 可填账本名（精确匹配）或 bookid。
+- 查询命令都支持 --json 输出机器可读结果。
+- 只读：与客户端一样，代码里没有任何写接口。
+"""
+import argparse
+import getpass
+import json
+import sys
+
+from .client import QianjiClient, QianjiError
+from .session_store import (
+    delete_session,
+    load_or_create_devid,
+    load_session,
+    save_session,
+)
+from .stats import compute_stats, bill_date, TYPE_LABELS
+
+
+def get_client():
+    session = load_session()
+    if session is None:
+        raise QianjiError(
+            "NOT_LOGGED_IN", "尚未登录：请先运行 qianji login 完成一次登录"
+        )
+    return QianjiClient(session=session)
+
+
+def month_range(month_str):
+    """'2026-11' -> ('2026-11-01', '2026-11-30')"""
+    try:
+        y, m = (int(x) for x in month_str.split("-"))
+        if not 1 <= m <= 12:
+            raise ValueError
+    except ValueError:
+        raise QianjiError("PERIOD", f"月份格式应为 YYYY-MM：{month_str}")
+    last = [31, 29 if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) else 28,
+            31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]
+    return f"{y:04d}-{m:02d}-01", f"{y:04d}-{m:02d}-{last:02d}"
+
+
+def resolve_range(args):
+    if getattr(args, "month", None):
+        return month_range(args.month)
+    return getattr(args, "from_date", None), getattr(args, "to_date", None)
+
+
+def resolve_book(client, book_arg):
+    """返回 (pull_bookid, filter_bookid)。不带 --book 时 pull '-1' 且不过滤（全部账本）。"""
+    if not book_arg:
+        return "-1", None
+    books = client.book_list(include_hidden=True)
+    for b in books:
+        if str(b.get("bookid")) == str(book_arg):
+            return str(book_arg), str(book_arg)
+    for b in books:
+        if b.get("name") == book_arg:
+            bid = str(b.get("bookid"))
+            return bid, bid
+    names = "、".join(str(b.get("name")) for b in books)
+    raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」。现有账本：{names}")
+
+
+def emit(args, payload, human_text):
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(human_text)
+
+
+def cmd_status(client, args):
+    init = client.client_init()
+    user = init.get("userinfo") or {}
+    configs = init.get("userconfigs") or {}
+    books = [
+        {"bookid": str(b.get("bookid")), "name": b.get("name")}
+        for b in init.get("books", []) if isinstance(b, dict)
+    ]
+    lines = [
+        f"账号：{user.get('name')}（uid={user.get('id')}）",
+        f"主币种：{configs.get('mcurrency')}",
+        f"账本 {len(books)} 个：",
+    ] + [f" - {b['name']}（bookid={b['bookid']}）" for b in books]
+    emit(args, {"logged_in": True, "user_name": user.get("name"),
+                "uid": str(user.get("id")), "main_currency": configs.get("mcurrency"),
+                "books": books, "book_count": len(books)}, "\n".join(lines))
+    return 0
+
+
+def cmd_books(client, args):
+    books = client.book_list(include_hidden=bool(args.hidden))
+    out = [{"bookid": str(b.get("bookid")), "name": b.get("name")} for b in books]
+    lines = [f"账本 {len(out)} 个："] + \
+        [f" - {b['name']}（bookid={b['bookid']}）" for b in out]
+    emit(args, {"list": out, "count": len(out)}, "\n".join(lines))
+    return 0
+
+
+def _pull(client, args):
+    pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    result = client.sync_pull_all(pull_id)
+    return result, filter_id
+
+
+def cmd_bills(client, args):
+    result, filter_id = _pull(client, args)
+    date_from, date_to = resolve_range(args)
+    cats = {str(c.get("id")): c.get("name") for c in result["categories"]}
+    rows = []
+    for b in result["bills"]:
+        if filter_id is not None and str(b.get("bookid")) != filter_id:
+            continue
+        d = bill_date(b["time"])
+        if date_from and d < date_from:
+            continue
+        if date_to and d > date_to:
+            continue
+        rows.append((b, d))
+    rows.sort(key=lambda x: (x[0]["time"], x[0]["id"]))
+    total = len(rows)
+    shown = rows[: args.limit] if args.limit else rows
+    lines = []
+    payload_list = []
+    for b, d in shown:
+        label = TYPE_LABELS.get(b["type"], f"类型{b['type']}")
+        cate = cats.get(str(b.get("cateid")), "")
+        desc = b.get("desc") or b.get("remark") or ""
+        lines.append(f"{d}  {label:<6} {cate:<10} {b['money']:>12}  {desc}")
+        item = dict(b)
+        item["date"] = d
+        item["category_name"] = cate
+        payload_list.append(item)
+    header = f"共 {total} 笔" + (f"，显示前 {len(shown)} 笔" if total > len(shown) else "")
+    emit(args, {"total": total, "returned": len(shown), "list": payload_list},
+         header + ("\n" + "\n".join(lines) if lines else ""))
+    return 0
+
+
+def cmd_categories(client, args):
+    result, filter_id = _pull(client, args)
+    cats = result["categories"]
+    if filter_id is not None:
+        cats = [c for c in cats if str(c.get("bookid")) in (filter_id, "-1")]
+    cats.sort(key=lambda c: (c.get("level") or 1, str(c.get("id"))))
+    lines = [
+        f"{'  ' * ((c.get('level') or 1) - 1)}{c.get('name')}（id={c.get('id')}）"
+        for c in cats
+    ]
+    emit(args, {"list": cats, "count": len(cats)},
+         f"分类 {len(cats)} 个：\n" + "\n".join(lines))
+    return 0
+
+
+def cmd_budget(client, args):
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    bookid = filter_id if filter_id is not None else "-1"
+    if args.year and not args.month:
+        result = client.budget_list(bookid=bookid, kind="year", year=args.year)
+        title = f"{args.year} 年预算"
+    else:
+        if args.month:
+            y, m = (int(x) for x in args.month.split("-"))
+        else:
+            import datetime
+            now = datetime.datetime.now()
+            y, m = now.year, now.month
+        result = client.budget_list(bookid=bookid, kind="month", year=y, month=m)
+        title = f"{y}-{m:02d} 月预算"
+    lines = [title + "："]
+    for b in result["list"]:
+        name = b.get("catename") or b.get("name") or "总预算"
+        lines.append(f" - {name}：预算 {b['money']}｜已用 {b['used']}｜剩余 {b['remaining']}")
+    if not result["list"]:
+        lines.append("（无预算数据）")
+    emit(args, result, "\n".join(lines))
+    return 0
+
+
+def cmd_stats(client, args):
+    result, filter_id = _pull(client, args)
+    date_from, date_to = resolve_range(args)
+    s = compute_stats(result["bills"], result["categories"],
+                      date_from=date_from, date_to=date_to, bookid=filter_id)
+    t = s["totals"]
+    scope = f"{date_from or '…'} 至 {date_to or '…'}"
+    lines = [
+        f"统计范围：{scope}｜共 {s['count']} 笔",
+        f"支出 {t['expense']}｜退款抵扣 {t['refund_offset']}｜净支出 {t['net_expense']}",
+        f"收入 {t['income']}｜结余 {t['balance']}",
+    ]
+    if s["by_month"]:
+        lines.append("按月：")
+        for m in s["by_month"]:
+            lines.append(f" - {m['month']}：支出 {m['expense']}｜收入 {m['income']}"
+                         f"｜退款抵扣 {m['refund_offset']}")
+    if s["by_category"]:
+        lines.append("支出前十分类：")
+        for c in s["by_category"][:10]:
+            lines.append(f" - {c['name']}：支出 {c['expense']}｜收入 {c['income']}")
+    if s["other_types"]:
+        lines.append("其他类型：" + "；".join(
+            f"{o['label']} {o['count']}笔 {o['money']}" for o in s["other_types"]))
+    emit(args, s, "\n".join(lines))
+    return 0
+
+
+def cmd_login(_client, args):
+    existing = load_session()
+    if existing:
+        print(f"已存在会话（uid={existing['uid']}）。如需重新登录，先运行 qianji logout。")
+        return 0
+    email = input("钱迹登录邮箱: ").strip()
+    if not email:
+        print("邮箱为空，已取消。")
+        return 1
+    password = getpass.getpass("钱迹密码（输入不显示）: ")
+    if not password:
+        print("密码为空，已取消。")
+        return 1
+    devid = load_or_create_devid(QianjiClient.new_devid)
+    client = QianjiClient()
+    try:
+        info = client.login(email, password, devid)
+    except QianjiError as e:
+        print(f"登录失败 [{e.code}] {e.message}")
+        return 1
+    finally:
+        password = None  # 明文尽早释放
+    save_session(client.session)
+    print(f"登录成功：{info.get('name') or ''}（uid={info['uid']}）")
+    try:
+        init = client.client_init()
+        print(f"自检通过：共 {len(init.get('books', []))} 个账本，"
+              f"主币种 {(init.get('userconfigs') or {}).get('mcurrency')}")
+    except QianjiError as e:
+        print(f"登录已保存，但自检失败 [{e.code}] {e.message}")
+        return 1
+    return 0
+
+
+def cmd_logout(_client, _args):
+    if delete_session():
+        print("已删除本机会话文件（session.json）。")
+    else:
+        print("没有找到会话文件，本来就未登录。")
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="qianji", description="钱迹只读 CLI（与 MCP 同口径）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp, month=False, book=True):
+        sp.add_argument("--json", action="store_true", help="输出 JSON")
+        if book:
+            sp.add_argument("--book", help="账本名或 bookid（缺省 = 全部账本）")
+        if month:
+            sp.add_argument("--month", help="YYYY-MM")
+            sp.add_argument("--from", dest="from_date", help="YYYY-MM-DD")
+            sp.add_argument("--to", dest="to_date", help="YYYY-MM-DD")
+
+    sp = sub.add_parser("login", help="首次登录（密码无回显）")
+    sp.set_defaults(fn=cmd_login, no_client=True)
+
+    sp = sub.add_parser("logout", help="删除本机会话文件")
+    sp.set_defaults(fn=cmd_logout, no_client=True)
+
+    sp = sub.add_parser("status", help="登录态与账本列表")
+    common(sp, book=False)
+    sp.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("books", help="账本列表")
+    common(sp, book=False)
+    sp.add_argument("--hidden", action="store_true", help="含隐藏账本")
+    sp.set_defaults(fn=cmd_books)
+
+    sp = sub.add_parser("bills", help="按范围查账单")
+    common(sp, month=True)
+    sp.add_argument("--limit", type=int, default=50, help="最多显示条数（0 = 全部，默认 50）")
+    sp.set_defaults(fn=cmd_bills)
+
+    sp = sub.add_parser("categories", help="分类层级")
+    common(sp)
+    sp.set_defaults(fn=cmd_categories)
+
+    sp = sub.add_parser("budget", help="月/年预算")
+    common(sp)
+    sp.add_argument("--month", help="YYYY-MM（缺省 = 本月）")
+    sp.add_argument("--year", type=int, help="YYYY（只给年 = 年预算）")
+    sp.set_defaults(fn=cmd_budget)
+
+    sp = sub.add_parser("stats", help="本地统计收支")
+    common(sp, month=True)
+    sp.set_defaults(fn=cmd_stats)
+    return p
+
+
+def main(argv=None, client_factory=get_client):
+    args = build_parser().parse_args(argv)
+    try:
+        client = None if getattr(args, "no_client", False) else client_factory()
+        return args.fn(client, args)
+    except QianjiError as e:
+        print(f"[{e.code}] {e.message}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
