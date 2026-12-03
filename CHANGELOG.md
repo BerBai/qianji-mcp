@@ -6,6 +6,22 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.6.0] - 2026-12-03
+
+### Added
+
+- 本地账单工具（纯本地、不碰新端点）：关键词搜索 `qianji search` / `qianji_search_bills`（匹配备注、描述与分类名）、CSV 导出 `qianji export` / `qianji_export_bills_csv`（列与导入格式对齐）、重复账单检测 `qianji duplicates` / `qianji_find_duplicates`（同账本/同日/同类型/同金额/同分类/同备注成组）。
+- 分类进阶：批量创建 `category-add-multiple` / `qianji_create_categories`（`/category/submitmultiple`）、子分类迁移 `category-move` / `qianji_move_subcategory`（`/category/movesubcate`）、改层级 `category-level` / `qianji_change_category_level`（`/category/changelevel`）、删除前检查 `category-delete-check` / `qianji_category_delete_check`（`/category/deletecheckv2`）、图标库 `category-icons` / `qianji_category_icons`（`/category/iconlist`）。
+- 资产进阶：删除前检查 `asset-delete-check` / `qianji_asset_delete_check`、资产详情 `asset-info` / `qianji_asset_info`、资产排序 `asset-reorder` / `qianji_reorder_assets`、资产类型表 `asset-types` / `qianji_asset_types`、银行列表 `banks` / `qianji_banks`。
+- 排序与账本可见性：标签组/标签排序（`tag-reorder-group` / `tag-reorder`）、账本隐藏/显示（`book-hide` / `book-show`，开关型端点已做幂等）、账本排序（`book-reorder`）。
+- 计划类写操作（计划须先在 App 里创建）：存钱计划存入/取消存入/删除（`saving-deposit` / `saving-cancel-deposit` / `saving-delete`）、周期任务开关/删除/重置计数（`repeat-toggle` / `repeat-delete` / `repeat-reset`）、分期删除/提前还款（`installment-delete` / `installment-prepay`），以及共享账本成员列表 `book-members` / `qianji_book_members`。
+- 只读调研面：共享账本邀请码生成与按码查账本（`book-invite-code` / `book-info-by-code`）、账本类型表、用户卡片列表 `cards` / `qianji_user_cards`、第三方导入平台表/导入包/包内账单（`import-platforms` / `import-packs` / `import-pack-bills`）、登录记录 `login-records` / `qianji_login_records`、个人资料 `profile` / `qianji_user_profile`。
+
+### Notes
+
+- 本版写操作均带回拉核验，离线测试 65 个全过。受测试环境限制，本版新增端点尚待在测试账号上逐项实测复核（见 README 已知限制的「待实测清单」）；此前版本已实测的功能不受影响。
+- 仍未提供：分类排序（`/category/reorder3` 的 v 载荷未确证）、usercard 写入（卡片提交 JSON 字段未确证）、第三方账单导入的上传/确认流程、加入/复制/退出/删除共享账本、改密码与个人资料写入——原因见 README 已知限制。
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

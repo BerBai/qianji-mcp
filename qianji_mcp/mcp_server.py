@@ -453,6 +453,231 @@ def tool_cancel_reimbursement(args):
     return get_client().cancel_reimburse(str(args["id"]))
 
 
+def tool_search_bills(args):
+    client = get_client()
+    if not args.get("keyword"):
+        raise QianjiError("PARAM", "搜索需要 keyword")
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    return client.search_bills(str(args["keyword"]), bookid=bookid,
+                               date_from=args.get("from"), date_to=args.get("to"))
+
+
+def tool_export_bills_csv(args):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    return client.export_bills_csv(bookid=bookid, date_from=args.get("from"),
+                                   date_to=args.get("to"))
+
+
+def tool_find_duplicates(args):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    return client.find_duplicate_bills(bookid=bookid)
+
+
+def tool_create_categories(args):
+    client = get_client()
+    names = args.get("names")
+    if isinstance(names, str):
+        names = [s.strip() for s in names.split(",") if s.strip()]
+    if not isinstance(names, list) or not names:
+        raise QianjiError("PARAM", "批量建分类需要 names 数组")
+    bookid = _resolve_book_id(client, args.get("book"))
+    cate_type = int(args.get("type", 0))
+    parent_id = None
+    if args.get("parent"):
+        parent_id = str(client.resolve_category(bookid, str(args["parent"]), cate_type)["id"])
+    return {"categories": client.create_categories(
+        names, cate_type=cate_type, bookid=bookid, parent_id=parent_id)}
+
+
+def tool_move_subcategory(args):
+    if not args.get("id") or not args.get("parent"):
+        raise QianjiError("PARAM", "迁移子分类需要 id 与 parent（目标父分类 ID）")
+    return {"category": get_client().move_subcategory(str(args["id"]), str(args["parent"]))}
+
+
+def tool_change_category_level(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "改层级需要分类 id")
+    return {"category": get_client().change_category_level(
+        str(args["id"]),
+        parent_id=str(args["parent"]) if args.get("parent") else None)}
+
+
+def tool_category_delete_check(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要分类 id")
+    return get_client().category_delete_check(str(args["id"]))
+
+
+def tool_category_icons(args):
+    return get_client().category_icons()
+
+
+def tool_asset_delete_check(args):
+    if not args.get("asset"):
+        raise QianjiError("PARAM", "需要资产名称或 id")
+    client = get_client()
+    asset = _asset_by_ref(client, str(args["asset"]))
+    return client.asset_delete_check(asset["id"])
+
+
+def tool_asset_info(args):
+    if not args.get("asset"):
+        raise QianjiError("PARAM", "需要资产名称或 id")
+    client = get_client()
+    asset = _asset_by_ref(client, str(args["asset"]))
+    return client.asset_info(asset["id"])
+
+
+def tool_reorder_assets(args):
+    ids = args.get("ids")
+    if not isinstance(ids, list) or len(ids) < 2:
+        raise QianjiError("PARAM", "排序需要至少两个资产（名称或 ID 数组）")
+    client = get_client()
+    resolved = [_asset_by_ref(client, str(x))["id"] for x in ids]
+    return client.reorder_assets(resolved)
+
+
+def tool_asset_types(args):
+    return get_client().asset_types()
+
+
+def tool_banks(args):
+    return get_client().bank_list()
+
+
+def tool_reorder_tag_groups(args):
+    ids = args.get("ids")
+    if not isinstance(ids, list) or len(ids) < 2:
+        raise QianjiError("PARAM", "排序需要至少两个标签组")
+    client = get_client()
+    resolved = [str(_group_by_ref(client, str(x))["id"]) for x in ids]
+    return client.reorder_tag_groups(resolved)
+
+
+def tool_reorder_tags(args):
+    ids = args.get("ids")
+    if not isinstance(ids, list) or len(ids) < 2:
+        raise QianjiError("PARAM", "排序需要至少两个标签 ID")
+    return get_client().reorder_tags([str(x) for x in ids])
+
+
+def tool_set_book_hidden(args):
+    if not args.get("book") or args.get("hidden") is None:
+        raise QianjiError("PARAM", "需要 book（账本名或 ID）与 hidden")
+    client = get_client()
+    bookid = _resolve_book_id(client, str(args["book"]))
+    return client.set_book_hidden(bookid, bool(args["hidden"]))
+
+
+def tool_reorder_books(args):
+    ids = args.get("ids")
+    if not isinstance(ids, list) or len(ids) < 2:
+        raise QianjiError("PARAM", "排序需要至少两个账本")
+    client = get_client()
+    return client.reorder_books([_resolve_book_id(client, str(x)) for x in ids])
+
+
+def tool_book_members(args):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("book"))
+    return {"members": client.book_members(bookid)}
+
+
+def tool_saving_deposit(args):
+    if not args.get("id") or args.get("money") in (None, ""):
+        raise QianjiError("PARAM", "存入需要计划 id 与 money")
+    return get_client().saving_deposit(
+        str(args["id"]), str(args["money"]),
+        remark=str(args.get("remark", "")),
+        when=_when_from_date(args.get("date")))
+
+
+def tool_saving_cancel_deposit(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要存入记录 id")
+    return get_client().saving_cancel_deposit(str(args["id"]))
+
+
+def tool_delete_saving_plan(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要存钱计划 id")
+    return get_client().delete_saving_plan(
+        str(args["id"]), delete_bills=bool(args.get("delete_bills")))
+
+
+def tool_toggle_repeat_task(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要周期任务 id")
+    return get_client().toggle_repeat_task(str(args["id"]))
+
+
+def tool_delete_repeat_task(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要周期任务 id")
+    return get_client().delete_repeat_task(str(args["id"]))
+
+
+def tool_reset_repeat_count(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要周期任务 id")
+    return get_client().reset_repeat_count(str(args["id"]))
+
+
+def tool_delete_installment(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要分期计划 id")
+    return get_client().delete_installment(str(args["id"]))
+
+
+def tool_prepay_installment(args):
+    return get_client().prepay_installment(args.get("payload"))
+
+
+def tool_book_invite_code(args):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("book"))
+    return client.book_invite_code(bookid)
+
+
+def tool_book_info_by_code(args):
+    if not args.get("code"):
+        raise QianjiError("PARAM", "需要邀请码 code")
+    return get_client().book_info_by_code(str(args["code"]))
+
+
+def tool_book_types(args):
+    return get_client().book_types()
+
+
+def tool_user_cards(args):
+    return {"cards": get_client().list_user_cards()}
+
+
+def tool_import_platforms(args):
+    return get_client().import_platforms()
+
+
+def tool_import_packs(args):
+    return get_client().import_packs()
+
+
+def tool_import_pack_bills(args):
+    if not args.get("id"):
+        raise QianjiError("PARAM", "需要导入包 id")
+    return get_client().import_pack_bills(str(args["id"]), page=int(args.get("page", 1)))
+
+
+def tool_login_records(args):
+    return get_client().login_records()
+
+
+def tool_user_profile(args):
+    return get_client().user_profile()
+
+
 def tool_stats(args):
     client = get_client()
     # 口径与 CLI/验收一致：不传 bookid = 全部账本合计；传了（含 "-1" 主账本）才按账本过滤。
@@ -929,6 +1154,337 @@ TOOLS = [
             "required": ["id"],
         },
         "handler": tool_cancel_reimbursement,
+    },
+    {
+        "name": "qianji_search_bills",
+        "description": "关键词搜索账单（只读，纯本地匹配备注/描述/分类名）。keyword 必填；bookid/book、from/to 可选",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string"},
+                "bookid": {"type": "string"},
+                "book": {"type": "string"},
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+            },
+            "required": ["keyword"],
+        },
+        "handler": tool_search_bills,
+    },
+    {
+        "name": "qianji_export_bills_csv",
+        "description": "导出账单 CSV 文本（只读，纯本地生成）。bookid/book、from/to 可选；返回 csv 文本与笔数",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bookid": {"type": "string"},
+                "book": {"type": "string"},
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+            },
+        },
+        "handler": tool_export_bills_csv,
+    },
+    {
+        "name": "qianji_find_duplicates",
+        "description": "重复账单检测（只读，纯本地）：同账本/同日/同类型/同金额/同分类/同备注的账单组",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"bookid": {"type": "string"}, "book": {"type": "string"}},
+        },
+        "handler": tool_find_duplicates,
+    },
+    {
+        "name": "qianji_create_categories",
+        "description": "批量新建分类（写入）。names 为名称数组（或逗号分隔字符串）；type 0 支出/1 收入；book 账本；parent 给出时批量建子分类。逐个回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "names": {"type": "array", "items": {"type": "string"}},
+                "type": {"type": "integer"},
+                "book": {"type": "string"},
+                "parent": {"type": "string"},
+            },
+            "required": ["names"],
+        },
+        "handler": tool_create_categories,
+    },
+    {
+        "name": "qianji_move_subcategory",
+        "description": "把子分类迁移到另一个父分类下（写入）。id 为子分类 ID，parent 为目标父分类 ID。回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "parent": {"type": "string"}},
+            "required": ["id", "parent"],
+        },
+        "handler": tool_move_subcategory,
+    },
+    {
+        "name": "qianji_change_category_level",
+        "description": "改分类层级（写入）：给 parent 把一级分类降为其子分类；不给 parent 把子分类升为一级。回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "parent": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_change_category_level,
+    },
+    {
+        "name": "qianji_category_delete_check",
+        "description": "删除分类前检查（只读）：返回上游的检查结果供删除前决策",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_category_delete_check,
+    },
+    {
+        "name": "qianji_category_icons",
+        "description": "分类图标库（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_category_icons,
+    },
+    {
+        "name": "qianji_asset_delete_check",
+        "description": "删除资产前检查（只读）。asset 为资产名称或 ID",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"asset": {"type": "string"}},
+            "required": ["asset"],
+        },
+        "handler": tool_asset_delete_check,
+    },
+    {
+        "name": "qianji_asset_info",
+        "description": "资产详情（只读）。asset 为资产名称或 ID",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"asset": {"type": "string"}},
+            "required": ["asset"],
+        },
+        "handler": tool_asset_info,
+    },
+    {
+        "name": "qianji_reorder_assets",
+        "description": "资产排序（写入）：ids 为按目标顺序排列的资产名称或 ID 数组。回拉核验顺序",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+            "required": ["ids"],
+        },
+        "handler": tool_reorder_assets,
+    },
+    {
+        "name": "qianji_asset_types",
+        "description": "资产类型表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_asset_types,
+    },
+    {
+        "name": "qianji_banks",
+        "description": "银行列表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_banks,
+    },
+    {
+        "name": "qianji_reorder_tag_groups",
+        "description": "标签组排序（写入）：ids 为按目标顺序排列的标签组名称或 ID 数组。回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+            "required": ["ids"],
+        },
+        "handler": tool_reorder_tag_groups,
+    },
+    {
+        "name": "qianji_reorder_tags",
+        "description": "标签排序（写入）：ids 为按目标顺序排列的标签 ID 数组。回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+            "required": ["ids"],
+        },
+        "handler": tool_reorder_tags,
+    },
+    {
+        "name": "qianji_set_book_hidden",
+        "description": "隐藏或恢复显示账本（写入）。book 为账本名或 ID，hidden=true 隐藏、false 显示。已是目标状态时直接返回",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"book": {"type": "string"}, "hidden": {"type": "boolean"}},
+            "required": ["book", "hidden"],
+        },
+        "handler": tool_set_book_hidden,
+    },
+    {
+        "name": "qianji_reorder_books",
+        "description": "账本排序（写入）：ids 为按目标顺序排列的账本名或 ID 数组。回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+            "required": ["ids"],
+        },
+        "handler": tool_reorder_books,
+    },
+    {
+        "name": "qianji_book_members",
+        "description": "共享账本成员列表（只读）。book 为账本名或 ID",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"book": {"type": "string"}},
+        },
+        "handler": tool_book_members,
+    },
+    {
+        "name": "qianji_saving_deposit",
+        "description": "向存钱计划存入一笔（写入；计划须先在 App 里创建）。id 计划 ID，money 金额，remark/date 可选",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"}, "money": {"type": "string"},
+                "remark": {"type": "string"}, "date": {"type": "string"},
+            },
+            "required": ["id", "money"],
+        },
+        "handler": tool_saving_deposit,
+    },
+    {
+        "name": "qianji_saving_cancel_deposit",
+        "description": "取消一笔存入（写入）。id 为存入记录 ID",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_saving_cancel_deposit,
+    },
+    {
+        "name": "qianji_delete_saving_plan",
+        "description": "删除存钱计划（写入）。delete_bills=true 时同时删除关联账单。回拉核验消失",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"}, "delete_bills": {"type": "boolean"},
+            },
+            "required": ["id"],
+        },
+        "handler": tool_delete_saving_plan,
+    },
+    {
+        "name": "qianji_toggle_repeat_task",
+        "description": "开关周期记账任务（写入；任务须先在 App 里创建）。返回切换前后的任务状态",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_toggle_repeat_task,
+    },
+    {
+        "name": "qianji_delete_repeat_task",
+        "description": "删除周期记账任务（写入）。回拉核验消失",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_delete_repeat_task,
+    },
+    {
+        "name": "qianji_reset_repeat_count",
+        "description": "重置周期记账任务计数（写入）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_reset_repeat_count,
+    },
+    {
+        "name": "qianji_delete_installment",
+        "description": "删除分期计划（写入）。回拉核验消失",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "handler": tool_delete_installment,
+    },
+    {
+        "name": "qianji_prepay_installment",
+        "description": "分期提前还款（写入）：payload 为提前还款参数对象（字段口径待 App 样本确证，本工具透传提交）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"payload": {"type": "object"}},
+            "required": ["payload"],
+        },
+        "handler": tool_prepay_installment,
+    },
+    {
+        "name": "qianji_book_invite_code",
+        "description": "生成/获取共享账本邀请码。book 为账本名或 ID",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"book": {"type": "string"}},
+        },
+        "handler": tool_book_invite_code,
+    },
+    {
+        "name": "qianji_book_info_by_code",
+        "description": "按邀请码查看账本信息（只读，不加入账本）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "required": ["code"],
+        },
+        "handler": tool_book_info_by_code,
+    },
+    {
+        "name": "qianji_book_types",
+        "description": "账本类型表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_book_types,
+    },
+    {
+        "name": "qianji_user_cards",
+        "description": "用户卡片列表（只读；usercard，疑似证件/会员卡管理，写口径未确证）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_user_cards,
+    },
+    {
+        "name": "qianji_import_platforms",
+        "description": "第三方账单导入平台表（只读，如支付宝/微信）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_import_platforms,
+    },
+    {
+        "name": "qianji_import_packs",
+        "description": "已上传的第三方账单导入包列表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_import_packs,
+    },
+    {
+        "name": "qianji_import_pack_bills",
+        "description": "某个导入包内的账单列表（只读）。id 为导入包 ID，page 页码",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "page": {"type": "integer"}},
+            "required": ["id"],
+        },
+        "handler": tool_import_pack_bills,
+    },
+    {
+        "name": "qianji_login_records",
+        "description": "账号登录记录（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_login_records,
+    },
+    {
+        "name": "qianji_user_profile",
+        "description": "个人资料与账号配置（只读，取自初始化信息）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_user_profile,
     },
     {
         "name": "qianji_stats",

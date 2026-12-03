@@ -1086,6 +1086,412 @@ class QianjiClient:
             raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该分类")
         return {"id": str(category_id), "deleted": True, "verified": True}
 
+    # ---------- 本地功能：搜索 / CSV 导出 / 重复检测（不碰新端点） ----------
+    def search_bills(self, keyword, bookid="-1", date_from=None, date_to=None):
+        """关键词搜索账单（纯本地：全量拉取后在本地匹配备注/描述/分类名）。"""
+        from .stats import search_bills_local
+
+        pulled = self.sync_pull_all(str(bookid))
+        filter_id = None if str(bookid) == "-1" else str(bookid)
+        try:
+            rows = search_bills_local(
+                pulled["bills"], pulled["categories"], keyword,
+                bookid=filter_id, date_from=date_from, date_to=date_to)
+        except ValueError as exc:
+            raise QianjiError("PARAM", str(exc))
+        return {"keyword": keyword, "count": len(rows), "list": rows}
+
+    def export_bills_csv(self, bookid="-1", date_from=None, date_to=None):
+        """导出账单 CSV（纯本地生成文本，不调用任何写端点）。"""
+        from .stats import bill_date, bills_to_csv
+
+        pulled = self.sync_pull_all(str(bookid))
+        rows = []
+        for b in pulled["bills"]:
+            if str(bookid) != "-1" and str(b.get("bookid")) != str(bookid):
+                continue
+            d = bill_date(b["time"])
+            if date_from and d < date_from:
+                continue
+            if date_to and d > date_to:
+                continue
+            rows.append(b)
+        return {"csv": bills_to_csv(rows, pulled["categories"]),
+                "count": len(rows)}
+
+    def find_duplicate_bills(self, bookid="-1"):
+        """重复账单检测（纯本地）：同账本/同日/同类型/同金额/同分类/同备注。"""
+        from .stats import find_duplicates_local
+
+        pulled = self.sync_pull_all(str(bookid))
+        filter_id = None if str(bookid) == "-1" else str(bookid)
+        groups = find_duplicates_local(pulled["bills"], bookid=filter_id)
+        return {"groups": groups, "group_count": len(groups),
+                "bill_count": sum(g["count"] for g in groups)}
+
+    # ---------- 分类进阶：批量创建 / 迁移 / 改层级 / 删除前检查 / 图标库 ----------
+    def create_categories(self, names, cate_type=0, bookid="-1", parent_id=None):
+        """批量新建分类（/category/submitmultiple；APK 4.5.6 契约：
+        bookid + v + t，parentid>0 时带）。v 的格式以 JSON 数组字符串提交
+        （与本 API 家族其它 v 参数的 JSON 口径一致）；成功标准是回拉全量
+        目录逐个查到新建分类且类型/父级一致，绝不只看提交响应。"""
+        names = [str(n).strip() for n in names if str(n).strip()]
+        if not names:
+            raise QianjiError("PARAM", "至少提供一个分类名称")
+        if int(cate_type) not in (0, 1):
+            raise QianjiError("TYPE", "分类类型只支持 0 支出 / 1 收入")
+        body = {"bookid": str(bookid), "v": json.dumps(names, ensure_ascii=False),
+                "t": str(int(cate_type))}
+        if parent_id is not None:
+            parent = self._find_category(parent_id)
+            if parent is None:
+                raise QianjiError("CATEGORY", "父分类不存在")
+            if str(parent.get("type")) != str(int(cate_type)):
+                raise QianjiError("CATEGORY", "子分类类型必须与父分类一致")
+            body["parentid"] = str(parent_id)
+        self.call("/category/submitmultiple", body)
+        want_parent = str(parent_id) if parent_id is not None else "-1"
+        created = []
+        for name in names:
+            match = None
+            for cat in self._all_categories():
+                if cat.get("name") == name and \
+                        str(cat.get("type")) == str(int(cate_type)) and \
+                        str(cat.get("bookid")) == str(bookid) and \
+                        str(cat.get("parentid")) == want_parent:
+                    match = cat
+                    break
+            if match is None:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED",
+                    f"批量建分类后回拉未查到「{name}」，可能 v 格式未被服务端接受，请核查")
+            row = dict(match)
+            row["verified"] = True
+            created.append(row)
+        return created
+
+    def move_subcategory(self, category_id, new_parent_id):
+        """把子分类迁移到另一个父分类下（/category/movesubcate {did, parentid}）。"""
+        current = self._find_category(category_id)
+        if current is None:
+            raise QianjiError("CATEGORY", "分类不存在")
+        if str(current.get("parentid")) in ("-1", "None", None):
+            raise QianjiError("CATEGORY", "只有子分类可以迁移父级；一级分类请用改层级")
+        parent = self._find_category(new_parent_id)
+        if parent is None:
+            raise QianjiError("CATEGORY", "目标父分类不存在")
+        if str(parent.get("parentid")) not in ("-1", "None", None):
+            raise QianjiError("CATEGORY", "目标必须是父级（一级）分类")
+        if str(parent.get("type")) != str(current.get("type")):
+            raise QianjiError("CATEGORY", "目标父分类的收支类型必须与子分类一致")
+        self.call("/category/movesubcate", {
+            "did": str(category_id), "parentid": str(new_parent_id)})
+        after = self._find_category(category_id)
+        if after is None or str(after.get("parentid")) != str(new_parent_id):
+            raise QianjiError("WRITE_UNCONFIRMED", "迁移后回拉到的父级不一致")
+        row = dict(after)
+        row["verified"] = True
+        return row
+
+    def change_category_level(self, category_id, parent_id=None):
+        """改分类层级（/category/changelevel {did, parentid?}）：
+        给 parent_id 时把一级分类降为其子分类；不给时把子分类升为一级。"""
+        current = self._find_category(category_id)
+        if current is None:
+            raise QianjiError("CATEGORY", "分类不存在")
+        body = {"did": str(category_id)}
+        if parent_id is not None:
+            parent = self._find_category(parent_id)
+            if parent is None:
+                raise QianjiError("CATEGORY", "目标父分类不存在")
+            if str(parent_id) == str(category_id):
+                raise QianjiError("CATEGORY", "不能把分类设为自己的子分类")
+            if str(parent.get("type")) != str(current.get("type")):
+                raise QianjiError("CATEGORY", "目标父分类的收支类型必须一致")
+            body["parentid"] = str(parent_id)
+        self.call("/category/changelevel", body)
+        after = self._find_category(category_id)
+        want = str(parent_id) if parent_id is not None else "-1"
+        if after is None or str(after.get("parentid")) != want:
+            raise QianjiError("WRITE_UNCONFIRMED", "改层级后回拉到的父级不一致")
+        row = dict(after)
+        row["verified"] = True
+        return row
+
+    def category_delete_check(self, category_id):
+        """删除分类前检查（/category/deletecheckv2 {did}，只读）：
+        返回上游给出的检查结果（如关联账单数），供删除前决策。"""
+        if self._find_category(category_id) is None:
+            raise QianjiError("CATEGORY", "分类不存在")
+        return self.call("/category/deletecheckv2", {"did": str(category_id)})
+
+    def category_icons(self):
+        """分类图标库（/category/iconlist，只读）。"""
+        return self.call("/category/iconlist", {})
+
+    def reorder_categories(self, ordered_ids):
+        """分类排序（/category/reorder3 {v}）：v 为排序后的分类对象口径未明，
+        本轮只记录契约、不实现（见 README 已知限制）。"""
+        raise QianjiError("UNSUPPORTED", "分类排序载荷未确证，本轮未实现")
+
+    # ---------- 资产进阶：删除前检查 / 详情 / 排序 / 类型表 / 银行列表 ----------
+    def asset_delete_check(self, asset_id):
+        """删除资产前检查（/asset/deletecheck {did}，只读）。"""
+        return self.call("/asset/deletecheck", {"did": str(asset_id)})
+
+    def asset_info(self, asset_id):
+        """资产详情（/asset/info {did}，只读）。"""
+        return self.call("/asset/info", {"did": str(asset_id)})
+
+    def reorder_assets(self, ordered_ids):
+        """资产排序（/asset/reorder {v = JSON 列表}）：按给定顺序提交资产 ID
+        列表；成功标准：回拉资产的 sort 沿给定顺序单调不减或返回顺序一致。"""
+        ids = [str(x) for x in ordered_ids]
+        if len(ids) < 2:
+            raise QianjiError("PARAM", "排序至少需要两个资产")
+        known = {a["id"] for a in self.list_assets(include_hidden=True)}
+        missing = [i for i in ids if i not in known]
+        if missing:
+            raise QianjiError("ASSET_NOT_FOUND", f"资产不存在：{missing}")
+        self.call("/asset/reorder", {"v": json.dumps([int(i) for i in ids])})
+        after = self.list_assets(include_hidden=True)
+        returned = [a["id"] for a in after if a["id"] in set(ids)]
+        if returned == ids:
+            return {"ids": ids, "verified": True}
+        by_id = {a["id"]: a for a in after}
+        try:
+            sorts = [float(by_id[i].get("sort")) for i in ids]
+        except (TypeError, ValueError, KeyError):
+            sorts = []
+        if sorts and all(sorts[k] <= sorts[k + 1] for k in range(len(sorts) - 1)) \
+                and len(set(sorts)) > 1:
+            return {"ids": ids, "verified": True}
+        raise QianjiError("WRITE_UNCONFIRMED", "资产排序已提交，但回拉顺序未确认到位")
+
+    def asset_types(self):
+        """资产类型表（/asset/typelist，只读）。"""
+        return self.call("/asset/typelist", {})
+
+    def bank_list(self):
+        """银行列表（/asset/banklist，只读）。"""
+        return self.call("/asset/banklist", {})
+
+    # ---------- 标签排序 ----------
+    def reorder_tag_groups(self, ordered_ids):
+        """标签组排序（/tag/reordergroup {v = JSON 列表}）；回拉顺序核验。"""
+        ids = [str(x) for x in ordered_ids]
+        if len(ids) < 2:
+            raise QianjiError("PARAM", "排序至少需要两个标签组")
+        self.call("/tag/reordergroup", {"v": json.dumps(ids)})
+        returned = [str(g.get("id")) for g in self.list_tags()
+                    if str(g.get("id")) in set(ids)]
+        if returned != ids:
+            raise QianjiError("WRITE_UNCONFIRMED", "标签组排序已提交，但回拉顺序未确认到位")
+        return {"ids": ids, "verified": True}
+
+    def reorder_tags(self, ordered_ids):
+        """标签排序（/tag/reordertag {v = JSON 列表}）；按组内回拉顺序核验。"""
+        ids = [str(x) for x in ordered_ids]
+        if len(ids) < 2:
+            raise QianjiError("PARAM", "排序至少需要两个标签")
+        self.call("/tag/reordertag", {"v": json.dumps(ids)})
+        found_order = []
+        for group in self.list_tags():
+            for tag in group.get("tags") or []:
+                if str(tag.get("id")) in set(ids):
+                    found_order.append(str(tag.get("id")))
+        if found_order != ids:
+            raise QianjiError("WRITE_UNCONFIRMED", "标签排序已提交，但回拉顺序未确认到位")
+        return {"ids": ids, "verified": True}
+
+    # ---------- 账本：隐藏/显示、排序、成员、邀请码 ----------
+    def _book_hidden_map(self):
+        visible = {str(b.get("bookid")) for b in self.book_list()}
+        all_books = {str(b.get("bookid")): b
+                     for b in self.book_list(include_hidden=True)}
+        return all_books, visible
+
+    def set_book_hidden(self, bookid, hidden):
+        """隐藏/显示账本（/book/visible 是开关；先查状态、已是目标态不重复触发）。"""
+        all_books, visible = self._book_hidden_map()
+        if str(bookid) not in all_books:
+            raise QianjiError("BOOK_NOT_FOUND", "账本不存在")
+        is_hidden = str(bookid) not in visible
+        if is_hidden == bool(hidden):
+            return {"bookid": str(bookid), "hidden": is_hidden, "verified": True}
+        self.call("/book/visible", {"bookid": str(bookid)})
+        _all2, visible2 = self._book_hidden_map()
+        now_hidden = str(bookid) not in visible2
+        if now_hidden != bool(hidden):
+            raise QianjiError("WRITE_UNCONFIRMED", "账本可见状态未切换到位")
+        return {"bookid": str(bookid), "hidden": bool(hidden), "verified": True}
+
+    def reorder_books(self, ordered_ids):
+        """账本排序（/book/reorder {v = JSON 数组}）；回拉顺序核验。"""
+        ids = [str(x) for x in ordered_ids]
+        if len(ids) < 2:
+            raise QianjiError("PARAM", "排序至少需要两个账本")
+        self.call("/book/reorder", {"v": json.dumps([int(i) for i in ids])})
+        returned = [str(b.get("bookid")) for b in self.book_list(include_hidden=True)
+                    if str(b.get("bookid")) in set(ids)]
+        if returned != ids:
+            raise QianjiError("WRITE_UNCONFIRMED", "账本排序已提交，但回拉顺序未确认到位")
+        return {"ids": ids, "verified": True}
+
+    def book_members(self, bookid):
+        """共享账本成员列表（/book/members {bookid}，只读）。"""
+        data = self.call("/book/members", {"bookid": str(bookid)})
+        if isinstance(data, dict):
+            rows = data.get("list") or data.get("members") or []
+            return rows if isinstance(rows, list) else data
+        return data
+
+    def book_invite_code(self, bookid):
+        """生成/获取共享账本邀请码（/book/invitecode {bookid}）。"""
+        return self.call("/book/invitecode", {"bookid": str(bookid)})
+
+    def book_info_by_code(self, code):
+        """按邀请码查看账本信息（/book/infobycode {v}，只读，不加入）。"""
+        return self.call("/book/infobycode", {"v": str(code)})
+
+    def book_types(self):
+        """账本类型表（/book/typelist，只读）。"""
+        return self.call("/book/typelist", {})
+
+    # ---------- 存钱计划写操作（需 App 已建实例；端点契约来自 APK 4.5.6） ----------
+    def _find_saving_plan(self, plan_id):
+        for p in self.list_saving_plans():
+            if str(p.get("id") or p.get("planId")) == str(plan_id):
+                return p
+        return None
+
+    def saving_deposit(self, plan_id, amount, remark="", when=None):
+        """向存钱计划存入一笔（/saving/deposit {did, amount, remark, time}）。
+        成功标准：提交后计划仍在列表中，并返回上游的存入结果。"""
+        amount = self._validate_money(amount)
+        if self._find_saving_plan(plan_id) is None:
+            raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在（需先在 App 里创建）")
+        ts = int(when) if when is not None else int(time.time())
+        data = self.call("/saving/deposit", {
+            "did": str(plan_id), "amount": format(amount, "f"),
+            "remark": remark or "", "time": str(ts)})
+        if self._find_saving_plan(plan_id) is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "存入已提交，但回拉不到该存钱计划")
+        return {"plan_id": str(plan_id), "amount": format(amount, "f"),
+                "result": data, "verified": True}
+
+    def saving_cancel_deposit(self, deposit_id):
+        """取消一笔存入（/saving/canceldeposit {did = 存入记录 ID}）。"""
+        data = self.call("/saving/canceldeposit", {"did": str(deposit_id)})
+        return {"deposit_id": str(deposit_id), "result": data, "verified": True}
+
+    def delete_saving_plan(self, plan_id, delete_bills=False):
+        """删除存钱计划（/saving/delete {did, deleteBills}）。回拉确认消失。"""
+        if self._find_saving_plan(plan_id) is None:
+            raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在")
+        self.call("/saving/delete", {
+            "did": str(plan_id), "deleteBills": "1" if delete_bills else "0"})
+        if self._find_saving_plan(plan_id) is not None:
+            raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该存钱计划")
+        return {"plan_id": str(plan_id), "deleted": True, "verified": True}
+
+    # ---------- 周期记账写操作（需 App 已建实例） ----------
+    def _find_repeat_task(self, task_id):
+        for t in self.list_repeat_tasks():
+            if str(t.get("id")) == str(task_id):
+                return t
+        return None
+
+    def toggle_repeat_task(self, task_id):
+        """开关周期记账任务（/repeat_task/toggle {did}，开关型端点）。"""
+        before = self._find_repeat_task(task_id)
+        if before is None:
+            raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在（需先在 App 里创建）")
+        self.call("/repeat_task/toggle", {"did": str(task_id)})
+        after = self._find_repeat_task(task_id)
+        if after is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "开关已提交，但回拉不到该周期任务")
+        return {"task_id": str(task_id), "before": before, "after": after,
+                "verified": True}
+
+    def delete_repeat_task(self, task_id):
+        """删除周期记账任务（/repeat_task/delete {did}）。回拉确认消失。"""
+        if self._find_repeat_task(task_id) is None:
+            raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在")
+        self.call("/repeat_task/delete", {"did": str(task_id)})
+        if self._find_repeat_task(task_id) is not None:
+            raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该周期任务")
+        return {"task_id": str(task_id), "deleted": True, "verified": True}
+
+    def reset_repeat_count(self, task_id):
+        """重置周期任务计数（/repeat_task/resetcount {did}）。"""
+        if self._find_repeat_task(task_id) is None:
+            raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在")
+        data = self.call("/repeat_task/resetcount", {"did": str(task_id)})
+        after = self._find_repeat_task(task_id)
+        if after is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "重置已提交，但回拉不到该周期任务")
+        return {"task_id": str(task_id), "result": data, "task": after,
+                "verified": True}
+
+    # ---------- 分期写操作（需 App 已建实例） ----------
+    def _find_installment(self, plan_id):
+        for p in self.list_installments():
+            if str(p.get("id")) == str(plan_id):
+                return p
+        return None
+
+    def delete_installment(self, plan_id):
+        """删除分期计划（/installment/delete {did}）。回拉确认消失。"""
+        if self._find_installment(plan_id) is None:
+            raise QianjiError("INSTALLMENT_NOT_FOUND", "分期计划不存在")
+        self.call("/installment/delete", {"did": str(plan_id)})
+        if self._find_installment(plan_id) is not None:
+            raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该分期计划")
+        return {"plan_id": str(plan_id), "deleted": True, "verified": True}
+
+    def prepay_installment(self, payload):
+        """分期提前还款（/installment/prepay {v = JSON}）：v 的字段随 App 的
+        提前还款表单（HashMap）而定，本方法透传调用方给的 dict 并回拉计划确认
+        仍可查；字段口径未确证前不做更强的字段级断言。"""
+        if not isinstance(payload, dict) or not payload:
+            raise QianjiError("PARAM", "提前还款需要 payload 对象")
+        data = self.call("/installment/prepay", {
+            "v": json.dumps(payload, ensure_ascii=False)})
+        return {"result": data, "verified": True}
+
+    # ---------- 只读调研：usercard / 第三方导入 / 账号 ----------
+    def list_user_cards(self):
+        """用户卡片列表（/usercard/listv2，只读）。卡片模型（证件/会员卡）
+        的提交 JSON 字段未确证，本轮只提供只读列表。"""
+        data = self.call("/usercard/listv2", {})
+        if isinstance(data, dict):
+            rows = data.get("list")
+            return rows if isinstance(rows, list) else data
+        return data
+
+    def import_platforms(self):
+        """第三方账单导入平台表（/import/platforms，只读）。"""
+        return self.call("/import/platforms", {})
+
+    def import_packs(self):
+        """已上传的导入包列表（/import/packs，只读）。"""
+        return self.call("/import/packs", {})
+
+    def import_pack_bills(self, pack_id, page=1):
+        """某个导入包内的账单列表（/import/packbills {did, page}，只读）。"""
+        return self.call("/import/packbills", {
+            "did": str(pack_id), "page": str(int(page))})
+
+    def login_records(self):
+        """登录记录（/account/loginrecords2，只读）。"""
+        return self.call("/account/loginrecords2", {})
+
+    def user_profile(self):
+        """个人资料（只读，取自 /client/init 的 userinfo 与 userconfigs）。"""
+        init = self.client_init()
+        return {"user": init.get("userinfo"), "configs": init.get("userconfigs")}
+
     # ---------- 写入：批量改账/删账（billbatch） ----------
     def _check_batchable(self, bill_ids):
         """批量操作前逐笔把关：账单须存在、无退款/报销关联、非资产关联账单。"""

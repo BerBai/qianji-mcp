@@ -107,6 +107,14 @@ class FakeServer:
         self.assets = {}
         self.categories = []
         self.tag_groups = []
+        self.books = [
+            {"bookid": "-1", "name": "默认账本", "visible": True},
+            {"bookid": "100", "name": "第二账本", "visible": True},
+        ]
+        self.saving_plans = []
+        self.repeat_tasks = []
+        self.installments = []
+        self.deposits = {}
 
     def __call__(self, url, headers, body_str):
         path = url.replace("https://api.qianjiapp.com", "")
@@ -212,8 +220,142 @@ class FakeServer:
             for bid in json.loads(form["billIds"][0]):
                 self.store.pop(str(bid), None)
             return json.dumps({"ec": 200, "data": {}})
-        if path in ("/saving/list", "/repeat_task/list", "/installment/list"):
+        if path == "/saving/list":
+            return json.dumps({"ec": 200, "data": {"list": self.saving_plans}})
+        if path == "/saving/deposit":
+            dep_id = f"dep{len(self.deposits) + 1}"
+            self.deposits[dep_id] = {"plan": form["did"][0],
+                                     "amount": form["amount"][0]}
+            return json.dumps({"ec": 200, "data": {"id": dep_id}})
+        if path == "/saving/canceldeposit":
+            self.deposits.pop(form["did"][0], None)
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/saving/delete":
+            self.saving_plans = [p for p in self.saving_plans
+                                 if str(p.get("id")) != form["did"][0]]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/repeat_task/list":
+            page = form.get("page", ["1"])[0]
+            rows = self.repeat_tasks if page == "1" else []
+            return json.dumps({"ec": 200, "data": {"list": rows}})
+        if path == "/repeat_task/toggle":
+            for t in self.repeat_tasks:
+                if str(t["id"]) == form["did"][0]:
+                    t["status"] = "0" if str(t.get("status")) == "1" else "1"
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/repeat_task/delete":
+            self.repeat_tasks = [t for t in self.repeat_tasks
+                                 if str(t["id"]) != form["did"][0]]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/repeat_task/resetcount":
+            for t in self.repeat_tasks:
+                if str(t["id"]) == form["did"][0]:
+                    t["count"] = "0"
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/installment/list":
+            page = form.get("page", ["1"])[0]
+            rows = self.installments if page == "1" else []
+            return json.dumps({"ec": 200, "data": {"list": rows}})
+        if path == "/installment/delete":
+            self.installments = [p for p in self.installments
+                                 if str(p["id"]) != form["did"][0]]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/installment/prepay":
+            return json.dumps({"ec": 200, "data": {"prepaid": True}})
+        if path == "/category/submitmultiple":
+            names = json.loads(form["v"][0])
+            made = []
+            for name in names:
+                cat = {
+                    "id": str(177000000 + len(self.categories) + 1),
+                    "name": name, "type": form.get("t", ["0"])[0],
+                    "bookid": form.get("bookid", ["-1"])[0],
+                    "icon": None,
+                    "parentid": form.get("parentid", ["-1"])[0],
+                    "level": "2" if form.get("parentid", ["-1"])[0] != "-1" else "1",
+                    "sort": "500", "userid": "u-test", "editable": "1",
+                }
+                self.categories.append(cat)
+                made.append(cat)
+            return json.dumps({"ec": 200, "data": {"list": made}})
+        if path == "/category/movesubcate":
+            cat = next(c for c in self.categories if c["id"] == form["did"][0])
+            cat["parentid"] = form["parentid"][0]
+            return json.dumps({"ec": 200, "data": dict(cat)})
+        if path == "/category/changelevel":
+            cat = next(c for c in self.categories if c["id"] == form["did"][0])
+            cat["parentid"] = form.get("parentid", ["-1"])[0]
+            cat["level"] = "1" if cat["parentid"] == "-1" else "2"
+            return json.dumps({"ec": 200, "data": dict(cat)})
+        if path == "/category/deletecheckv2":
+            return json.dumps({"ec": 200, "data": {"did": form["did"][0], "billcount": "0"}})
+        if path == "/category/iconlist":
+            return json.dumps({"ec": 200, "data": {"list": [
+                {"name": "餐饮", "icons": ["cateic_canyin.png"]}]}})
+        if path == "/asset/deletecheck":
+            return json.dumps({"ec": 200, "data": {"did": form["did"][0], "billcount": "0"}})
+        if path == "/asset/info":
+            return json.dumps({"ec": 200, "data": dict(self.assets[form["did"][0]])})
+        if path == "/asset/reorder":
+            order = json.loads(form["v"][0])
+            for idx, aid in enumerate(order):
+                self.assets[str(aid)]["sort"] = str(idx * 10)
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/asset/typelist":
+            return json.dumps({"ec": 200, "data": {"list": [
+                {"type": "1", "name": "现金"}]}})
+        if path == "/asset/banklist":
+            return json.dumps({"ec": 200, "data": {"list": [
+                {"name": "示例银行", "code": "EX"}]}})
+        if path == "/tag/reordergroup":
+            order = json.loads(form["v"][0])
+            self.tag_groups.sort(key=lambda g: order.index(g["id"]))
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/tag/reordertag":
+            order = json.loads(form["v"][0])
+            for g in self.tag_groups:
+                g["tags"].sort(key=lambda t: order.index(t["id"])
+                               if t["id"] in order else 999)
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/book/list":
+            t = form.get("t", ["1"])[0]
+            rows = [dict(b) for b in self.books if t == "-1" or b["visible"]]
+            for r in rows:
+                r.pop("visible")
+            return json.dumps({"ec": 200, "data": {"list": rows}})
+        if path == "/book/visible":
+            for b in self.books:
+                if b["bookid"] == form["bookid"][0]:
+                    b["visible"] = not b["visible"]
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/book/reorder":
+            order = [str(x) for x in json.loads(form["v"][0])]
+            self.books.sort(key=lambda b: order.index(b["bookid"]))
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/book/members":
+            return json.dumps({"ec": 200, "data": {"list": [
+                {"id": "u-test", "name": "测试用户"}]}})
+        if path == "/book/invitecode":
+            return json.dumps({"ec": 200, "data": {"v": "INVITE123"}})
+        if path == "/book/infobycode":
+            return json.dumps({"ec": 200, "data": {"name": "共享账本示例"}})
+        if path == "/book/typelist":
+            return json.dumps({"ec": 200, "data": {"list": [{"type": "1", "name": "日常"}]}})
+        if path == "/usercard/listv2":
             return json.dumps({"ec": 200, "data": {"list": []}})
+        if path == "/import/platforms":
+            return json.dumps({"ec": 200, "data": {"list": [
+                {"name": "支付宝", "pt": "1"}]}})
+        if path == "/import/packs":
+            return json.dumps({"ec": 200, "data": {"list": []}})
+        if path == "/import/packbills":
+            return json.dumps({"ec": 200, "data": {"list": []}})
+        if path == "/account/loginrecords2":
+            return json.dumps({"ec": 200, "data": {"list": []}})
+        if path == "/client/init":
+            return json.dumps({"ec": 200, "data": {
+                "userinfo": {"id": "u-test", "name": "测试用户"},
+                "userconfigs": {"mcurrency": "CNY"}, "books": []}})
         if path == "/category/submitv2":
             did = form.get("did", [None])[0]
             if did:
@@ -591,6 +733,155 @@ class CurrencyBatchTest(unittest.TestCase):
         tag2 = client.create_tag("临时", group["id"])
         self.assertTrue(client.delete_tag(tag2["id"])["verified"])
         self.assertTrue(client.delete_tag_group(group["id"])["verified"])
+
+
+class LocalToolsTest(unittest.TestCase):
+    BILLS = [
+        dict(PLAIN_BILL, id="1700000000000100001", remark="午餐拉面"),
+        dict(PLAIN_BILL, id="1700000000000100002", remark="午餐拉面"),
+        dict(PLAIN_BILL, id="1700000000000100003", remark="地铁",
+             money="5.00", cateid="11"),
+    ]
+
+    def test_search_local(self):
+        client, _ = server_client(self.BILLS)
+        out = client.search_bills("拉面")
+        self.assertEqual(out["count"], 2)
+        out2 = client.search_bills("不存在的词")
+        self.assertEqual(out2["count"], 0)
+        with self.assertRaises(QianjiError):
+            client.search_bills("  ")
+
+    def test_export_csv(self):
+        client, _ = server_client(self.BILLS)
+        out = client.export_bills_csv()
+        self.assertEqual(out["count"], 3)
+        lines = out["csv"].strip().split("\n")
+        self.assertEqual(len(lines), 4)
+        self.assertIn("午餐拉面", lines[1])
+
+    def test_duplicates(self):
+        client, _ = server_client(self.BILLS)
+        out = client.find_duplicate_bills()
+        self.assertEqual(out["group_count"], 1)
+        self.assertEqual(out["groups"][0]["count"], 2)
+
+
+class CategoryAdvancedTest(unittest.TestCase):
+    def test_create_categories_batch(self):
+        client, _ = server_client([])
+        made = client.create_categories(["批量甲", "批量乙"], cate_type=0)
+        self.assertEqual(len(made), 2)
+        self.assertTrue(all(m["verified"] for m in made))
+
+    def test_move_and_change_level(self):
+        client, _ = server_client([])
+        p1 = client.create_category(name="父一")
+        p2 = client.create_category(name="父二")
+        sub = client.create_category(name="子一", parent_id=p1["id"])
+        moved = client.move_subcategory(sub["id"], p2["id"])
+        self.assertEqual(str(moved["parentid"]), str(p2["id"]))
+        up = client.change_category_level(sub["id"])
+        self.assertEqual(str(up["parentid"]), "-1")
+        down = client.change_category_level(sub["id"], parent_id=p1["id"])
+        self.assertEqual(str(down["parentid"]), str(p1["id"]))
+
+    def test_delete_check_and_icons(self):
+        client, _ = server_client([])
+        cat = client.create_category(name="待查分类")
+        chk = client.category_delete_check(cat["id"])
+        self.assertEqual(str(chk["did"]), str(cat["id"]))
+        icons = client.category_icons()
+        self.assertIn("list", icons)
+
+
+class AssetBookAdvancedTest(unittest.TestCase):
+    def test_asset_check_info_types_banks(self):
+        client, _ = server_client([])
+        a = client.submit_asset(name="详情资产", money="10")
+        self.assertEqual(str(client.asset_delete_check(a["id"])["did"]), a["id"])
+        self.assertEqual(client.asset_info(a["id"])["name"], "详情资产")
+        self.assertIn("list", client.asset_types())
+        self.assertIn("list", client.bank_list())
+
+    def test_asset_reorder(self):
+        client, _ = server_client([])
+        a = client.submit_asset(name="甲", money="1")
+        b = client.submit_asset(name="乙", money="2")
+        out = client.reorder_assets([b["id"], a["id"]])
+        self.assertTrue(out["verified"])
+
+    def test_tag_reorder(self):
+        client, _ = server_client([])
+        g1 = client.create_tag_group("组一")
+        g2 = client.create_tag_group("组二")
+        out = client.reorder_tag_groups([g2["id"], g1["id"]])
+        self.assertTrue(out["verified"])
+        t1 = client.create_tag("标一", g1["id"])
+        t2 = client.create_tag("标二", g1["id"])
+        out = client.reorder_tags([t2["id"], t1["id"]])
+        self.assertTrue(out["verified"])
+
+    def test_book_hide_show_reorder_members(self):
+        client, _ = server_client([])
+        out = client.set_book_hidden("100", True)
+        self.assertTrue(out["hidden"])
+        out = client.set_book_hidden("100", True)
+        self.assertTrue(out["hidden"])
+        out = client.set_book_hidden("100", False)
+        self.assertFalse(out["hidden"])
+        out = client.reorder_books(["100", "-1"])
+        self.assertTrue(out["verified"])
+        members = client.book_members("-1")
+        self.assertEqual(len(members), 1)
+        self.assertEqual(client.book_invite_code("-1")["v"], "INVITE123")
+        self.assertIn("name", client.book_info_by_code("INVITE123"))
+
+
+class PlanOpsTest(unittest.TestCase):
+    def test_saving_deposit_cancel_delete(self):
+        client, server = server_client([])
+        server.saving_plans = [{"id": "sp1", "name": "计划一"}]
+        out = client.saving_deposit("sp1", "10.00")
+        self.assertTrue(out["verified"])
+        dep_id = next(iter(server.deposits))
+        client.saving_cancel_deposit(dep_id)
+        self.assertEqual(server.deposits, {})
+        out = client.delete_saving_plan("sp1")
+        self.assertTrue(out["deleted"])
+        with self.assertRaises(QianjiError):
+            client.saving_deposit("sp1", "1.00")
+
+    def test_repeat_toggle_delete_reset(self):
+        client, server = server_client([])
+        server.repeat_tasks = [{"id": "rt1", "status": "1", "count": "3"}]
+        out = client.toggle_repeat_task("rt1")
+        self.assertEqual(str(out["after"]["status"]), "0")
+        out = client.reset_repeat_count("rt1")
+        self.assertEqual(str(out["task"]["count"]), "0")
+        out = client.delete_repeat_task("rt1")
+        self.assertTrue(out["deleted"])
+
+    def test_installment_delete_prepay(self):
+        client, server = server_client([])
+        server.installments = [{"id": "in1", "name": "分期一"}]
+        out = client.prepay_installment({"id": "in1", "money": "100"})
+        self.assertTrue(out["verified"])
+        out = client.delete_installment("in1")
+        self.assertTrue(out["deleted"])
+
+
+class ReadonlyResearchTest(unittest.TestCase):
+    def test_user_cards_and_import_and_account(self):
+        client, _ = server_client([])
+        self.assertEqual(client.list_user_cards(), [])
+        self.assertIn("list", client.import_platforms())
+        self.assertEqual(client.import_packs()["list"], [])
+        self.assertEqual(client.import_pack_bills("1")["list"], [])
+        self.assertEqual(client.login_records()["list"], [])
+        profile = client.user_profile()
+        self.assertEqual(profile["user"]["name"], "测试用户")
+        self.assertIn("list", client.book_types())
 
 
 if __name__ == "__main__":

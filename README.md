@@ -50,6 +50,24 @@
 | `qianji_reimburse_bill` | **报销一笔待报销账单** |
 | `qianji_cancel_reimbursement` | **取消报销关系** |
 | `qianji_upgrade_reimbursement` | 一次性账号迁移：启用新版报销（账号级，慎用） |
+| `qianji_search_bills` | 关键词搜索账单（本地匹配备注/描述/分类名） |
+| `qianji_export_bills_csv` | 导出账单 CSV 文本（本地生成） |
+| `qianji_find_duplicates` | 重复账单检测（本地：同日同额同分类同备注成组） |
+| `qianji_create_categories` | **批量新建分类**（可带父分类批量建子分类） |
+| `qianji_move_subcategory` / `qianji_change_category_level` | **子分类迁移父级 / 分类改层级**（升一级或降为子分类） |
+| `qianji_category_delete_check` / `qianji_asset_delete_check` | 删除分类/资产前检查（只读） |
+| `qianji_category_icons` / `qianji_asset_types` / `qianji_banks` / `qianji_book_types` | 分类图标库 / 资产类型表 / 银行列表 / 账本类型表（只读） |
+| `qianji_asset_info` | 资产详情（只读） |
+| `qianji_reorder_assets` / `qianji_reorder_books` / `qianji_reorder_tag_groups` / `qianji_reorder_tags` | **资产/账本/标签组/标签排序** |
+| `qianji_set_book_hidden` | **隐藏/显示账本** |
+| `qianji_book_members` | 共享账本成员列表（只读） |
+| `qianji_saving_deposit` / `qianji_saving_cancel_deposit` / `qianji_delete_saving_plan` | **存钱计划存入/取消存入/删除**（计划须先在 App 创建） |
+| `qianji_toggle_repeat_task` / `qianji_delete_repeat_task` / `qianji_reset_repeat_count` | **周期任务开关/删除/重置计数**（任务须先在 App 创建） |
+| `qianji_delete_installment` / `qianji_prepay_installment` | **分期删除/提前还款**（计划须先在 App 创建） |
+| `qianji_book_invite_code` / `qianji_book_info_by_code` | 共享账本邀请码生成 / 按邀请码查账本（只读） |
+| `qianji_user_cards` | 用户卡片列表（只读；疑似证件/会员卡） |
+| `qianji_import_platforms` / `qianji_import_packs` / `qianji_import_pack_bills` | 第三方账单导入平台表/导入包/包内账单（只读） |
+| `qianji_login_records` / `qianji_user_profile` | 登录记录 / 个人资料（只读） |
 
 ## 安装
 
@@ -158,6 +176,24 @@ qianji tags                                     # 标签组与标签
 qianji tag-group-add --name 场景                # 新建标签组
 qianji tag-add --name 出差 --group 场景 --color "#FF0000" # 新建标签
 qianji debts                                    # 借入/借出
+qianji search --keyword 拉面                    # 关键词搜索账单（本地）
+qianji export --file bills-out.csv              # 导出账单 CSV（本地）
+qianji duplicates                               # 重复账单检测（本地）
+qianji category-add-multiple --names 宠物,旅行,数码   # 批量建分类
+qianji category-move --id <子分类ID> --parent <父分类ID>  # 子分类迁移
+qianji category-level --id <分类ID>             # 子分类升为一级（--parent 则降级）
+qianji category-delete-check --id <分类ID>      # 删分类前检查
+qianji asset-info --id <资产ID>                 # 资产详情
+qianji asset-reorder --ids 银行卡,现金钱包      # 资产排序
+qianji book-hide --book 第二账本                # 隐藏账本（book-show 恢复）
+qianji book-members --book 日常收支             # 共享账本成员
+qianji saving-deposit --id <计划ID> --money 100 # 存钱计划存入（计划须先在 App 建）
+qianji repeat-toggle --id <任务ID>              # 周期任务开关
+qianji installment-delete --id <分期ID>         # 删除分期计划
+qianji cards                                    # 用户卡片（只读）
+qianji import-platforms                         # 第三方导入平台（只读）
+qianji login-records                            # 登录记录（只读）
+qianji profile                                  # 个人资料（只读）
 ```
 
 - 不带 `--book` = 全部账本合计；`--book 账本名或 bookid` 只看单个账本。
@@ -180,7 +216,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-51 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改，含回拉核验口径）。
+65 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱/周期/分期的计划级操作，含回拉核验口径）。
 
 ## 版本规范
 
@@ -189,9 +225,15 @@ python3 -m unittest discover -s tests -v
 ## 已知限制
 
 - **借贷（借入/借出）暂不能创建**：借贷资产经资产提交通道可建出普通资产，但不进借贷列表；借贷登记的通道尚未研究通，本工具只提供借贷的只读查询。
-- **存钱计划/周期记账/分期暂不能创建**：三者的列表接口已通（可查看 App 内创建的计划），但创建载荷经多组实测仍被服务端以参数错误拒绝，尚未研究通。
-- **账本与预算写入暂不能用**：创建/写入接口与载荷均已确证（`/book/submit`、`/budget/submitv2`），但两项功能都需要钱迹会员，尚未在会员账号上验证，本工具暂不提供（预算读取不受影响）。
+- **存钱计划/周期记账/分期暂不能创建**：三者的列表接口已通（可查看 App 内创建的计划），但创建载荷经多组实测仍被服务端以参数错误拒绝，尚未研究通。计划建好后的存入/取消存入/删除、开关/重置计数、分期删除/提前还款已提供（端点与参数来自官方 4.5.6 客户端逆向），但需要账号里先有 App 创建的实例才能实测。
+- **账本与预算写入暂不能用**：创建/写入接口与载荷均已确证（`/book/submit`、`/budget/submitv2`），但两项功能都需要钱迹会员，尚未在会员账号上验证，本工具暂不提供（预算读取不受影响）。账本的隐藏/显示、排序、成员列表、邀请码已提供。
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
+- **分类排序暂未提供**：`/category/reorder3` 的 v 载荷格式（对象数组的具体字段）未确证，为避免写坏排序数据，本轮未实现。
+- **usercard 只提供只读列表**：`/usercard/submit` 的 v 是卡片模型的提交 JSON，其字段（卡片类型/号码/有效期等）没有样本可确证，写入与删除、排序暂不提供。
+- **第三方账单导入只提供只读查询**：平台表、导入包与包内账单可查；上传账单文件（`/import/submitfile`，含文件内容传参）、确认导入与删包涉及文件载荷与不可逆写入，暂不提供。本工具自有的 CSV 导入（`qianji import`）不受影响。
+- **共享账本的加入/复制/退出/删除暂不提供**：端点已确证（`/book/addbycode`、`/book/copy`、`/book/quit`、`/book/delete`），但退出与删除不可逆、复制可能受会员限制，本轮只做了邀请码生成与按码查看、成员列表等低风险项。
+- **账号类只提供只读**：登录记录与个人资料可查；改密码走验证码流程（`/account/setpwd` 需短信/邮箱验证码）、个人资料写入（`/user/update`）的字段口径未确证，暂不提供。
+- **v0.6.0 待实测清单**：本版新增端点（分类批量创建的 v 格式、各 reorder 的 v 格式、存钱/周期/分期的计划级写操作、usercard 与导入包只读端点等）已通过离线假服务端测试与回拉核验逻辑，但尚待在测试账号上逐项实测；若某端点的载荷格式与服务端实际不符，工具会以「未确认」报错而不会谎报成功，欢迎按报错反馈后修正。
 
 ## 协议笔记（踩过的坑）
 

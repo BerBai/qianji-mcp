@@ -41,6 +41,104 @@ def _root_category(bill, categories_by_key, bills_by_id):
     return {"id": str(source.get("cateid", "-1")), "name": "未分类"}
 
 
+def _category_names(categories):
+    return {str(c.get("id")): c.get("name", "") for c in categories}
+
+
+def search_bills_local(bills, categories, keyword, bookid=None,
+                       date_from=None, date_to=None):
+    """纯本地关键词搜索：不区分大小写，匹配备注、账单描述与分类名。
+
+    返回按时间升序的账单列表（每项带 date 与 category_name）。
+    """
+    if not keyword or not str(keyword).strip():
+        raise ValueError("关键词不能为空")
+    kw = str(keyword).strip().lower()
+    names = _category_names(categories)
+    out = []
+    for b in bills:
+        if bookid is not None and str(b.get("bookid")) != str(bookid):
+            continue
+        d = bill_date(b["time"])
+        if date_from and d < date_from:
+            continue
+        if date_to and d > date_to:
+            continue
+        cate_name = names.get(str(b.get("cateid")), "")
+        haystack = " ".join(
+            str(b.get(k) or "") for k in ("remark", "desc", "descinfo")
+        ).lower()
+        if kw in haystack or kw in cate_name.lower():
+            item = dict(b)
+            item["date"] = d
+            item["category_name"] = cate_name
+            out.append(item)
+    out.sort(key=lambda x: (x["time"], x["id"]))
+    return out
+
+
+def bills_to_csv(bills, categories):
+    """纯本地 CSV 导出：返回 CSV 文本（UTF-8 友好，首行表头）。
+
+    列与 `qianji import` 的导入格式对齐（date/type/money/category/remark/
+    currency/book），另带 id 与本位币金额列，便于核对与再导入。
+    """
+    import csv
+    import io
+
+    names = _category_names(categories)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["id", "date", "type", "money", "base_money",
+                     "category", "category_id", "remark", "currency",
+                     "source_money", "bookid"])
+    type_words = {0: "支出", 1: "收入", 5: "待报销"}
+    rows = sorted(bills, key=lambda x: (x["time"], x["id"]))
+    for b in rows:
+        extra = b.get("extra") if isinstance(b.get("extra"), dict) else {}
+        curr = extra.get("curr") if isinstance(extra, dict) else None
+        writer.writerow([
+            b["id"], bill_date(b["time"]),
+            type_words.get(b.get("type"), str(b.get("type"))),
+            b["money"], b["money"],
+            names.get(str(b.get("cateid")), ""), b.get("cateid", ""),
+            b.get("remark", ""),
+            (curr or {}).get("ss", "") if curr else "",
+            str(curr.get("sv", "")) if curr else "",
+            b.get("bookid", ""),
+        ])
+    return buf.getvalue()
+
+
+def find_duplicates_local(bills, bookid=None):
+    """纯本地重复账单检测：同账本、同日、同类型、同金额、同分类、同备注
+    视为一组重复候选。返回组列表（每组含 count 与 bills 明细）。"""
+    groups = {}
+    for b in bills:
+        if bookid is not None and str(b.get("bookid")) != str(bookid):
+            continue
+        key = (
+            str(b.get("bookid")), bill_date(b["time"]), b.get("type"),
+            str(b["money"]), str(b.get("cateid")),
+            str(b.get("remark") or "").strip(),
+        )
+        groups.setdefault(key, []).append(b)
+    out = []
+    for key, members in groups.items():
+        if len(members) < 2:
+            continue
+        members = sorted(members, key=lambda x: (x["time"], x["id"]))
+        out.append({
+            "bookid": key[0], "date": key[1], "type": key[2],
+            "money": key[3], "cateid": key[4], "remark": key[5],
+            "count": len(members),
+            "ids": [m["id"] for m in members],
+            "bills": members,
+        })
+    out.sort(key=lambda g: (g["date"], g["money"]))
+    return out
+
+
 def compute_stats(bills, categories, date_from=None, date_to=None, bookid=None):
     """date_from/date_to 为 YYYY-MM-DD（含两端），按账单发生日期过滤。"""
     cats_by_key = {}

@@ -645,6 +645,281 @@ def cmd_upgrade_reimbursement(client, args):
     return 0
 
 
+def cmd_search(client, args):
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    bookid = filter_id if filter_id is not None else "-1"
+    date_from, date_to = resolve_range(args)
+    out = client.search_bills(args.keyword, bookid=bookid,
+                              date_from=date_from, date_to=date_to)
+    if args.json:
+        emit(args, out, "")
+        return 0
+    print(f"关键词「{args.keyword}」命中 {out['count']} 笔：")
+    for b in out["list"]:
+        print(f"{b['date']}  {b['money']:>12}  {b.get('category_name', '')}  {b.get('remark', '')}  ID {b['id']}")
+    return 0
+
+
+def cmd_export(client, args):
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    bookid = filter_id if filter_id is not None else "-1"
+    date_from, date_to = resolve_range(args)
+    out = client.export_bills_csv(bookid=bookid, date_from=date_from, date_to=date_to)
+    if args.file:
+        with open(args.file, "w", encoding="utf-8", newline="") as fh:
+            fh.write(out["csv"])
+        print(f"已导出 {out['count']} 笔账单到 {args.file}")
+    else:
+        print(out["csv"], end="")
+    return 0
+
+
+def cmd_duplicates(client, args):
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    bookid = filter_id if filter_id is not None else "-1"
+    out = client.find_duplicate_bills(bookid=bookid)
+    if args.json:
+        emit(args, out, "")
+        return 0
+    print(f"疑似重复 {out['group_count']} 组 / {out['bill_count']} 笔：")
+    for g in out["groups"]:
+        print(f"{g['date']}  {g['money']}  ×{g['count']}  {g['remark'] or '（无备注）'}  ID {','.join(g['ids'])}")
+    return 0
+
+
+def cmd_category_add_multiple(client, args):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    bookid = filter_id if filter_id is not None else "-1"
+    cate_type = 1 if args.income else 0
+    parent_id = None
+    if getattr(args, "parent", None):
+        parent_id = _resolve_category_id(client, bookid, args.parent, cate_type)
+    names = [s.strip() for s in str(args.names).split(",") if s.strip()]
+    made = client.create_categories(names, cate_type=cate_type,
+                                    bookid=bookid, parent_id=parent_id)
+    human = (f"已批量创建并核验通过：{len(made)} 个分类｜"
+             + "、".join(f"{m.get('name')}({m['id']})" for m in made))
+    emit(args, {"categories": made, "count": len(made)}, human)
+    return 0
+
+
+def cmd_category_move(client, args):
+    out = client.move_subcategory(args.id, args.parent)
+    emit(args, out, f"已迁移子分类并核验通过：{out.get('name')}｜新父级 {out.get('parentid')}")
+    return 0
+
+
+def cmd_category_level(client, args):
+    out = client.change_category_level(args.id, parent_id=args.parent)
+    emit(args, out, f"已改层级并核验通过：{out.get('name')}｜父级 {out.get('parentid')}")
+    return 0
+
+
+def cmd_category_delete_check(client, args):
+    out = client.category_delete_check(args.id)
+    emit(args, out, json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_category_icons(client, args):
+    out = client.category_icons()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_asset_delete_check(client, args):
+    asset = _resolve_asset(client, args.id)
+    out = client.asset_delete_check(asset["id"])
+    emit(args, out, json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_asset_info(client, args):
+    asset = _resolve_asset(client, args.id)
+    out = client.asset_info(asset["id"])
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_asset_reorder(client, args):
+    ids = []
+    for token in str(args.ids).split(","):
+        token = token.strip()
+        if token:
+            ids.append(_resolve_asset(client, token)["id"])
+    out = client.reorder_assets(ids)
+    emit(args, out, f"已调整资产顺序并核验通过：{','.join(out['ids'])}")
+    return 0
+
+
+def cmd_asset_types(client, args):
+    out = client.asset_types()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_banks(client, args):
+    out = client.bank_list()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_tag_reorder_group(client, args):
+    ids = [s.strip() for s in str(args.ids).split(",") if s.strip()]
+    resolved = [str(_resolve_tag_group(client, i)["id"]) for i in ids]
+    out = client.reorder_tag_groups(resolved)
+    emit(args, out, f"已调整标签组顺序并核验通过：{','.join(out['ids'])}")
+    return 0
+
+
+def cmd_tag_reorder(client, args):
+    ids = [s.strip() for s in str(args.ids).split(",") if s.strip()]
+    out = client.reorder_tags(ids)
+    emit(args, out, f"已调整标签顺序并核验通过：{','.join(out['ids'])}")
+    return 0
+
+
+def cmd_book_hide(client, args):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    out = client.set_book_hidden(filter_id, True)
+    emit(args, out, f"已隐藏账本并核验通过：bookid={out['bookid']}")
+    return 0
+
+
+def cmd_book_show(client, args):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    out = client.set_book_hidden(filter_id, False)
+    emit(args, out, f"已恢复显示账本并核验通过：bookid={out['bookid']}")
+    return 0
+
+
+def cmd_book_reorder(client, args):
+    ids = []
+    for token in str(args.ids).split(","):
+        token = token.strip()
+        if token:
+            _p, fid = resolve_book(client, token)
+            ids.append(fid)
+    out = client.reorder_books(ids)
+    emit(args, out, f"已调整账本顺序并核验通过：{','.join(out['ids'])}")
+    return 0
+
+
+def cmd_book_members(client, args):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    members = client.book_members(filter_id)
+    emit(args, {"members": members}, json.dumps(members, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_book_invite_code(client, args):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    out = client.book_invite_code(filter_id)
+    emit(args, out, json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_book_info_by_code(client, args):
+    out = client.book_info_by_code(args.code)
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_book_types(client, args):
+    out = client.book_types()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_saving_deposit(client, args):
+    out = client.saving_deposit(args.id, args.money, remark=args.remark or "",
+                                when=_date_when(args.date))
+    emit(args, out, f"已存入并核验通过：{out['amount']}｜计划 {out['plan_id']}")
+    return 0
+
+
+def cmd_saving_cancel_deposit(client, args):
+    out = client.saving_cancel_deposit(args.id)
+    emit(args, out, f"已取消存入：记录 {out['deposit_id']}")
+    return 0
+
+
+def cmd_saving_delete(client, args):
+    out = client.delete_saving_plan(args.id, delete_bills=bool(args.delete_bills))
+    emit(args, out, f"已删除存钱计划并核验通过：{out['plan_id']}")
+    return 0
+
+
+def cmd_repeat_toggle(client, args):
+    out = client.toggle_repeat_task(args.id)
+    emit(args, out, f"已切换周期任务开关并核验通过：{out['task_id']}")
+    return 0
+
+
+def cmd_repeat_delete(client, args):
+    out = client.delete_repeat_task(args.id)
+    emit(args, out, f"已删除周期任务并核验通过：{out['task_id']}")
+    return 0
+
+
+def cmd_repeat_reset(client, args):
+    out = client.reset_repeat_count(args.id)
+    emit(args, out, f"已重置周期任务计数并核验通过：{out['task_id']}")
+    return 0
+
+
+def cmd_installment_delete(client, args):
+    out = client.delete_installment(args.id)
+    emit(args, out, f"已删除分期计划并核验通过：{out['plan_id']}")
+    return 0
+
+
+def cmd_installment_prepay(client, args):
+    try:
+        payload = json.loads(args.payload)
+    except json.JSONDecodeError:
+        raise QianjiError("PARAM", "--payload 必须是 JSON 对象字符串")
+    out = client.prepay_installment(payload)
+    emit(args, out, "已提交分期提前还款")
+    return 0
+
+
+def cmd_cards(client, args):
+    rows = client.list_user_cards()
+    emit(args, {"cards": rows}, json.dumps(rows, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_import_platforms(client, args):
+    out = client.import_platforms()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_import_packs(client, args):
+    out = client.import_packs()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_import_pack_bills(client, args):
+    out = client.import_pack_bills(args.id, page=args.page)
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_login_records(client, args):
+    out = client.login_records()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
+def cmd_profile(client, args):
+    out = client.user_profile()
+    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    return 0
+
+
 def cmd_stats(client, args):
     result, filter_id = _pull(client, args)
     date_from, date_to = resolve_range(args)
@@ -982,6 +1257,187 @@ def build_parser():
     sp.add_argument("--id", required=True, help="待报销账单 ID")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_cancel_reimburse)
+
+    sp = sub.add_parser("search", help="关键词搜索账单（本地匹配备注/分类名）")
+    common(sp, month=True)
+    sp.add_argument("--keyword", required=True, help="关键词")
+    sp.add_argument("--limit", type=int, default=0, help="兼容参数（搜索返回全量命中）")
+    sp.set_defaults(fn=cmd_search)
+
+    sp = sub.add_parser("export", help="导出账单 CSV（本地生成）")
+    common(sp, month=True)
+    sp.add_argument("--file", help="输出文件路径（缺省打印到标准输出）")
+    sp.set_defaults(fn=cmd_export)
+
+    sp = sub.add_parser("duplicates", help="重复账单检测（本地）")
+    common(sp)
+    sp.set_defaults(fn=cmd_duplicates)
+
+    sp = sub.add_parser("category-add-multiple", help="批量新建分类（逗号分隔名称）")
+    sp.add_argument("--names", required=True, help="分类名称，逗号分隔")
+    sp.add_argument("--income", action="store_true", help="收入分类（缺省为支出）")
+    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--parent", help="父分类名称或 ID（批量建子分类时）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_add_multiple)
+
+    sp = sub.add_parser("category-move", help="把子分类迁移到另一个父分类下")
+    sp.add_argument("--id", required=True, help="子分类 ID")
+    sp.add_argument("--parent", required=True, help="目标父分类 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_move)
+
+    sp = sub.add_parser("category-level", help="改分类层级（给 --parent 降为子分类，不给升为一级）")
+    sp.add_argument("--id", required=True, help="分类 ID")
+    sp.add_argument("--parent", help="目标父分类 ID（缺省 = 升为一级）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_level)
+
+    sp = sub.add_parser("category-delete-check", help="删除分类前检查（只读）")
+    sp.add_argument("--id", required=True, help="分类 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_delete_check)
+
+    sp = sub.add_parser("category-icons", help="分类图标库（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_icons)
+
+    sp = sub.add_parser("asset-delete-check", help="删除资产前检查（只读）")
+    sp.add_argument("--id", required=True, help="资产名称或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_delete_check)
+
+    sp = sub.add_parser("asset-info", help="资产详情（只读）")
+    sp.add_argument("--id", required=True, help="资产名称或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_info)
+
+    sp = sub.add_parser("asset-reorder", help="资产排序（按给定顺序，名称或 ID 逗号分隔）")
+    sp.add_argument("--ids", required=True, help="资产名称或 ID，逗号分隔")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_reorder)
+
+    sp = sub.add_parser("asset-types", help="资产类型表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_types)
+
+    sp = sub.add_parser("banks", help="银行列表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_banks)
+
+    sp = sub.add_parser("tag-reorder-group", help="标签组排序（组名或 ID 逗号分隔）")
+    sp.add_argument("--ids", required=True, help="标签组名称或 ID，逗号分隔")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_reorder_group)
+
+    sp = sub.add_parser("tag-reorder", help="标签排序（标签 ID 逗号分隔）")
+    sp.add_argument("--ids", required=True, help="标签 ID，逗号分隔")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tag_reorder)
+
+    sp = sub.add_parser("book-hide", help="隐藏账本")
+    sp.add_argument("--book", required=True, help="账本名或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_book_hide)
+
+    sp = sub.add_parser("book-show", help="恢复显示账本")
+    sp.add_argument("--book", required=True, help="账本名或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_book_show)
+
+    sp = sub.add_parser("book-reorder", help="账本排序（账本名或 ID 逗号分隔）")
+    sp.add_argument("--ids", required=True, help="账本名或 ID，逗号分隔")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_book_reorder)
+
+    sp = sub.add_parser("book-members", help="共享账本成员列表（只读）")
+    sp.add_argument("--book", required=True, help="账本名或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_book_members)
+
+    sp = sub.add_parser("book-invite-code", help="生成/获取共享账本邀请码")
+    sp.add_argument("--book", required=True, help="账本名或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_book_invite_code)
+
+    sp = sub.add_parser("book-info-by-code", help="按邀请码查看账本信息（只读，不加入）")
+    sp.add_argument("--code", required=True, help="邀请码")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_book_info_by_code)
+
+    sp = sub.add_parser("book-types", help="账本类型表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_book_types)
+
+    sp = sub.add_parser("saving-deposit", help="向存钱计划存入一笔（需先在 App 建计划）")
+    sp.add_argument("--id", required=True, help="存钱计划 ID")
+    sp.add_argument("--money", required=True, help="存入金额")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_saving_deposit)
+
+    sp = sub.add_parser("saving-cancel-deposit", help="取消一笔存入")
+    sp.add_argument("--id", required=True, help="存入记录 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_saving_cancel_deposit)
+
+    sp = sub.add_parser("saving-delete", help="删除存钱计划")
+    sp.add_argument("--id", required=True, help="存钱计划 ID")
+    sp.add_argument("--delete-bills", action="store_true", help="同时删除关联账单")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_saving_delete)
+
+    sp = sub.add_parser("repeat-toggle", help="开关周期记账任务")
+    sp.add_argument("--id", required=True, help="周期任务 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_repeat_toggle)
+
+    sp = sub.add_parser("repeat-delete", help="删除周期记账任务")
+    sp.add_argument("--id", required=True, help="周期任务 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_repeat_delete)
+
+    sp = sub.add_parser("repeat-reset", help="重置周期任务计数")
+    sp.add_argument("--id", required=True, help="周期任务 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_repeat_reset)
+
+    sp = sub.add_parser("installment-delete", help="删除分期计划")
+    sp.add_argument("--id", required=True, help="分期计划 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_installment_delete)
+
+    sp = sub.add_parser("installment-prepay", help="分期提前还款（--payload 传 JSON 对象，字段口径待 App 样本确证）")
+    sp.add_argument("--payload", required=True, help="提前还款参数 JSON 对象字符串")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_installment_prepay)
+
+    sp = sub.add_parser("cards", help="用户卡片列表（只读；疑似证件/会员卡）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_cards)
+
+    sp = sub.add_parser("import-platforms", help="第三方账单导入平台表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_import_platforms)
+
+    sp = sub.add_parser("import-packs", help="已上传的导入包列表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_import_packs)
+
+    sp = sub.add_parser("import-pack-bills", help="导入包内账单列表（只读）")
+    sp.add_argument("--id", required=True, help="导入包 ID")
+    sp.add_argument("--page", type=int, default=1)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_import_pack_bills)
+
+    sp = sub.add_parser("login-records", help="登录记录（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_login_records)
+
+    sp = sub.add_parser("profile", help="个人资料（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_profile)
 
     sp = sub.add_parser("stats", help="本地统计收支")
     common(sp, month=True)
