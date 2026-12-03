@@ -71,7 +71,7 @@
 | `qianji_create_user_card` / `qianji_update_user_card` / `qianji_delete_user_card` / `qianji_reorder_user_cards` | **卡包卡片增删改与排序** |
 | `qianji_reorder_categories` | **分类排序**（数字嵌套数组，第一组为顶层分类） |
 | `qianji_create_credit_asset` | **新建信用卡资产**（账单日/还款日/免息期/额度） |
-| `qianji_import_platforms` / `qianji_import_packs` / `qianji_import_pack_bills` | 第三方账单导入平台表/导入包/包内账单（只读） |
+| `qianji_import_platforms` / `qianji_import_packs` / `qianji_import_pack_bills` | 第三方账单导入平台表/导入包/包内账单（只读；其中包内账单为已知限制：`/import/packbills` 未对网页通道开放，工具直接返回 UNSUPPORTED，包内账单请用账单查询按 packid 查看） |
 | `qianji_import_file` / `qianji_import_delete_pack` | **第三方模板导入写链路 / 删除导入包** |
 | `qianji_set_asset_statend` | **设置资产统计截止月**（仅隐藏资产可用） |
 | `qianji_update_user_profile` | **改个人资料**（改名/头像） |
@@ -259,6 +259,7 @@ python3 -m unittest discover -s tests -v
 - **信用卡资产创建已提供（v0.8.0，未发版）**：`qianji asset-add --credit` / `qianji_create_credit_asset`（type=2/stype=21，credit 描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库）。
 - **usercard 卡包写入已提供（v0.8.0，未发版）**：增删改排序全套（`qianji card-add/card-edit/card-delete/card-reorder`），卡包是银行卡/存折/债券/信用卡的卡号整理器（非资产）；服务端给卡号加空格分段、缺省补默认 bankicon。
 - **第三方账单导入写链路已提供（v0.8.0，未发版）**：`qianji import-file` / `qianji_import_file`（拿七牛凭证 → http 上传 → submitfile → 确认落账）与 `qianji_import_delete_pack`（删包）。本工具自有的 CSV 导入（`qianji import`）不受影响。
+- **导入包内账单列表是已知限制（v0.8.1 起明示）**：`/import/packbills` 在官方 4.5.6 APK 里确证存在，但网页画像路由未开放该 action——主会话在测试账号用现成导入包以四种参数形态实测均回 "Action 'packbills' was not found on handler 'import'"，与包状态无关，属服务端路由限制、非参数问题。`qianji import-pack-bills` / `qianji_import_pack_bills` 因此在客户端侧直接返回 UNSUPPORTED 已知限制错误，不再发请求；包内账单可用普通账单查询按账单顶层 `packid` 字段筛选查看。
 - **资产统计截止月与改资料已提供（v0.8.0，未发版）**：`qianji asset-statend`（仅隐藏资产可用）与 `qianji profile-update`（改名/头像）。
 - **共享账本的加入/复制/退出/删除暂不提供**：端点已确证（`/book/addbycode`、`/book/copy`、`/book/quit`、`/book/delete`），但退出与删除不可逆、复制可能受会员限制，本轮只做了邀请码生成与按码查看、成员列表等低风险项。
 - **账号类只剩改密码未提供**：登录记录、个人资料可查，改资料（`/user/update`）已提供；改密码走验证码流程（`/account/setpwd` 需短信/邮箱验证码），暂不提供。

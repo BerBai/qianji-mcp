@@ -328,8 +328,14 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {"list": [
                 {"name": "示例银行", "code": "EX"}]}})
         if path == "/tag/reordergroup":
-            order = json.loads(form["v"][0])
-            self.tag_groups.sort(key=lambda g: order.index(g["id"]))
+            # 真实服务端口径（2026-12-04 全量实测 P5）：/tag/list 末尾恒有
+            # 一个默认组（id=''、sort=1000），服务端将其固定置尾、不参与排
+            # 序；提交的顺序只改写用户组的 sort（按提交位置 1/2/3…）。
+            order = [str(x) for x in json.loads(form["v"][0]) if str(x) != ""]
+            self.tag_groups.sort(
+                key=lambda g: order.index(g["id"]) if g["id"] in order else 999)
+            for idx, g in enumerate(self.tag_groups):
+                g["sort"] = str(idx + 1)
             return json.dumps({"ec": 200, "data": {}})
         if path == "/tag/reordertag":
             order = json.loads(form["v"][0])
@@ -482,9 +488,13 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {
                 "list": [dict(a) for a in self.assets.values()]}})
         if path == "/tag/list":
-            return json.dumps({"ec": 200, "data": {
-                "list": [dict(g, tags=[dict(t) for t in g["tags"]])
-                         for g in self.tag_groups]}})
+            # 真实服务端口径：列表末尾恒有一个默认组（id=''、name=None、
+            # sort=1000），固定置尾、不参与排序。
+            rows = [dict(g, tags=[dict(t) for t in g["tags"]])
+                    for g in self.tag_groups]
+            rows.append({"id": "", "name": None, "sort": "1000",
+                         "userid": "u-test", "tags": []})
+            return json.dumps({"ec": 200, "data": {"list": rows}})
         if path == "/tag/submitgroup":
             did = form.get("did", [None])[0]
             if did:
@@ -1047,11 +1057,18 @@ class PlanOpsTest(unittest.TestCase):
 
 class ReadonlyResearchTest(unittest.TestCase):
     def test_user_cards_and_import_and_account(self):
-        client, _ = server_client([])
+        client, server = server_client([])
         self.assertEqual(client.list_user_cards(), [])
         self.assertIn("list", client.import_platforms())
         self.assertEqual(client.import_packs()["list"], [])
-        self.assertEqual(client.import_pack_bills("1")["list"], [])
+        # import_pack_bills 是已知限制：客户端侧直接抛 UNSUPPORTED，且不发请求
+        calls_before = len(server.calls)
+        with self.assertRaises(QianjiError) as ctx:
+            client.import_pack_bills("1")
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        self.assertIn("已知限制", str(ctx.exception))
+        self.assertNotIn("/import/packbills", server.calls)
+        self.assertEqual(len(server.calls), calls_before)
         self.assertEqual(client.login_records()["list"], [])
         profile = client.user_profile()
         self.assertEqual(profile["user"]["name"], "测试用户")

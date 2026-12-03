@@ -76,6 +76,16 @@ def resolve_book(client, book_arg):
     raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」。现有账本：{names}")
 
 
+def _card_type_arg(value):
+    """卡包 --type 参数转换：数字字符串转 int（与 asset-add 等 --type
+    type=int 口径一致），命名类型（normal/credit/...）原样保留给 client
+    的 CARD_TYPES 映射。缺省值不走 type 转换，见 parser 处 default=0。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
 def emit(args, payload, human_text):
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1599,7 +1609,8 @@ def build_parser():
 
     sp = sub.add_parser("card-add", help="新建卡包卡片（写入后自动核验）")
     sp.add_argument("--cardno", required=True, help="卡号")
-    sp.add_argument("--type", default="0", help="类型：0 普通 / 1 信用卡 / 2 存折 / 3 债券 / 4 其他")
+    sp.add_argument("--type", type=_card_type_arg, default=0,
+                    help="类型：0 普通 / 1 信用卡 / 2 存折 / 3 债券 / 4 其他（也可传 normal/credit/bankbook/bond/other）")
     sp.add_argument("--bank", help="银行/发卡机构")
     sp.add_argument("--owner", help="持卡人")
     sp.add_argument("--remark", help="备注")
@@ -1609,7 +1620,7 @@ def build_parser():
     sp = sub.add_parser("card-edit", help="修改卡包卡片")
     sp.add_argument("--id", required=True, help="卡片 ID")
     sp.add_argument("--cardno", help="新卡号")
-    sp.add_argument("--type", help="新类型：0/1/2/3/4")
+    sp.add_argument("--type", type=_card_type_arg, help="新类型：0/1/2/3/4（也可传 normal/credit/bankbook/bond/other）")
     sp.add_argument("--bank", help="新银行/发卡机构")
     sp.add_argument("--owner", help="新持卡人")
     sp.add_argument("--remark", help="新备注")
@@ -1659,7 +1670,7 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_import_packs)
 
-    sp = sub.add_parser("import-pack-bills", help="导入包内账单列表（只读）")
+    sp = sub.add_parser("import-pack-bills", help="导入包内账单列表（已知限制：网页通道未开放该接口，调用直接报错；包内账单请按 packid 查账单）")
     sp.add_argument("--id", required=True, help="导入包 ID")
     sp.add_argument("--page", type=int, default=1)
     sp.add_argument("--json", action="store_true")

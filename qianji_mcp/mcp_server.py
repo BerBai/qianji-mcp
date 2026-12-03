@@ -1763,7 +1763,7 @@ TOOLS = [
     },
     {
         "name": "qianji_import_pack_bills",
-        "description": "某个导入包内的账单列表（只读）。id 为导入包 ID，page 页码",
+        "description": "某个导入包内的账单列表——已知限制：/import/packbills 未对网页通道开放，调用直接返回 UNSUPPORTED 错误；包内账单请用账单查询按 packid 查看",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string"}, "page": {"type": "integer"}},

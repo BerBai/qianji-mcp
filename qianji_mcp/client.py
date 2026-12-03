@@ -1810,8 +1810,15 @@ class QianjiClient:
 
     # ---------- 标签排序 ----------
     def reorder_tag_groups(self, ordered_ids):
-        """标签组排序（/tag/reordergroup {v = JSON 列表}）；回拉顺序核验。"""
-        ids = [str(x) for x in ordered_ids]
+        """标签组排序（/tag/reordergroup {v = JSON 列表}）；回拉顺序核验。
+
+        服务端默认组排除口径（2026-12-04 全量实测 P5 确证）：/tag/list 含一
+        个默认组（id=''、name=None、sort=1000），服务端将其固定置尾、不参
+        与排序；把它纳入提交与核验会必然误报（提交顺序只要默认组不在末位
+        就核验失败，而真实组的 sort 实际已被正确改写）。因此提交与核验
+        只针对用户组，默认组 id 一律过滤掉。
+        """
+        ids = [str(x) for x in ordered_ids if str(x) != ""]
         if len(ids) < 2:
             raise QianjiError("PARAM", "排序至少需要两个标签组")
         self._ensure_tag_enabled()
@@ -2142,9 +2149,20 @@ class QianjiClient:
         return self.call("/import/packs", {})
 
     def import_pack_bills(self, pack_id, page=1):
-        """某个导入包内的账单列表（/import/packbills {did, page}，只读）。"""
-        return self.call("/import/packbills", {
-            "did": str(pack_id), "page": str(int(page))})
+        """某个导入包内的账单列表——已知限制，不发请求直接报错。
+
+        端点 /import/packbills {did, page} 在官方 4.5.6 APK 里确证存在，
+        但网页画像路由未开放该 action：主会话在测试账号用现成导入包以
+        四种参数形态实测，均回 "Action 'packbills' was not found on
+        handler 'import'"，与包状态无关。故客户端侧直接抛 UNSUPPORTED，
+        不再把服务端原文抛给用户。包内账单可用普通账单查询按账单顶层
+        packid 字段筛选查看（导入落账的账单均带 packid）。
+        """
+        raise QianjiError(
+            "UNSUPPORTED",
+            "导入包内账单列表是已知限制：/import/packbills 未对网页通道开放"
+            "（服务端不路由该 action），无法经本工具读取；包内账单可用账单"
+            "查询按 packid 查看（导入落账的账单顶层带 packid 字段）。")
 
     # ---------- 写入：第三方账单导入（第七轮全流程实测确证） ----------
     def import_upload_token(self):

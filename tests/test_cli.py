@@ -82,6 +82,11 @@ class StubClient:
         return [self.create_category(n, cate_type=cate_type, bookid=bookid,
                                      parent_id=parent_id) for n in names]
 
+    def create_user_card(self, **kwargs):
+        return {"id": "c1", "cardno": kwargs.get("cardno"),
+                "type": kwargs.get("card_type", 0),
+                "bank": kwargs.get("bank", ""), "verified": True}
+
 
 def run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
@@ -156,6 +161,26 @@ class CliTest(unittest.TestCase):
         self.assertIn("已创建支出分类", out)
         self.assertIn("30 分钟", out)
         self.assertIn("分类管理页下拉刷新", out)
+
+    def test_card_add_default_type(self):
+        # 2026-12-04 全量实测：card-add 缺省 --type 时旧版传字符串 "0"，
+        # client 只认 int 或命名类型，必报 PARAM。修复后缺省应为 int 0。
+        code, out, _ = run_cli(["card-add", "--cardno", "6222021234567890",
+                                "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["type"], 0)
+
+    def test_card_add_numeric_string_type(self):
+        code, out, _ = run_cli(["card-add", "--cardno", "6222021234567890",
+                                "--type", "2", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["type"], 2)
+
+    def test_card_add_named_type_passthrough(self):
+        code, out, _ = run_cli(["card-add", "--cardno", "6222021234567890",
+                                "--type", "credit", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["type"], "credit")
 
     def test_category_add_multiple_mentions_app_sync_delay(self):
         code, out, _ = run_cli(["category-add-multiple",
