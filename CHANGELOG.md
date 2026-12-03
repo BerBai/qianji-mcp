@@ -6,6 +6,17 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- 资产创建与编辑：`qianji asset-add` / `qianji asset-edit` 命令与 `qianji_create_asset` / `qianji_update_asset` MCP 工具，走 `/asset/submit` 通道（服务端分配 ID、自动记录初始余额），写入后回拉核验。
+- 分类创建：`qianji category-add` 命令与 `qianji_create_category` MCP 工具，可建支出/收入一级分类并指定账本与图标，写入后回拉核验。
+
+### Notes
+
+- 账本创建接口同样存在，但需要钱迹会员且载荷未在会员账号验证，本版不提供；子分类的父级字段经多组实测不被接受，暂不支持。
+
 ## [0.1.5] - 2026-12-03
 
 ### Fixed

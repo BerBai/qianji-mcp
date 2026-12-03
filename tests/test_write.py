@@ -104,6 +104,8 @@ class FakeServer:
 
     def __init__(self, bills=()):
         self.store = {str(b["id"]): dict(b) for b in bills}
+        self.assets = {}
+        self.categories = []
 
     def __call__(self, url, headers, body_str):
         path = url.replace("https://api.qianjiapp.com", "")
@@ -152,8 +154,36 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {}})
         if path == "/baoxiao/upgradev2":
             return json.dumps({"ec": 200, "data": {"v": 1}})
+        if path == "/asset/submit":
+            obj = json.loads(form["v"][0], parse_int=str, parse_float=str)
+            aid = str(obj.get("id") or "")
+            if aid and aid in self.assets:
+                stored = self.assets[aid]
+                stored.update({k: v for k, v in obj.items() if k != "id"})
+            else:
+                aid = str(1790000000000 + len(self.assets) + 1)
+                stored = dict(obj)
+                stored["id"] = aid
+                stored["extra"] = {"initmoney": str(obj.get("money"))}
+                self.assets[aid] = stored
+            return json.dumps({"ec": 200, "data": {"asset": dict(stored)}})
         if path == "/asset/list":
-            return json.dumps({"ec": 200, "data": {"list": [], "groups": []}})
+            return json.dumps({"ec": 200, "data": {
+                "list": [dict(a) for a in self.assets.values()], "groups": []}})
+        if path == "/category/submit":
+            cat = {
+                "id": str(177000000 + len(self.categories) + 1),
+                "name": form["v"][0], "type": form.get("t", ["0"])[0],
+                "bookid": form.get("bookid", ["-1"])[0],
+                "icon": form.get("icon", [None])[0],
+                "parentid": "-1", "level": "1", "sort": "500",
+                "userid": "u-test", "editable": "1",
+            }
+            self.categories.append(cat)
+            return json.dumps({"ec": 200, "data": dict(cat)})
+        if path == "/category/listv2":
+            return json.dumps({"ec": 200, "data": {
+                "list": [dict(c) for c in self.categories]}})
         if path == "/asset/listloan":
             return json.dumps({"ec": 200, "data": {"list": []}})
         if path == "/syncv2/pull":
@@ -270,6 +300,37 @@ class RefundReimburseTest(unittest.TestCase):
         client, _ = server_client([])
         self.assertEqual(client.list_assets(), [])
         self.assertEqual(client.list_debts(), [])
+
+
+class SubmitCreateTest(unittest.TestCase):
+    def test_create_asset_verified(self):
+        client, server = server_client([])
+        out = client.submit_asset(name="现金钱包", money="100")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["name"], "现金钱包")
+        self.assertEqual(out["money"], "100")
+        self.assertEqual(len(server.assets), 1)
+
+    def test_edit_asset_money(self):
+        client, _ = server_client([])
+        created = client.submit_asset(name="卡", money="10")
+        updated = client.submit_asset(asset_id=created["id"], money="250.5")
+        self.assertTrue(updated["verified"])
+        self.assertEqual(updated["money"], "250.5")
+        self.assertEqual(updated["name"], "卡")
+
+    def test_asset_negative_money_refused(self):
+        client, _ = server_client([])
+        with self.assertRaises(QianjiError):
+            client.submit_asset(name="坏资产", money="-5")
+
+    def test_create_category(self):
+        client, _ = server_client([])
+        out = client.create_category("探针分类", cate_type=0)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["type"], "0")
+        inc = client.create_category("工资外", cate_type=1)
+        self.assertEqual(inc["type"], "1")
 
 
 if __name__ == "__main__":

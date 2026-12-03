@@ -679,6 +679,126 @@ class QianjiClient:
                     rows.append(row)
         return rows
 
+    # ---------- 写入：资产与分类（submit 通道） ----------
+    @staticmethod
+    def _asset_money(money):
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            amount = Decimal(str(money))
+        except InvalidOperation:
+            raise QianjiError("MONEY", "金额无效")
+        if amount < 0 or amount > Decimal("999999999.99") or \
+                amount != amount.quantize(Decimal("0.01")):
+            raise QianjiError("MONEY", "金额必须不小于 0、最多两位小数")
+        return amount
+
+    @staticmethod
+    def _num(amount):
+        return int(amount) if amount == amount.to_integral_value() else float(amount)
+
+    def submit_asset(self, name=None, money=None, asset_type=1, currency=None,
+                     icon=None, color=None, remark=None, asset_id=None):
+        """创建或编辑资产（/asset/submit，v = 资产 JSON）。
+
+        实测口径（2026-12-03 测试账号）：icon/color 必填非空（缺失回字段级
+        校验错误）；服务端分配短 ID、自动写 extra.initmoney=初始金额；带
+        已有 id 再 submit 即编辑（name/money 可改，initmoney 不变）。
+        成功标准：回拉 /asset/list 查到该资产且名称、金额一致。
+        """
+        from decimal import Decimal
+
+        if asset_id is not None:
+            current = None
+            for a in self.list_assets(include_hidden=True):
+                if a["id"] == str(asset_id):
+                    current = a
+                    break
+            if current is None:
+                raise QianjiError("ASSET_NOT_FOUND", "资产不存在")
+            obj = {k: v for k, v in current.items()
+                   if k not in ("groupname", "extra")}
+            for key in ("type", "stype", "status", "incount", "sort",
+                        "groupid", "createtime"):
+                if key in obj:
+                    try:
+                        obj[key] = int(obj[key])
+                    except (TypeError, ValueError):
+                        pass
+            obj["id"] = int(obj["id"])
+            obj["money"] = self._num(self._asset_money(current["money"]))
+            if name is not None:
+                obj["name"] = name
+            if money is not None:
+                obj["money"] = self._num(self._asset_money(money))
+            if currency is not None:
+                obj["currency"] = currency
+            if icon is not None:
+                obj["icon"] = icon
+            if color is not None:
+                obj["color"] = color
+            if remark is not None:
+                obj["remark"] = remark
+            want_name = obj["name"]
+            want_money = Decimal(str(obj["money"]))
+        else:
+            if not name:
+                raise QianjiError("PARAM", "新建资产需要名称")
+            if money is None:
+                raise QianjiError("PARAM", "新建资产需要金额（初始余额）")
+            amount = self._asset_money(money)
+            obj = {
+                "name": name, "type": int(asset_type), "stype": 0,
+                "money": self._num(amount), "currency": currency or "CNY",
+                "status": 0, "incount": 1, "icon": icon or "cash",
+                "color": color or "#3B82F6", "remark": remark or "",
+                "sort": 0, "groupid": -1,
+            }
+            want_name, want_money = name, amount
+        data = self.call("/asset/submit", {"v": json.dumps(obj, ensure_ascii=False)})
+        stored = data.get("asset") if isinstance(data, dict) else None
+        if not isinstance(stored, dict) or stored.get("id") is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游未返回资产对象，写入未确认")
+        sid = str(stored["id"])
+        for a in self.list_assets(include_hidden=True):
+            if a["id"] == sid:
+                if a.get("name") != want_name or \
+                        Decimal(str(a.get("money"))) != want_money:
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的资产与提交不一致")
+                row = dict(a)
+                row["verified"] = True
+                return row
+        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该资产")
+
+    def create_category(self, name, cate_type=0, bookid="-1", icon=None):
+        """新建一级分类（/category/submit：v = 名称字符串，t = 类型）。
+
+        实测口径（2026-12-03 测试账号）：v 不是 JSON、就是名称本身；
+        收支类型走表单字段 t（0 支出 / 1 收入），图标走 icon；parentid 等
+        字段不被接受，子分类创建未研究通，本方法只建一级分类；带 id 提交
+        也不会改名（会新建），故不提供分类编辑。成功标准：回拉
+        /category/listv2 查到该分类且名称、类型、账本一致。
+        """
+        if int(cate_type) not in (0, 1):
+            raise QianjiError("TYPE", "分类类型只支持 0 支出 / 1 收入")
+        body = {"v": name, "t": str(int(cate_type)), "bookid": str(bookid)}
+        if icon:
+            body["icon"] = icon
+        data = self.call("/category/submit", body)
+        if not isinstance(data, dict) or data.get("id") is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游未返回分类对象，写入未确认")
+        cid = str(data["id"])
+        cats = self.call("/category/listv2", {})
+        for cat in require_list(cats, "list"):
+            if str(cat.get("id")) == cid:
+                if cat.get("name") != name or str(cat.get("type")) != str(int(cate_type)) \
+                        or str(cat.get("bookid")) != str(bookid):
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的分类与提交不一致")
+                row = dict(cat)
+                row["verified"] = True
+                return row
+        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该分类")
+
     # ---------- 写入：退款与报销 ----------
     @staticmethod
     def _validate_money(money):

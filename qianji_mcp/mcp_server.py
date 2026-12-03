@@ -221,6 +221,30 @@ def tool_debts(args):
     return {"debts": get_client().list_debts()}
 
 
+def tool_create_asset(args):
+    return {"asset": get_client().submit_asset(
+        name=args.get("name"), money=args.get("money"),
+        asset_type=int(args.get("type", 1)), currency=args.get("currency"),
+        icon=args.get("icon"), color=args.get("color"),
+        remark=args.get("remark"))}
+
+
+def tool_update_asset(args):
+    return {"asset": get_client().submit_asset(
+        asset_id=args.get("id"), name=args.get("name"),
+        money=args.get("money"), currency=args.get("currency"),
+        icon=args.get("icon"), color=args.get("color"),
+        remark=args.get("remark"))}
+
+
+def tool_create_category(args):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("book"))
+    return {"category": client.create_category(
+        name=args.get("name"), cate_type=int(args.get("type", 0)),
+        bookid=bookid, icon=args.get("icon"))}
+
+
 def tool_create_refund(args):
     if not args.get("id") or args.get("money") in (None, ""):
         raise QianjiError("PARAM", "退款需要原账单 id 与 money")
@@ -377,6 +401,57 @@ TOOLS = [
         "description": "借入/借出记录列表（钱迹的借贷账户，含方向与状态）",
         "inputSchema": {"type": "object", "properties": {}},
         "handler": tool_debts,
+    },
+    {
+        "name": "qianji_create_asset",
+        "description": "新建资产账户（写入）。name 名称、money 初始余额必填；type 缺省 1（现金类），currency 缺省 CNY，icon 缺省 cash，color 缺省 #3B82F6。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "money": {"type": "string"},
+                "type": {"type": "integer"},
+                "currency": {"type": "string"},
+                "icon": {"type": "string"},
+                "color": {"type": "string"},
+                "remark": {"type": "string"},
+            },
+            "required": ["name", "money"],
+        },
+        "handler": tool_create_asset,
+    },
+    {
+        "name": "qianji_update_asset",
+        "description": "修改资产账户（写入）：按 id 修改名称/余额/币种/图标/颜色/备注，至少给一项。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "money": {"type": "string"},
+                "currency": {"type": "string"},
+                "icon": {"type": "string"},
+                "color": {"type": "string"},
+                "remark": {"type": "string"},
+            },
+            "required": ["id"],
+        },
+        "handler": tool_update_asset,
+    },
+    {
+        "name": "qianji_create_category",
+        "description": "新建一级分类（写入）。name 必填；type 0 支出（缺省）/ 1 收入；book 账本名或 ID（缺省默认账本）；icon 图标名可选。子分类暂不支持。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "type": {"type": "integer"},
+                "book": {"type": "string"},
+                "icon": {"type": "string"},
+            },
+            "required": ["name"],
+        },
+        "handler": tool_create_category,
     },
     {
         "name": "qianji_create_refund",

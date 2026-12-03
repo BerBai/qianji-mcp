@@ -28,6 +28,9 @@
 | `qianji_update_bill` | **修改一笔账单**（金额/分类/类型/备注/日期） |
 | `qianji_delete_bill` | **删除一笔账单**（不可恢复） |
 | `qianji_assets` | 资产账户列表（余额与分组） |
+| `qianji_create_asset` | **新建资产账户**（名称 + 初始余额；写入后回拉核验） |
+| `qianji_update_asset` | **修改资产账户**（名称/余额/图标/颜色/备注） |
+| `qianji_create_category` | **新建一级分类**（支出/收入，可指定账本；子分类暂不支持） |
 | `qianji_debts` | 借入/借出记录 |
 | `qianji_create_refund` | **对一笔支出退款**（可部分退） |
 | `qianji_reimburse_bill` | **报销一笔待报销账单** |
@@ -118,6 +121,10 @@ qianji delete --id <账单ID>                     # 删账（不可恢复）
 qianji refund --id <支出ID> --money 4.00        # 退款（可部分退）
 qianji reimburse --id <待报销ID> --money 99     # 报销
 qianji assets                                   # 资产账户与余额
+qianji asset-add --name 现金钱包 --money 100    # 新建资产（写入后自动核验）
+qianji asset-edit --id <资产ID> --money 250     # 改资产余额/名称等
+qianji category-add --name 宠物                 # 新建支出一级分类
+qianji category-add --name 工资外 --income      # 新建收入分类
 qianji debts                                    # 借入/借出
 ```
 
@@ -139,8 +146,9 @@ python3 -m unittest discover -s tests -v
 ## 已知限制
 
 - **标签不能通过接口创建**：已逐项探测，未找到标签的创建通道；标签请先在钱迹 App 内建好，本工具可读取并引用。
+- **子分类不能通过接口创建**：分类创建只支持一级分类，子分类的父级字段经多组实测均不被接受。
+- **账本暂不能创建**：创建接口存在，但该功能需要钱迹会员，且载荷尚未在会员账号上验证，本工具暂不提供。
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
-- **资产、账本、分类的创建接口存在**（资产创建/编辑已于 2026-12-03 实测打通），本工具暂未实现这些创建功能，后续版本补上；当前版本对资产、账本、分类为只读。
 
 ## 协议笔记（踩过的坑）
 

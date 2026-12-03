@@ -274,6 +274,45 @@ def cmd_assets(client, args):
     return 0
 
 
+def cmd_asset_add(client, args):
+    created = client.submit_asset(
+        name=args.name, money=args.money, asset_type=args.type,
+        currency=args.currency, icon=args.icon, color=args.color,
+        remark=args.remark,
+    )
+    human = (f"已创建资产并核验通过：{created.get('name')}｜余额 {created.get('money')}"
+             f"｜币种 {created.get('currency')}｜资产 ID {created['id']}")
+    emit(args, created, human)
+    return 0
+
+
+def cmd_asset_edit(client, args):
+    if all(v is None for v in (args.name, args.money, args.icon, args.color, args.remark)):
+        raise QianjiError("PARAM", "至少提供一项要修改的内容")
+    updated = client.submit_asset(
+        asset_id=args.id, name=args.name, money=args.money,
+        icon=args.icon, color=args.color, remark=args.remark,
+    )
+    human = (f"已修改资产并核验通过：{updated.get('name')}｜余额 {updated.get('money')}"
+             f"｜资产 ID {updated['id']}")
+    emit(args, updated, human)
+    return 0
+
+
+def cmd_category_add(client, args):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    bookid = filter_id if filter_id is not None else "-1"
+    created = client.create_category(
+        name=args.name, cate_type=1 if args.income else 0,
+        bookid=bookid, icon=args.icon,
+    )
+    label = "收入" if args.income else "支出"
+    human = (f"已创建{label}分类并核验通过：{created.get('name')}"
+             f"｜账本 {bookid}｜分类 ID {created['id']}")
+    emit(args, created, human)
+    return 0
+
+
 def cmd_debts(client, args):
     rows = client.list_debts()
     if args.json:
@@ -460,6 +499,35 @@ def build_parser():
     sp = sub.add_parser("debts", help="借入/借出记录")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_debts)
+
+    sp = sub.add_parser("asset-add", help="新建资产账户（写入后自动核验）")
+    sp.add_argument("--name", required=True, help="资产名称")
+    sp.add_argument("--money", required=True, help="初始余额")
+    sp.add_argument("--type", type=int, default=1, help="资产类型（缺省 1，常见：1 现金类 / 2 信用卡，2 需更多字段请在 App 建）")
+    sp.add_argument("--currency", default="CNY")
+    sp.add_argument("--icon", default="cash")
+    sp.add_argument("--color", default="#3B82F6")
+    sp.add_argument("--remark")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_add)
+
+    sp = sub.add_parser("asset-edit", help="修改资产（名称/余额/图标/颜色/备注）")
+    sp.add_argument("--id", required=True, help="资产 ID")
+    sp.add_argument("--name")
+    sp.add_argument("--money", help="新余额")
+    sp.add_argument("--icon")
+    sp.add_argument("--color")
+    sp.add_argument("--remark")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_edit)
+
+    sp = sub.add_parser("category-add", help="新建一级分类（子分类暂不支持）")
+    sp.add_argument("--name", required=True, help="分类名称")
+    sp.add_argument("--income", action="store_true", help="收入分类（缺省为支出）")
+    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--icon", help="图标名（如 cateic_lingshi.png）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_category_add)
 
     sp = sub.add_parser("refund", help="对一笔支出退款")
     sp.add_argument("--id", required=True, help="原支出账单 ID")
