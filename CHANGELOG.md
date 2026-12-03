@@ -4,6 +4,10 @@
 版本号遵循语义化版本。每次发布时，Release 说明取自本文件对应版本的小节；
 自动递增的补丁版本会由 CI 把自上个 tag 以来的提交摘要写入新小节。
 
+## [0.1.1] - 2026-12-03
+
+- Release notes come from CHANGELOG.md, not just commit history
+
 ## [0.1.0] - 2026-12-03
 
 首个正式版本：钱迹只读 CLI 与 MCP 服务器。此前的脚本形态仅为验证实现，不计入版本。
