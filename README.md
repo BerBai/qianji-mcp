@@ -132,6 +132,10 @@ python3 -m unittest discover -s tests -v
 
 14 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）。
 
+## 版本规范
+
+严格遵循 [SemVer](https://semver.org/lang/zh-CN/)：MAJOR 为不兼容的 API 修改，MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后兼容的问题修复。版本号写在 `pyproject.toml`，推送到 main 后 CI 仅当该版本未发布过时才发版（打 tag、构建、按 CHANGELOG 对应小节生成 Release 说明）；已发布过的版本不会重复发版。
+
 ## 协议笔记（踩过的坑）
 
 - 签名与画像依据公开参考实现（见致谢），并与官方 Android 4.5.6 客户端的原生签名库反汇编结果交叉核对，公式一致。

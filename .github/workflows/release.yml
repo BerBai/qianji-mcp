@@ -1,12 +1,12 @@
 name: Auto release
 
-# 每次推送到 main 自动发版：
-# - 无任何 tag 时，用 pyproject 当前版本打第一个 tag
-# - 之后每次自动递增 patch 版本号，回写 pyproject.toml 与 qianji_mcp/__init__.py
-# - 同时把自上个 tag 以来的提交摘要写进 CHANGELOG.md 的新版本小节，
-#   Release 说明取该小节内容（不是只跳转提交历史）
-# - 构建 wheel + sdist，创建 GitHub Release 并附产物
-# 发版提交由 GITHUB_TOKEN 推送，不会再次触发本工作流（GitHub 的防循环机制）。
+# 发版规则（严格遵循 SemVer，版本号由开发者按变更类型决定，CI 不再自动递增）：
+# - MAJOR：不兼容的 API 修改（删除/重命名公开函数等破坏性变更）
+# - MINOR：向后兼容的新功能（递增时 PATCH 归零）
+# - PATCH：向后兼容的问题修复
+# 流程：推送时读取 pyproject.toml 的 version —— 该版本未打过 tag 才发版
+# （同步 __init__.py、补 CHANGELOG 小节、打 tag、构建、建 Release）；
+# 版本已发过则跳过，不产生新版本。发版提交由 GITHUB_TOKEN 推送，不会再次触发。
 
 on:
   push:
@@ -27,35 +27,34 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Compute next version
+      - name: Decide whether to release
         id: ver
         run: |
           CURRENT=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/')
           LATEST=$(git tag -l 'v*' --sort=-v:refname | head -n1)
-          if [ -z "$LATEST" ]; then
-            NEXT="$CURRENT"
-          else
-            BASE="${LATEST#v}"
-            IFS='.' read -r MA MI PA <<< "$BASE"
-            NEXT="$MA.$MI.$((PA + 1))"
-          fi
-          echo "next=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "version=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
-          echo "current=$CURRENT latest=${LATEST:-none} next=$NEXT"
+          if git rev-parse "v$CURRENT" >/dev/null 2>&1; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "v$CURRENT already released, skipping."
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "will release v$CURRENT (latest tag: ${LATEST:-none})"
+          fi
 
-      - name: Bump version files
+      - name: Sync __init__ version
+        if: steps.ver.outputs.needed == 'true'
         run: |
-          NEXT="${{ steps.ver.outputs.next }}"
-          sed -i -E "s/^version = \".*\"/version = \"$NEXT\"/" pyproject.toml
+          NEXT="${{ steps.ver.outputs.version }}"
           sed -i -E "s/^__version__ = \".*\"/__version__ = \"$NEXT\"/" qianji_mcp/__init__.py
-          grep -m1 '^version' pyproject.toml
           grep '__version__' qianji_mcp/__init__.py
 
       - name: Update CHANGELOG for this release
+        if: steps.ver.outputs.needed == 'true'
         run: |
-          NEXT="${{ steps.ver.outputs.next }}"
+          NEXT="${{ steps.ver.outputs.version }}"
           LATEST="${{ steps.ver.outputs.latest }}"
-          # 已有该版本小节（如首发或人工撰写）则不自动生成，保留原文
+          # 已有该版本小节（人工撰写）则保留原文，不自动生成
           if grep -q "^## \[$NEXT\]" CHANGELOG.md; then
             echo "CHANGELOG already has a section for $NEXT, keeping it."
             exit 0
@@ -79,8 +78,9 @@ jobs:
           head -30 CHANGELOG.md
 
       - name: Commit, tag and push
+        if: steps.ver.outputs.needed == 'true'
         run: |
-          NEXT="${{ steps.ver.outputs.next }}"
+          NEXT="${{ steps.ver.outputs.version }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add pyproject.toml qianji_mcp/__init__.py CHANGELOG.md
@@ -90,19 +90,22 @@ jobs:
           git push origin main "v$NEXT"
 
       - uses: actions/setup-python@v5
+        if: steps.ver.outputs.needed == 'true'
         with:
           python-version: "3.12"
 
       - name: Build distributions
+        if: steps.ver.outputs.needed == 'true'
         run: |
           python -m pip install --upgrade build
           python -m build
 
       - name: Create GitHub Release with CHANGELOG notes
+        if: steps.ver.outputs.needed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NEXT="${{ steps.ver.outputs.next }}"
+          NEXT="${{ steps.ver.outputs.version }}"
           awk -v ver="$NEXT" '
             $0 ~ "^## \\[" ver "\\]" { found=1; print; next }
             /^## \[/ && found { exit }

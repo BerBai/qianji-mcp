@@ -1,8 +1,10 @@
 # Changelog
 
-本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
-版本号遵循语义化版本。每次发布时，Release 说明取自本文件对应版本的小节；
-自动递增的补丁版本会由 CI 把自上个 tag 以来的提交摘要写入新小节。
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
+版本号严格遵循语义化版本（SemVer）：MAJOR 为不兼容的 API 修改，
+MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后兼容的问题修复。
+版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
+Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
 ## [0.1.3] - 2026-12-03
 
