@@ -154,6 +154,12 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {}})
         if path == "/baoxiao/upgradev2":
             return json.dumps({"ec": 200, "data": {"v": 1}})
+        if path == "/currency/listv2":
+            return json.dumps({"ec": 200, "data": {"list": [
+                {"symbol": "CNY", "name": "人民币", "baseprice": 1},
+                {"symbol": "USD", "name": "美元", "baseprice": 6.675567},
+                {"symbol": "HKD", "name": "港元", "baseprice": 0.851861},
+            ]}})
         if path == "/asset/submit":
             obj = json.loads(form["v"][0], parse_int=str, parse_float=str)
             aid = str(obj.get("id") or "")
@@ -331,6 +337,48 @@ class SubmitCreateTest(unittest.TestCase):
         self.assertEqual(out["type"], "0")
         inc = client.create_category("工资外", cate_type=1)
         self.assertEqual(inc["type"], "1")
+
+    def test_resolve_category_falls_back_to_listv2(self):
+        # 同步拉取的分类快照为空时，仍能从全量目录解析到刚建的分类
+        client, _ = server_client([])
+        created = client.create_category("目录分类", cate_type=0)
+        found = client.resolve_category("-1", "目录分类", 0)
+        self.assertEqual(str(found["id"]), str(created["id"]))
+
+
+class CurrencyBatchTest(unittest.TestCase):
+    def test_base_currency(self):
+        client, _ = server_client([])
+        self.assertEqual(client.base_currency(), "CNY")
+
+    def test_currency_conversion(self):
+        client, server = server_client([])
+        out = client.create_bill(bookid="-1", cateid="10", money="100",
+                                 currency="USD")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["money"], "667.56")
+        self.assertEqual(out["currency"], "USD")
+        self.assertEqual(out["source_money"], "100")
+        stored = server.store[out["id"]]
+        self.assertEqual(str(stored["extra"]["curr"]["sv"]), "100")
+        self.assertEqual(str(stored["extra"]["curr"]["bv"]), "667.56")
+
+    def test_currency_base_money_override(self):
+        client, _ = server_client([])
+        out = client.create_bill(bookid="-1", cateid="10", money="100",
+                                 currency="USD", base_money="660")
+        self.assertEqual(out["money"], "660")
+
+    def test_batch_create(self):
+        client, server = server_client([])
+        created = client.create_bills([
+            {"bookid": "-1", "cateid": "10", "money": "12.50"},
+            {"bookid": "-1", "cateid": "10", "money": "100", "currency": "HKD"},
+        ])
+        self.assertEqual(len(created), 2)
+        self.assertTrue(all(b["verified"] for b in created))
+        self.assertEqual(created[1]["money"], "85.19")
+        self.assertEqual(len(server.store), 2)
 
 
 if __name__ == "__main__":

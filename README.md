@@ -24,7 +24,9 @@
 | `qianji_categories` | 分类层级 |
 | `qianji_budget` | 月/年预算、已用、剩余 |
 | `qianji_stats` | 本地统计：收支汇总、分类汇总、月度趋势（退款在发生期抵扣原分类；转账/信用卡还款/报销单列） |
-| `qianji_add_bill` | **记一笔普通账单**（支出/收入/待报销；写入后回拉核验） |
+| `qianji_add_bill` | **记一笔普通账单**（支出/收入/待报销；支持外币：currency 给原币币种、自动折算并记录原币；写入后回拉核验） |
+| `qianji_add_bills` | **批量记账**（数组一次提交，逐笔核验） |
+| `qianji_currencies` | 币种表与本位币（baseprice 折算价） |
 | `qianji_update_bill` | **修改一笔账单**（金额/分类/类型/备注/日期） |
 | `qianji_delete_bill` | **删除一笔账单**（不可恢复） |
 | `qianji_assets` | 资产账户列表（余额与分组） |
@@ -120,6 +122,10 @@ qianji edit --id <账单ID> --money 15.00         # 改账
 qianji delete --id <账单ID>                     # 删账（不可恢复）
 qianji refund --id <支出ID> --money 4.00        # 退款（可部分退）
 qianji reimburse --id <待报销ID> --money 99     # 报销
+qianji add --money 100 --currency USD --category 餐饮   # 外币账单：100 美元按汇率折本位币并记录原币
+qianji add --money 100 --currency USD --base-money 668 --category 餐饮  # 以实际结算额为准
+qianji currencies                               # 币种表与汇率
+qianji import --file bills.csv                  # CSV 批量导入（见下）
 qianji assets                                   # 资产账户与余额
 qianji asset-add --name 现金钱包 --money 100    # 新建资产（写入后自动核验）
 qianji asset-edit --id <资产ID> --money 250     # 改资产余额/名称等
@@ -130,6 +136,17 @@ qianji debts                                    # 借入/借出
 
 - 不带 `--book` = 全部账本合计；`--book 账本名或 bookid` 只看单个账本。
 - 所有命令支持 `--json` 输出机器可读结果。
+
+CSV 导入格式（首行表头，除 date/money/category 外均可留空）：
+
+```csv
+date,type,money,category,remark,currency,base_money,book
+2026-12-01,支出,12.50,餐饮,午饭,,
+2026-12-02,支出,100,餐饮,美元餐,USD,
+2026-12-03,收入,8000,工资,,,
+```
+
+type 可填 支出/收入/待报销；currency 给出时 money 为原币金额；book 列可逐行指定账本。全部行校验通过才提交，任一行有误整体放弃并逐行报因。
 
 ## 测试
 

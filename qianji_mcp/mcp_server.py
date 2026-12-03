@@ -175,10 +175,44 @@ def tool_add_bill(args):
         bill_type=bill_type,
         remark=str(args.get("remark", "")),
         when=_when_from_date(args.get("date")),
+        currency=args.get("currency"),
+        base_money=args.get("base_money"),
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
     return created
+
+
+def tool_add_bills(args):
+    client = get_client()
+    items = args.get("bills")
+    if not isinstance(items, list) or not items:
+        raise QianjiError("PARAM", "批量记账需要 bills 数组（至少一笔）")
+    specs = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise QianjiError("PARAM", "bills 的每一项必须是对象")
+        money = item.get("money")
+        category = item.get("category")
+        if money in (None, "") or category in (None, ""):
+            raise QianjiError("PARAM", "每笔需要 money 与 category")
+        bill_type = int(item.get("type", 0))
+        bookid = _resolve_book_id(client, item.get("bookid") or item.get("book"))
+        cate = client.resolve_category(bookid, str(category), bill_type)
+        specs.append({
+            "bookid": bookid, "cateid": str(cate["id"]), "money": str(money),
+            "bill_type": bill_type, "remark": str(item.get("remark", "")),
+            "when": _when_from_date(item.get("date")),
+            "currency": item.get("currency"),
+            "base_money": item.get("base_money"),
+        })
+    created = client.create_bills(specs)
+    return {"bills": created, "count": len(created)}
+
+
+def tool_currencies(args):
+    client = get_client()
+    return {"base": client.base_currency(), "currencies": client.currencies()}
 
 
 def tool_update_bill(args):
@@ -344,7 +378,7 @@ TOOLS = [
     },
     {
         "name": "qianji_add_bill",
-        "description": "记一笔普通账单（写入）。money 金额（最多两位小数），category 分类名或 ID，type 0=支出（默认）/1=收入，bookid/book 可填账本名或 ID（缺省主账本），remark 备注，date 可选 YYYY-MM-DD（缺省今天）。写入后自动回拉核验，核验通过才返回成功",
+        "description": "记一笔普通账单（写入）。money 金额（最多两位小数），category 分类名或 ID，type 0=支出（默认）/1=收入，bookid/book 可填账本名或 ID（缺省主账本），remark 备注，date 可选 YYYY-MM-DD（缺省今天）。currency 给出原币币种（如 USD）时 money 为原币金额，自动按币种表汇率折本位币并记录原币；base_money 可显式指定实际本位币金额覆盖折算。写入后自动回拉核验，核验通过才返回成功",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -355,10 +389,47 @@ TOOLS = [
                 "book": {"type": "string"},
                 "remark": {"type": "string"},
                 "date": {"type": "string"},
+                "currency": {"type": "string"},
+                "base_money": {"type": "string"},
             },
             "required": ["money", "category"],
         },
         "handler": tool_add_bill,
+    },
+    {
+        "name": "qianji_add_bills",
+        "description": "批量记账（写入）：bills 数组一次提交，每项字段同 qianji_add_bill（money/category 必填）。全部校验通过才提交，逐笔回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bills": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "money": {"type": "string"},
+                            "category": {"type": "string"},
+                            "type": {"type": "integer", "enum": [0, 1, 5]},
+                            "bookid": {"type": "string"},
+                            "book": {"type": "string"},
+                            "remark": {"type": "string"},
+                            "date": {"type": "string"},
+                            "currency": {"type": "string"},
+                            "base_money": {"type": "string"},
+                        },
+                        "required": ["money", "category"],
+                    },
+                },
+            },
+            "required": ["bills"],
+        },
+        "handler": tool_add_bills,
+    },
+    {
+        "name": "qianji_currencies",
+        "description": "币种表：本位币与各币种 baseprice（1 单位折合本位币的价格）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_currencies,
     },
     {
         "name": "qianji_update_bill",

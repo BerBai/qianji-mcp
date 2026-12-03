@@ -209,11 +209,18 @@ def cmd_add(client, args):
     created = client.create_bill(
         bookid=bookid, cateid=str(cate["id"]), money=args.money,
         bill_type=bill_type, remark=args.remark or "", when=when,
+        currency=getattr(args, "currency", None),
+        base_money=getattr(args, "base_money", None),
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
     label = "收入" if bill_type == 1 else "支出"
-    human = (f"已记账并核验通过：{label} {created['money']} 元"
+    if created.get("currency"):
+        money_desc = (f"{created['source_money']} {created['currency']}"
+                      f"（折 {created['money']} 元）")
+    else:
+        money_desc = f"{created['money']} 元"
+    human = (f"已记账并核验通过：{label} {money_desc}"
              f"｜分类 {cate.get('name')}｜账本 {bookid}"
              f"｜备注 {created['remark'] or '（无）'}｜账单 ID {created['id']}")
     emit(args, created, human)
@@ -271,6 +278,72 @@ def cmd_assets(client, args):
         return 0
     for a in assets:
         print(f"{a.get('name', '')}｜{a.get('groupname', '')}｜余额 {a.get('money', '?')}｜ID {a['id']}")
+    return 0
+
+
+def cmd_currencies(client, args):
+    rows = client.currencies()
+    base = client.base_currency()
+    if args.json:
+        emit(args, {"base": base, "currencies": rows}, "")
+        return 0
+    print(f"本位币：{base}")
+    for r in rows:
+        mark = "（本位币）" if r["symbol"] == base else ""
+        print(f"{r['symbol']}｜{r.get('name', '')}｜baseprice {r.get('baseprice')}{mark}")
+    return 0
+
+
+_TYPE_WORDS = {"支出": 0, "收入": 1, "待报销": 5, "0": 0, "1": 1, "5": 5,
+               "expense": 0, "income": 1, "reimbursable": 5}
+
+
+def cmd_import(client, args):
+    import csv as csv_mod
+
+    try:
+        with open(args.file, newline="", encoding="utf-8-sig") as fh:
+            rows = list(csv_mod.DictReader(fh))
+    except OSError as exc:
+        raise QianjiError("FILE", f"读不到 CSV 文件：{exc}")
+    if not rows:
+        raise QianjiError("FILE", "CSV 没有数据行")
+    specs, errors = [], []
+    for i, row in enumerate(rows, start=2):
+        try:
+            raw_type = str(row.get("type") or "支出").strip()
+            if raw_type not in _TYPE_WORDS:
+                raise QianjiError("TYPE", f"类型无法识别：{raw_type}")
+            bill_type = _TYPE_WORDS[raw_type]
+            book_arg = (row.get("book") or "").strip() or args.book
+            _pull_id, filter_id = resolve_book(client, book_arg)
+            bookid = filter_id if filter_id is not None else "-1"
+            category = str(row.get("category") or "").strip()
+            if not category:
+                raise QianjiError("CATEGORY", "缺少 category 列值")
+            cate = client.resolve_category(bookid, category, bill_type)
+            money = str(row.get("money") or "").strip()
+            if not money:
+                raise QianjiError("MONEY", "缺少 money 列值")
+            currency = str(row.get("currency") or "").strip() or None
+            base_money = str(row.get("base_money") or "").strip() or None
+            specs.append({
+                "bookid": bookid, "cateid": str(cate["id"]), "money": money,
+                "bill_type": bill_type,
+                "remark": str(row.get("remark") or "").strip(),
+                "when": _date_when(str(row.get("date") or "").strip() or None),
+                "currency": currency, "base_money": base_money,
+            })
+        except QianjiError as exc:
+            errors.append(f"第 {i} 行：{exc}")
+    if errors:
+        raise QianjiError("IMPORT", "导入前校验未通过，已整体放弃：\n" + "\n".join(errors))
+    created = client.create_bills(specs)
+    total = sum(float(b["money"]) for b in created)
+    human = (f"已批量导入并逐笔核验通过：{len(created)} 笔｜本位币金额合计 {total:.2f}\n"
+             + "\n".join(f"  账单 ID {b['id']}｜{b['money']}｜{b['remark'] or '（无备注）'}"
+                         for b in created))
+    emit(args, {"bills": created, "count": len(created)}, human)
     return 0
 
 
@@ -473,7 +546,19 @@ def build_parser():
     sp.add_argument("--reimbursable", action="store_true", help="待报销支出（type=5，与 --income 互斥）")
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
+    sp.add_argument("--currency", help="原币币种（如 USD）；给出时 --money 为原币金额，自动按汇率折本位币")
+    sp.add_argument("--base-money", help="实际本位币金额（如银行卡结算额），覆盖汇率折算")
     sp.set_defaults(fn=cmd_add)
+
+    sp = sub.add_parser("import", help="从 CSV 批量导入账单（列：date,type,money,category,remark,currency,base_money,book）")
+    sp.add_argument("--file", required=True, help="CSV 文件路径")
+    sp.add_argument("--book", help="缺省账本名或 ID（行内 book 列优先）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_import)
+
+    sp = sub.add_parser("currencies", help="币种表与汇率（baseprice 折本位币）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_currencies)
 
     sp = sub.add_parser("edit", help="修改一笔账单")
     sp.add_argument("--id", required=True, help="账单 ID")

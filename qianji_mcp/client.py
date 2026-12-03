@@ -381,15 +381,62 @@ class QianjiClient:
         ms = now_ms if now_ms is not None else int(time.time() * 1000)
         return str(ms * 1_000_000 + 100_000 + secrets.randbelow(100_000))
 
-    def create_bill(self, bookid, cateid, money, bill_type=0, remark="",
-                    when=None, verify=True):
-        """新建一笔普通账单（支出 type=0 / 收入 type=1）。
+    # ---------- 只读：币种与汇率 ----------
+    def currencies(self):
+        """币种表（/currency/listv2）：baseprice = 1 单位该币种折合本位币的价格。"""
+        cached = getattr(self, "_currencies_cache", None)
+        if cached is not None:
+            return cached
+        data = self.call("/currency/listv2", {})
+        rows = []
+        for r in require_list(data, "list"):
+            row = dict(r)
+            row["symbol"] = str(r.get("symbol", ""))
+            rows.append(row)
+        self._currencies_cache = rows
+        return rows
 
-        载荷与两个公开参考实现（cloverstd/qianji-bridge writes.ts、
-        fangzhengjin/qianji-mcp qianji-service.ts）逐字段一致。
-        成功标准：上游 sync_result.bill.new_ids 明确包含新 ID、无冲突，
-        且回拉同步能查到该账单并逐字段一致；任一不满足都抛错，不报成功。
-        """
+    def base_currency(self):
+        """本位币：币种表中 baseprice 恰为 1 的币种（有且仅有一个）。"""
+        from decimal import Decimal, InvalidOperation
+
+        bases = []
+        for r in self.currencies():
+            try:
+                if Decimal(str(r.get("baseprice"))) == 1:
+                    bases.append(r["symbol"])
+            except InvalidOperation:
+                raise QianjiError("CURRENCY", f"币种 {r['symbol']} 的价格无效")
+        if len(bases) != 1:
+            raise QianjiError("CURRENCY", "无法从币种表确定本位币")
+        return bases[0]
+
+    def _price_map(self):
+        from decimal import Decimal, InvalidOperation
+
+        prices = {}
+        for r in self.currencies():
+            try:
+                prices[r["symbol"]] = Decimal(str(r.get("baseprice")))
+            except InvalidOperation:
+                raise QianjiError("CURRENCY", f"币种 {r['symbol']} 的价格无效")
+        return prices
+
+    @staticmethod
+    def _convert(amount, src_price, dst_price):
+        """官方口径：汇率 = 两币种 baseprice 之比，先 HALF_UP 保留 10 位，
+        换算金额再 HALF_EVEN 取 2 位（源自参考实现对 APK 行为的还原）。"""
+        from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
+
+        rate = (src_price / dst_price).quantize(
+            Decimal("0.0000000001"), rounding=ROUND_HALF_UP)
+        return (amount * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+    # ---------- 写入：新建账单（单笔/批量/外币） ----------
+    def _prepare_bill(self, bookid, cateid, money, bill_type=0, remark="",
+                      when=None, currency=None, base_money=None):
+        """校验并组装一笔账单的提交规格；外币时 money 为原币金额，
+        规格里的 amount 为换算后的本位币金额，curr 记录原币信息。"""
         from decimal import Decimal, InvalidOperation
 
         try:
@@ -403,22 +450,42 @@ class QianjiClient:
             raise QianjiError("TYPE", "记账只支持支出（0）、收入（1）与待报销支出（5）")
         if not str(bookid).lstrip("-").isdigit() or not str(cateid).lstrip("-").isdigit():
             raise QianjiError("PAYLOAD", "bookid / cateid 必须是数字 ID")
-        now = int(time.time())
-        ts = int(when) if when is not None else now
-        bill_id = self.new_bill_id()
-        money_token = format(amount, "f")
+        curr = None
+        stored = amount
+        if currency:
+            base = self.base_currency()
+            if currency != base:
+                if base_money is not None:
+                    bv = self._validate_money(base_money)
+                else:
+                    prices = self._price_map()
+                    if currency not in prices:
+                        raise QianjiError("CURRENCY", f"未知币种 {currency}")
+                    bv = self._convert(amount, prices[currency], prices[base])
+                curr = {"ss": currency, "sv": amount, "bs": base, "bv": bv}
+                stored = bv
+            elif base_money is not None:
+                raise QianjiError("CURRENCY", "本位币账单不需要 base_money")
+        return {
+            "bookid": str(bookid), "cateid": str(cateid), "amount": stored,
+            "bill_type": bill_type, "remark": remark or "",
+            "ts": int(when) if when is not None else int(time.time()),
+            "curr": curr,
+        }
+
+    def _bill_json(self, spec, bill_id, now):
         # 数字字段必须是真正的 JSON 数字 token（长 ID 不能过 float）；
         # 账单结构扁平，逐字段拼装以保证精确编码。
         fields = [
             ("id", bill_id, "num"),
             ("userid", self.session.get("uid", ""), "str"),
-            ("bookid", str(bookid), "num"),
-            ("time", str(ts), "num"),
-            ("type", str(bill_type), "num"),
-            ("money", money_token, "num"),
-            ("remark", remark or "", "str"),
+            ("bookid", spec["bookid"], "num"),
+            ("time", str(spec["ts"]), "num"),
+            ("type", str(spec["bill_type"]), "num"),
+            ("money", format(spec["amount"], "f"), "num"),
+            ("remark", spec["remark"], "str"),
             ("status", "2", "num"),
-            ("cateid", str(cateid), "num"),
+            ("cateid", spec["cateid"], "num"),
             ("assetid", "-1", "num"),
             ("fromid", "-1", "num"),
             ("targetid", "-1", "num"),
@@ -435,7 +502,25 @@ class QianjiClient:
                 parts.append(f"{json.dumps(key)}:{json.dumps(str(value), ensure_ascii=False)}")
             else:
                 parts.append(f"{json.dumps(key)}:[]")
-        payload = '{"bills":{"changelist":[{' + ",".join(parts) + "}]}}"
+        if spec.get("curr"):
+            curr = spec["curr"]
+            curr_json = (
+                '{"ss":%s,"sv":%s,"bs":%s,"bv":%s}' % (
+                    json.dumps(curr["ss"]), format(curr["sv"], "f"),
+                    json.dumps(curr["bs"]), format(curr["bv"], "f")))
+            parts.append(
+                '"extra":{"flag":0,"tags":[],"transfee":0,"curr":' + curr_json + "}")
+        return "{" + ",".join(parts) + "}"
+
+    def _submit_bills(self, specs, verify=True):
+        """一批账单一次 changelist 提交；成功标准：new_ids 覆盖全部新 ID、
+        无冲突，且逐笔回拉逐字段一致（含外币 curr）。任一不满足抛错。"""
+        from decimal import Decimal
+
+        now = int(time.time())
+        ids = [self.new_bill_id() for _ in specs]
+        payload = '{"bills":{"changelist":[' + ",".join(
+            self._bill_json(spec, bid, now) for spec, bid in zip(specs, ids)) + "]}}"
         data = self.call("/bill/syncall", {"v": payload})
         result = None
         if isinstance(data, dict):
@@ -446,31 +531,73 @@ class QianjiClient:
             raise QianjiError("WRITE_UNCONFIRMED", "钱迹未返回明确的写入结果，请先核查账本再重试")
         new_ids = [str(x) for x in result.get("new_ids") or []]
         conf_ids = [str(x) for x in result.get("conf_ids") or []]
-        if bill_id not in new_ids or conf_ids or \
+        if any(bid not in new_ids for bid in ids) or conf_ids or \
                 str(result.get("has_failed")) in ("1", "True", "true"):
             raise QianjiError(
                 "WRITE_REJECTED",
-                f"钱迹未接受这笔账单（new_ids={new_ids}，conf_ids={conf_ids}），请核查账本",
+                f"钱迹未接受这批账单（new_ids={new_ids}，conf_ids={conf_ids}），请核查账本",
             )
-        created = {
-            "id": bill_id, "bookid": str(bookid), "cateid": str(cateid),
-            "type": bill_type, "money": money_token, "remark": remark or "",
-            "time": ts,
-        }
+        created = []
+        for spec, bid in zip(specs, ids):
+            row = {
+                "id": bid, "bookid": spec["bookid"], "cateid": spec["cateid"],
+                "type": spec["bill_type"], "money": format(spec["amount"], "f"),
+                "remark": spec["remark"], "time": spec["ts"],
+            }
+            if spec.get("curr"):
+                row["currency"] = spec["curr"]["ss"]
+                row["source_money"] = format(spec["curr"]["sv"], "f")
+            created.append(row)
         if not verify:
             return created
-        pulled = self.sync_pull_all(str(bookid))
-        for b in pulled["bills"]:
-            if b["id"] == bill_id:
-                # 金额按 Decimal 比较：上游可能把 12.50 回成 12.5，数值一致即可。
-                # cateid 只在传了真实分类时严查：传 -1 时上游会自动映射到默认分类
-                # （测试账号实测 -1 → 177160224），属服务端归一化，不算不一致。
-                if Decimal(b["money"]) != amount or b["type"] != bill_type or \
-                        (str(cateid) != "-1" and b["cateid"] != str(cateid)):
-                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的账单字段与写入不一致")
-                created["verified"] = True
-                return created
-        raise QianjiError("WRITE_UNCONFIRMED", "写入已被上游接受，但回拉未查到这笔账单，请核查后再重试")
+        by_book = {}
+        for spec, bid in zip(specs, ids):
+            by_book.setdefault(spec["bookid"], []).append(bid)
+        found = {}
+        for bookid, bids in by_book.items():
+            pulled = self.sync_pull_all(bookid)
+            index = {b["id"]: b for b in pulled["bills"]}
+            for bid in bids:
+                if bid in index:
+                    found[bid] = index[bid]
+        for spec, row in zip(specs, created):
+            b = found.get(row["id"])
+            if b is None:
+                raise QianjiError("WRITE_UNCONFIRMED", "写入已被上游接受，但回拉未查到账单，请核查后再重试")
+            # 金额按 Decimal 比较：上游可能把 12.50 回成 12.5，数值一致即可。
+            # cateid 只在传了真实分类时严查：传 -1 时上游会自动映射到默认分类
+            # （测试账号实测 -1 → 177160224），属服务端归一化，不算不一致。
+            if Decimal(b["money"]) != spec["amount"] or b["type"] != spec["bill_type"] or \
+                    (spec["cateid"] != "-1" and b["cateid"] != spec["cateid"]):
+                raise QianjiError("WRITE_UNCONFIRMED", "回拉到的账单字段与写入不一致")
+            if spec.get("curr"):
+                got = (b.get("extra") or {}).get("curr") or {}
+                if got.get("ss") != spec["curr"]["ss"] or \
+                        Decimal(str(got.get("sv", "0"))) != spec["curr"]["sv"] or \
+                        Decimal(str(got.get("bv", "0"))) != spec["curr"]["bv"]:
+                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的外币信息与写入不一致")
+            row["verified"] = True
+        return created
+
+    def create_bill(self, bookid, cateid, money, bill_type=0, remark="",
+                    when=None, verify=True, currency=None, base_money=None):
+        """新建一笔普通账单（支出 0 / 收入 1 / 待报销 5）。
+
+        currency 给出原币币种时 money 为原币金额：按币种表汇率换算成本位币
+        存储，extra.curr 记录原币；base_money 可显式指定实际本位币金额
+        （如银行卡实际结算额），覆盖汇率换算。成功标准同 _submit_bills。
+        """
+        spec = self._prepare_bill(bookid, cateid, money, bill_type, remark,
+                                  when, currency, base_money)
+        return self._submit_bills([spec], verify=verify)[0]
+
+    def create_bills(self, bill_kwargs_list):
+        """批量新建账单：参数为 create_bill 的 kwargs 列表（cateid 须已解析）。
+        一次提交、逐笔回拉核验；任一笔校验失败在提交前整体放弃。"""
+        specs = [self._prepare_bill(**kw) for kw in bill_kwargs_list]
+        if not specs:
+            raise QianjiError("PARAM", "批量记账至少需要一笔")
+        return self._submit_bills(specs, verify=True)
 
     # ---------- 写入：改账与删账 ----------
     _NUMERIC_KEYS = {
@@ -922,12 +1049,30 @@ class QianjiClient:
         return {"id": source_id, "cancelled": True, "verified": True}
 
     def resolve_category(self, bookid, category, bill_type):
-        """在目标账本（含全局分类）里按 ID 或精确名称找分类，并校验收支类型。"""
+        """在目标账本（含全局分类）里按 ID 或精确名称找分类，并校验收支类型。
+
+        数据源须合并两处：同步拉取只带账单实际引用过的分类（测试账号实测
+        只有「其它」收支各一），全量目录在 /category/listv2（含子分类展开）；
+        只查拉取快照会把从未用过的分类误报为不存在。
+        """
         pulled = self.sync_pull_all("-1")
         want_type = 1 if bill_type == 1 else 0
+        pool = list(pulled["categories"])
+        seen = {str(c.get("id")) for c in pool}
+
+        def walk(items):
+            for item in items or []:
+                yield item
+                yield from walk(item.get("sublist"))
+
+        data = self.call("/category/listv2", {})
+        for c in walk(require_list(data, "list")):
+            if str(c.get("id")) not in seen:
+                pool.append(c)
         cands = [
-            c for c in pulled["categories"]
-            if str(c.get("bookid")) in (str(bookid), "-1") and c.get("type") == want_type
+            c for c in pool
+            if str(c.get("bookid")) in (str(bookid), "-1")
+            and int(str(c.get("type"))) == want_type
         ]
         for c in cands:
             if str(c.get("id")) == str(category):

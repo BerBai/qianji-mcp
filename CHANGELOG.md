@@ -6,6 +6,18 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- 外币账单：`qianji add --currency USD`（MCP `qianji_add_bill` 同步支持 currency / base_money）。money 为原币金额，按币种表 baseprice 汇率折算本位币存储（汇率 HALF_UP 10 位、金额 HALF_EVEN 2 位，官方口径），extra.curr 记录原币；`--base-money` 可按实际结算额覆盖折算。
+- 批量记账与 CSV 导入：`qianji import --file bills.csv` 与 MCP `qianji_add_bills`。一次 changelist 提交、逐笔回拉核验；导入前全量校验（分类/类型/金额/日期），任一行有误整体放弃并逐行报因。
+- 币种查询：`qianji currencies` 命令与 `qianji_currencies` 工具（本位币 = baseprice 为 1 的币种）。
+
+### Fixed
+
+- 分类解析改为合并全量目录（/category/listv2）：此前只查同步快照，而快照仅含账单实际引用过的分类，从未用过的分类会被误报「找不到分类」。
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
