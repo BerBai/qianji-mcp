@@ -1086,6 +1086,82 @@ class QianjiClient:
             raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该分类")
         return {"id": str(category_id), "deleted": True, "verified": True}
 
+    # ---------- 写入：批量改账/删账（billbatch） ----------
+    def _check_batchable(self, bill_ids):
+        """批量操作前逐笔把关：账单须存在、无退款/报销关联、非资产关联账单。"""
+        pulled = self.sync_pull_all("-1")
+        by_id = {b["id"]: b for b in pulled["bills"]}
+        raws = []
+        for bid in bill_ids:
+            raw = by_id.get(str(bid))
+            if raw is None:
+                raise QianjiError("BILL_NOT_FOUND", f"账单不存在：{bid}")
+            if self._bill_has_relations(raw):
+                raise QianjiError("BILL_RELATION", f"账单 {bid} 带有退款/报销关联，拒绝批量操作")
+            assetid = raw.get("assetid")
+            linked = assetid is not None and str(assetid) != "-1"
+            if linked or int(raw.get("type", -1)) not in (0, 1, 5):
+                raise QianjiError("BILL_RELATION", f"账单 {bid} 不是普通账单，拒绝批量操作")
+            raws.append(raw)
+        return raws
+
+    def batch_modify_bills(self, bill_ids, category_id=None, remark=None,
+                           when=None, bookid=None):
+        """批量改账（/billbatch/modify；2026-12-03 官方 4.5.6 逆向 + 实测）。
+
+        values 的键名以 App 为准：分类键是 category（不是 cateid）、时间键
+        time（秒）、账本键 bookid、备注键 remark；只带要改的键。成功标准：
+        回拉逐笔核对改动字段一致。
+        """
+        ids = [str(b) for b in bill_ids]
+        if not ids:
+            raise QianjiError("PARAM", "至少提供一笔账单")
+        values = {}
+        if category_id is not None:
+            values["category"] = int(category_id)
+        if remark is not None:
+            values["remark"] = remark
+        if when is not None:
+            values["time"] = int(when)
+        if bookid is not None:
+            values["bookid"] = int(bookid)
+        if not values:
+            raise QianjiError("PARAM", "至少提供一项要改的内容（分类/备注/日期/账本）")
+        self._check_batchable(ids)
+        self.call("/billbatch/modify", {
+            "billIds": json.dumps([int(b) for b in ids]),
+            "values": json.dumps(values, ensure_ascii=False),
+        })
+        pulled = {b["id"]: b for b in self.sync_pull_all("-1")["bills"]}
+        for bid in ids:
+            after = pulled.get(bid)
+            if after is None:
+                raise QianjiError("WRITE_UNCONFIRMED", f"批量改账后回拉不到账单 {bid}")
+            if category_id is not None and str(after.get("cateid")) != str(category_id):
+                raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的分类未改到位")
+            if remark is not None and after.get("remark") != remark:
+                raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的备注未改到位")
+            if when is not None and int(after.get("time", 0)) != int(when):
+                raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的日期未改到位")
+            if bookid is not None and str(after.get("bookid")) != str(bookid):
+                raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的账本未改到位")
+        return {"ids": ids, "values": values, "modified": len(ids), "verified": True}
+
+    def batch_delete_bills(self, bill_ids):
+        """批量删账（/billbatch/deletev2）。成功标准：回拉逐笔确认已消失。"""
+        ids = [str(b) for b in bill_ids]
+        if not ids:
+            raise QianjiError("PARAM", "至少提供一笔账单")
+        self._check_batchable(ids)
+        self.call("/billbatch/deletev2", {
+            "billIds": json.dumps([int(b) for b in ids]),
+        })
+        pulled = {b["id"] for b in self.sync_pull_all("-1")["bills"]}
+        left = [b for b in ids if b in pulled]
+        if left:
+            raise QianjiError("WRITE_UNCONFIRMED", f"批量删账后仍能查到：{left}")
+        return {"ids": ids, "deleted": len(ids), "verified": True}
+
     # ---------- 写入：资产删除 ----------
     def delete_asset(self, asset_id):
         """删除资产（/asset/delete，did 参数；2026-12-03 APK 逆向 + 实测）。
@@ -1103,6 +1179,53 @@ class QianjiClient:
                 raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该资产")
         return {"id": str(asset_id), "name": current.get("name"),
                 "deleted": True, "verified": True}
+
+    def set_asset_hidden(self, asset_id, hidden):
+        """隐藏/显示资产（/asset/visible 是开关；先查状态、已是目标态不重复触发）。"""
+        def find():
+            for a in self.list_assets(include_hidden=True):
+                if a["id"] == str(asset_id):
+                    return a
+            return None
+
+        current = find()
+        if current is None:
+            raise QianjiError("ASSET_NOT_FOUND", "资产不存在")
+        is_hidden = str(current.get("status")) == "2"
+        if is_hidden == bool(hidden):
+            return {"id": str(asset_id), "hidden": is_hidden, "verified": True}
+        self.call("/asset/visible", {"did": str(asset_id)})
+        after = find()
+        if after is None or (str(after.get("status")) == "2") != bool(hidden):
+            raise QianjiError("WRITE_UNCONFIRMED", "资产可见状态未切换到位")
+        return {"id": str(asset_id), "hidden": bool(hidden), "verified": True}
+
+    # ---------- 只读：存钱计划 / 周期记账 / 分期 ----------
+    def list_saving_plans(self):
+        """存钱计划列表（/saving/list，只读）。"""
+        data = self.call("/saving/list", {})
+        return require_list(data, "list")
+
+    def _paged_list(self, path, extra=None):
+        rows = []
+        for page in range(1, 51):
+            body = {"page": str(page)}
+            if extra:
+                body.update(extra)
+            data = self.call(path, body)
+            batch = require_list(data, "list")
+            if not batch:
+                break
+            rows.extend(batch)
+        return rows
+
+    def list_repeat_tasks(self):
+        """周期记账任务列表（/repeat_task/list，只读）。"""
+        return self._paged_list("/repeat_task/list")
+
+    def list_installments(self):
+        """分期计划列表（/installment/list，只读）。"""
+        return self._paged_list("/installment/list", {"did": "-1"})
 
     # ---------- 标签（全套） ----------
     def list_tags(self):

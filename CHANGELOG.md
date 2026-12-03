@@ -6,6 +6,18 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- 批量改账/删账：`qianji batch-modify` / `batch-delete` 命令与 `qianji_batch_modify_bills` / `qianji_batch_delete_bills` 工具（`/billbatch/modify`、`/billbatch/deletev2`）。改账可统一改分类/备注/日期/账本；values 键名以官方 App 为准（分类键为 category 而非 cateid，传错键服务端会静默不生效，本工具提交后逐笔回拉核验防此坑）。带退款/报销关联或资产关联的账单会被整体拒绝。
+- 资产隐藏/显示：`qianji asset-hide` / `asset-show` 命令与 `qianji_set_asset_hidden` 工具（`/asset/visible` 为状态开关，工具先查状态、幂等处理）。
+- 只读列表：存钱计划（`qianji savings` / `qianji_saving_plans`）、周期记账任务（`repeats` / `qianji_repeat_tasks`）、分期计划（`installments` / `qianji_installments`）。
+
+### Notes
+
+- 存钱计划/周期记账/分期的「创建」仍未提供：三者的列表与端点均已确证，但创建载荷经多组实测仍被服务端拒绝（存钱计划 submit 在 did 多种格式、规则多组形状下均回参数错误），为避免假成功只开放只读；在 App 内创建的计划可用本工具查看。
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

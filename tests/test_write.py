@@ -181,12 +181,39 @@ class FakeServer:
                 aid = str(1790000000000 + len(self.assets) + 1)
                 stored = dict(obj)
                 stored["id"] = aid
+                stored.setdefault("status", "0")
                 stored["extra"] = {"initmoney": str(obj.get("money"))}
                 self.assets[aid] = stored
             return json.dumps({"ec": 200, "data": {"asset": dict(stored)}})
         if path == "/asset/list":
-            return json.dumps({"ec": 200, "data": {
-                "list": [dict(a) for a in self.assets.values()], "groups": []}})
+            status = form.get("status", ["0"])[0]
+            rows = [dict(a) for a in self.assets.values()
+                    if str(a.get("status", "0")) == status]
+            return json.dumps({"ec": 200, "data": {"list": rows, "groups": []}})
+        if path == "/asset/visible":
+            asset = self.assets[form["did"][0]]
+            asset["status"] = "0" if str(asset.get("status")) == "2" else "2"
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/billbatch/modify":
+            ids = json.loads(form["billIds"][0])
+            values = json.loads(form["values"][0])
+            for bid in ids:
+                bill = self.store[str(bid)]
+                if "category" in values:
+                    bill["cateid"] = str(values["category"])
+                if "remark" in values:
+                    bill["remark"] = values["remark"]
+                if "time" in values:
+                    bill["time"] = str(values["time"])
+                if "bookid" in values:
+                    bill["bookid"] = str(values["bookid"])
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/billbatch/deletev2":
+            for bid in json.loads(form["billIds"][0]):
+                self.store.pop(str(bid), None)
+            return json.dumps({"ec": 200, "data": {}})
+        if path in ("/saving/list", "/repeat_task/list", "/installment/list"):
+            return json.dumps({"ec": 200, "data": {"list": []}})
         if path == "/category/submitv2":
             did = form.get("did", [None])[0]
             if did:
@@ -510,6 +537,44 @@ class CurrencyBatchTest(unittest.TestCase):
         self.assertEqual(renamed["name"], "子类目改")
         gone = client.delete_category(sub["id"])
         self.assertTrue(gone["verified"])
+
+    def test_batch_modify_and_delete(self):
+        client, server = server_client([dict(PLAIN_BILL),
+                                        dict(PLAIN_BILL, id="1700000000000100002")])
+        out = client.batch_modify_bills(
+            ["1700000000000100001", "1700000000000100002"],
+            category_id="99", remark="批量备注")
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.store["1700000000000100001"]["cateid"], "99")
+        self.assertEqual(server.store["1700000000000100002"]["remark"], "批量备注")
+        out = client.batch_delete_bills(["1700000000000100001", "1700000000000100002"])
+        self.assertTrue(out["verified"])
+        self.assertEqual(len(server.store), 0)
+
+    def test_batch_modify_related_refused(self):
+        bill = dict(PLAIN_BILL, extra={"rfds": {"1": {}}, "flag": 0,
+                                       "tags": [], "transfee": 0})
+        client, _ = server_client([bill])
+        with self.assertRaises(QianjiError):
+            client.batch_modify_bills([bill["id"]], remark="x")
+
+    def test_asset_hide_show(self):
+        client, _ = server_client([])
+        a, _b = self._two_assets(client)
+        out = client.set_asset_hidden(a["id"], True)
+        self.assertTrue(out["hidden"])
+        self.assertNotIn(a["id"], [x["id"] for x in client.list_assets()])
+        out = client.set_asset_hidden(a["id"], True)
+        self.assertTrue(out["hidden"])
+        out = client.set_asset_hidden(a["id"], False)
+        self.assertFalse(out["hidden"])
+        self.assertIn(a["id"], [x["id"] for x in client.list_assets()])
+
+    def test_empty_plan_lists(self):
+        client, _ = server_client([])
+        self.assertEqual(client.list_saving_plans(), [])
+        self.assertEqual(client.list_repeat_tasks(), [])
+        self.assertEqual(client.list_installments(), [])
 
     def test_tags_full_cycle(self):
         client, _ = server_client([])

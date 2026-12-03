@@ -331,6 +331,47 @@ def tool_delete_asset(args):
     return client.delete_asset(asset["id"])
 
 
+def tool_batch_modify(args):
+    client = get_client()
+    category_id = None
+    if args.get("category"):
+        bookid = _resolve_book_id(client, args.get("book"))
+        cate = client.resolve_category(bookid, str(args["category"]),
+                                       1 if args.get("income") else 0)
+        category_id = str(cate["id"])
+    bookid = None
+    if args.get("book"):
+        bookid = _resolve_book_id(client, args.get("book"))
+    return client.batch_modify_bills(
+        [str(x) for x in args.get("ids") or []],
+        category_id=category_id, remark=args.get("remark"),
+        when=_when_from_date(args.get("date")), bookid=bookid)
+
+
+def tool_batch_delete(args):
+    return get_client().batch_delete_bills([str(x) for x in args.get("ids") or []])
+
+
+def tool_set_asset_hidden(args):
+    if not args.get("asset"):
+        raise QianjiError("PARAM", "需要资产名称或 id")
+    client = get_client()
+    asset = _asset_by_ref(client, str(args["asset"]))
+    return client.set_asset_hidden(asset["id"], bool(args.get("hidden")))
+
+
+def tool_saving_plans(args):
+    return {"plans": get_client().list_saving_plans()}
+
+
+def tool_repeat_tasks(args):
+    return {"tasks": get_client().list_repeat_tasks()}
+
+
+def tool_installments(args):
+    return {"plans": get_client().list_installments()}
+
+
 def tool_tags(args):
     return {"groups": get_client().list_tags()}
 
@@ -697,6 +738,66 @@ TOOLS = [
             "required": ["asset"],
         },
         "handler": tool_delete_asset,
+    },
+    {
+        "name": "qianji_batch_modify_bills",
+        "description": "批量改账（写入）：对多笔普通账单统一改分类/备注/日期/账本。ids 为账单 ID 数组；带退款/报销关联或资产关联的账单会被整体拒绝。写入后逐笔回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "category": {"type": "string"},
+                "income": {"type": "boolean"},
+                "remark": {"type": "string"},
+                "date": {"type": "string"},
+                "book": {"type": "string"},
+            },
+            "required": ["ids"],
+        },
+        "handler": tool_batch_modify,
+    },
+    {
+        "name": "qianji_batch_delete_bills",
+        "description": "批量删账（写入，不可恢复）：ids 为账单 ID 数组；带关联的账单会被整体拒绝。写入后逐笔回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["ids"],
+        },
+        "handler": tool_batch_delete,
+    },
+    {
+        "name": "qianji_set_asset_hidden",
+        "description": "隐藏或恢复显示资产（写入）。asset 为资产名称或 ID，hidden=true 隐藏、false 显示。已是目标状态时直接返回",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset": {"type": "string"},
+                "hidden": {"type": "boolean"},
+            },
+            "required": ["asset", "hidden"],
+        },
+        "handler": tool_set_asset_hidden,
+    },
+    {
+        "name": "qianji_saving_plans",
+        "description": "存钱计划列表（只读；在 App 内创建的计划可在此查看，接口创建尚未研究通）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_saving_plans,
+    },
+    {
+        "name": "qianji_repeat_tasks",
+        "description": "周期记账任务列表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_repeat_tasks,
+    },
+    {
+        "name": "qianji_installments",
+        "description": "分期计划列表（只读）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_installments,
     },
     {
         "name": "qianji_tags",

@@ -452,6 +452,83 @@ def cmd_category_delete(client, args):
     return 0
 
 
+def cmd_batch_modify(client, args):
+    ids = [s.strip() for s in str(args.ids).split(",") if s.strip()]
+    category_id = None
+    if args.category:
+        _pull_id, filter_id = resolve_book(client, args.book)
+        bookid = filter_id if filter_id is not None else "-1"
+        bill_type = 1 if args.income else 0
+        category_id = _resolve_category_id(client, bookid, args.category, bill_type)
+    bookid = None
+    if args.book:
+        _pull_id, filter_id = resolve_book(client, args.book)
+        bookid = filter_id if filter_id is not None else "-1"
+    out = client.batch_modify_bills(
+        ids, category_id=category_id, remark=args.remark,
+        when=_date_when(args.date), bookid=bookid)
+    human = f"已批量改账并核验通过：{out['modified']} 笔"
+    emit(args, out, human)
+    return 0
+
+
+def cmd_batch_delete(client, args):
+    ids = [s.strip() for s in str(args.ids).split(",") if s.strip()]
+    out = client.batch_delete_bills(ids)
+    human = f"已批量删账并核验通过：{out['deleted']} 笔"
+    emit(args, out, human)
+    return 0
+
+
+def cmd_asset_hide(client, args):
+    asset = _resolve_asset(client, args.id)
+    out = client.set_asset_hidden(asset["id"], True)
+    human = f"已隐藏资产并核验通过：{asset.get('name')}"
+    emit(args, out, human)
+    return 0
+
+
+def cmd_asset_show(client, args):
+    asset = _resolve_asset(client, args.id)
+    out = client.set_asset_hidden(asset["id"], False)
+    human = f"已恢复显示资产并核验通过：{asset.get('name')}"
+    emit(args, out, human)
+    return 0
+
+
+def cmd_savings(client, args):
+    plans = client.list_saving_plans()
+    emit(args, {"plans": plans}, "")
+    if not args.json:
+        if not plans:
+            print("（暂无存钱计划）")
+        for p in plans:
+            print(f"{p.get('name')}｜{p.get('id') or p.get('planId')}")
+    return 0
+
+
+def cmd_repeats(client, args):
+    tasks = client.list_repeat_tasks()
+    emit(args, {"tasks": tasks}, "")
+    if not args.json:
+        if not tasks:
+            print("（暂无周期记账任务）")
+        for t in tasks:
+            print(json.dumps(t, ensure_ascii=False)[:160])
+    return 0
+
+
+def cmd_installments(client, args):
+    plans = client.list_installments()
+    emit(args, {"plans": plans}, "")
+    if not args.json:
+        if not plans:
+            print("（暂无分期计划）")
+        for p in plans:
+            print(json.dumps(p, ensure_ascii=False)[:160])
+    return 0
+
+
 def cmd_tags(client, args):
     groups = client.list_tags()
     if args.json:
@@ -798,6 +875,43 @@ def build_parser():
     sp.add_argument("--id", required=True, help="资产名称或 ID")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_asset_delete)
+
+    sp = sub.add_parser("batch-modify", help="批量改账（分类/备注/日期/账本）")
+    sp.add_argument("--ids", required=True, help="账单 ID，逗号分隔")
+    sp.add_argument("--category", help="新分类名称或 ID")
+    sp.add_argument("--income", action="store_true", help="分类为收入类（配合 --category）")
+    sp.add_argument("--remark", help="新备注")
+    sp.add_argument("--date", help="新日期 YYYY-MM-DD")
+    sp.add_argument("--book", help="目标账本名或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_batch_modify)
+
+    sp = sub.add_parser("batch-delete", help="批量删账")
+    sp.add_argument("--ids", required=True, help="账单 ID，逗号分隔")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_batch_delete)
+
+    sp = sub.add_parser("asset-hide", help="隐藏资产")
+    sp.add_argument("--id", required=True, help="资产名称或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_hide)
+
+    sp = sub.add_parser("asset-show", help="恢复显示资产")
+    sp.add_argument("--id", required=True, help="资产名称或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_asset_show)
+
+    sp = sub.add_parser("savings", help="存钱计划列表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_savings)
+
+    sp = sub.add_parser("repeats", help="周期记账任务列表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_repeats)
+
+    sp = sub.add_parser("installments", help="分期计划列表（只读）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_installments)
 
     sp = sub.add_parser("tags", help="标签组与标签列表")
     sp.add_argument("--json", action="store_true")

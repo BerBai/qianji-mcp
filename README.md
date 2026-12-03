@@ -41,6 +41,10 @@
 | `qianji_tags` | 标签组与标签列表 |
 | `qianji_create_tag_group` / `qianji_update_tag_group` / `qianji_delete_tag_group` | **标签组增删改** |
 | `qianji_create_tag` / `qianji_update_tag` / `qianji_delete_tag` / `qianji_archive_tag` | **标签增删改与归档** |
+| `qianji_batch_modify_bills` | **批量改账**（统一改分类/备注/日期/账本，逐笔核验） |
+| `qianji_batch_delete_bills` | **批量删账** |
+| `qianji_set_asset_hidden` | **隐藏/显示资产** |
+| `qianji_saving_plans` / `qianji_repeat_tasks` / `qianji_installments` | 存钱计划 / 周期记账 / 分期计划列表（只读） |
 | `qianji_debts` | 借入/借出记录 |
 | `qianji_create_refund` | **对一笔支出退款**（可部分退） |
 | `qianji_reimburse_bill` | **报销一笔待报销账单** |
@@ -138,6 +142,12 @@ qianji assets                                   # 资产账户与余额
 qianji asset-add --name 现金钱包 --money 100    # 新建资产（写入后自动核验）
 qianji asset-edit --id <资产ID> --money 250     # 改资产余额/名称等
 qianji asset-delete --id <资产ID>               # 删资产
+qianji asset-hide --id <资产ID>                 # 隐藏资产（asset-show 恢复）
+qianji batch-modify --ids <ID1,ID2> --category 餐饮   # 批量改账
+qianji batch-delete --ids <ID1,ID2>             # 批量删账
+qianji savings                                  # 存钱计划（只读）
+qianji repeats                                  # 周期记账任务（只读）
+qianji installments                             # 分期计划（只读）
 qianji transfer --from 现金钱包 --to 银行卡 --money 100   # 转账（--fee/--discount 可选）
 qianji repay --from 银行卡 --to 信用卡 --money 500        # 信用卡还款
 qianji category-add --name 宠物                 # 新建支出一级分类
@@ -170,7 +180,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-47 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/资产与分类与标签的增删改，含回拉核验口径）。
+51 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改，含回拉核验口径）。
 
 ## 版本规范
 
@@ -179,6 +189,7 @@ python3 -m unittest discover -s tests -v
 ## 已知限制
 
 - **借贷（借入/借出）暂不能创建**：借贷资产经资产提交通道可建出普通资产，但不进借贷列表；借贷登记的通道尚未研究通，本工具只提供借贷的只读查询。
+- **存钱计划/周期记账/分期暂不能创建**：三者的列表接口已通（可查看 App 内创建的计划），但创建载荷经多组实测仍被服务端以参数错误拒绝，尚未研究通。
 - **账本与预算写入暂不能用**：创建/写入接口与载荷均已确证（`/book/submit`、`/budget/submitv2`），但两项功能都需要钱迹会员，尚未在会员账号上验证，本工具暂不提供（预算读取不受影响）。
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
 
