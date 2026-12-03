@@ -436,7 +436,20 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {
                 "list": [dict(c) for c in self.categories]}})
         if path == "/asset/listloan":
-            return json.dumps({"ec": 200, "data": {"list": []}})
+            t = form.get("t", ["51"])[0]
+            status = form.get("status", ["0"])[0]
+            rows = [dict(a) for a in self.assets.values()
+                    if str(a.get("type")) == "5"
+                    and str(a.get("stype")) == t
+                    and str(a.get("status", "0")) == status]
+            return json.dumps({"ec": 200, "data": {"list": rows}})
+        if path == "/asset/finish":
+            asset = self.assets[form["did"][0]]
+            asset["status"] = "1"
+            extra = dict(asset.get("extra") or {})
+            extra["ftime"] = "1796300000"
+            asset["extra"] = extra
+            return json.dumps({"ec": 200, "data": {}})
         if path == "/syncv2/pull":
             changes = []
             for b in self.store.values():
@@ -589,6 +602,66 @@ class SubmitCreateTest(unittest.TestCase):
         created = client.create_category("目录分类", cate_type=0)
         found = client.resolve_category("-1", "目录分类", 0)
         self.assertEqual(str(found["id"]), str(created["id"]))
+
+
+class LoanTest(unittest.TestCase):
+    def test_create_borrow_and_lend(self):
+        from decimal import Decimal
+        client, server = server_client([])
+        b = client.create_loan(name="向张三借", money="100", direction="borrow",
+                               start_date="2026-12-01", end_date="2027-03-01")
+        self.assertTrue(b["verified"])
+        self.assertEqual(b["direction"], "借入")
+        self.assertEqual(Decimal(str(b["money"])), Decimal("-100"))
+        l = client.create_loan(name="借给李四", money="50.5", direction="lend",
+                               start_date="2026-12-02")
+        self.assertTrue(l["verified"])
+        self.assertEqual(l["direction"], "借出")
+        self.assertEqual(Decimal(str(l["money"])), Decimal("50.5"))
+        self.assertEqual(len(client.list_debts()), 2)
+        # 提交载荷口径：type=5、stype 51、loanInfo 混淆键与带符号金额
+        stored = next(a for a in server.assets.values() if a["id"] == b["id"])
+        self.assertEqual(str(stored["type"]), "5")
+        self.assertEqual(str(stored["stype"]), "51")
+        info = stored["loanInfo"]
+        self.assertEqual(info["b"], "2026-12-01")
+        self.assertEqual(info["c"], "2027-03-01")
+        self.assertEqual(Decimal(str(info["e"])), Decimal("-100"))
+
+    def test_create_loan_validation(self):
+        client, _ = server_client([])
+        with self.assertRaises(QianjiError):
+            client.create_loan(name="x", money="10", direction="sideways")
+        with self.assertRaises(QianjiError):
+            client.create_loan(name="x", money="0")
+        with self.assertRaises(QianjiError):
+            client.create_loan(name="x", money="10", start_date="2026/12/01")
+        with self.assertRaises(QianjiError):
+            client.create_loan(name="", money="10")
+
+    def test_finish_loan_and_delete_finished(self):
+        client, _ = server_client([])
+        loan = client.create_loan(name="待结清", money="80", direction="borrow",
+                                  start_date="2026-12-01")
+        out = client.finish_loan(loan["id"])
+        self.assertTrue(out["finished"])
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["loan_status"], "1")
+        # 幂等：已结清再调直接返回
+        again = client.finish_loan(loan["id"])
+        self.assertTrue(again["finished"])
+        # 已结清借贷不在普通资产列表里，但仍可按 id 删除并核验
+        self.assertNotIn(loan["id"],
+                         [a["id"] for a in client.list_assets(include_hidden=True)])
+        deleted = client.delete_asset(loan["id"])
+        self.assertTrue(deleted["verified"])
+        self.assertEqual(client.list_debts(), [])
+
+    def test_finish_missing_loan(self):
+        client, _ = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.finish_loan("999")
+        self.assertEqual(ctx.exception.code, "LOAN_NOT_FOUND")
 
 
 class CurrencyBatchTest(unittest.TestCase):

@@ -45,6 +45,26 @@ class StubClient:
         return {"list": [{"money": "3000", "used": "150", "remaining": "2850"}],
                 "daystats": None}
 
+    def list_assets(self, include_hidden=False):
+        return [{"id": "a1", "name": "现金", "money": "10"}]
+
+    def list_debts(self):
+        return [{"id": "L1", "name": "已结清借贷", "money": "-80",
+                 "direction": "借入", "loan_status": "1"}]
+
+    def create_loan(self, **kwargs):
+        return {"id": "L2", "name": kwargs.get("name"), "money": "-100",
+                "direction": "借入", "verified": True}
+
+    def finish_loan(self, loan_id):
+        return {"id": str(loan_id), "name": "已结清借贷", "money": "-80",
+                "direction": "借入", "loan_status": "1",
+                "finished": True, "verified": True}
+
+    def delete_asset(self, asset_id):
+        return {"id": str(asset_id), "name": "已结清借贷",
+                "deleted": True, "verified": True}
+
 
 def run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
@@ -86,6 +106,25 @@ class CliTest(unittest.TestCase):
         code, _out, err = run_cli(["stats", "--book", "不存在"])
         self.assertEqual(code, 1)
         self.assertIn("BOOK_NOT_FOUND", err)
+
+    def test_loan_add(self):
+        code, out, _ = run_cli(["loan-add", "--name", "张三", "--money", "100",
+                                "--direction", "borrow", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["id"], "L2")
+
+    def test_loan_finish(self):
+        code, out, _ = run_cli(["loan-finish", "--id", "L1", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["finished"])
+        self.assertEqual(payload["loan_status"], "1")
+
+    def test_asset_delete_finished_loan_fallback(self):
+        # 已结清借贷不在资产列表里，asset-delete 应回退借贷列表解析
+        code, out, _ = run_cli(["asset-delete", "--id", "L1", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["id"], "L1")
 
     def test_month_range(self):
         self.assertEqual(cli.month_range("2026-11"), ("2026-11-01", "2026-11-30"))

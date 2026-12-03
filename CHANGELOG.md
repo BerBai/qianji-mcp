@@ -6,6 +6,21 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.7.0] - 2026-12-03
+
+### Added
+
+- **借贷创建**：`qianji loan-add` 命令与 `qianji_create_loan` 工具。走 `/asset/submit` 的借贷形态——type 恒为 5、stype 51 借入 / 52 借出（此前把 51/52 当 type 填是借贷始终不进列表的根因）；金额传正数、符号由方向决定（借入为负、借出为正）；loanInfo 用混淆键 `{a, b, c?, e, f}`、日期 yyyy-MM-dd；起始日期缺省今天、到期日期可选；对方资产（extra.accountId）与备注（extra.remark）可选；icon/color 用资产类型表自带值。写入后回拉 `/asset/listloan` 核验名称与金额。
+- **借贷结清**：`qianji loan-finish` 命令与 `qianji_finish_loan` 工具（`/asset/finish {did}`）。结清后借贷 status 变为 1、extra 写入 ftime；已结清时幂等直接返回。写入后回拉核验状态。
+
+### Fixed
+
+- `asset-delete` / `qianji_delete_asset` 现在能删除**已结清的借贷**：已结清借贷（status 1）不在普通资产列表中，此前按名称/ID 解析不到、客户端也查不到；现 CLI/MCP 解析与客户端删除均回退到借贷列表查找，并核验资产与借贷两处均已消失。
+
+### Notes
+
+- 实测证据：2026-12-03 在测试账号用建好的 CLI 全流程实测——借入 100 元（带到期日与备注）、借出 50.5 元各建一笔并回拉核验通过；借入一笔经 `loan-finish` 结清（回拉 loan_status=1、extra.ftime 已写）；两笔探针随后删除（含已结清借贷的删除回退路径），回拉确认借贷列表为空、资产恢复为原两个夹具。离线测试 72 个全过，MCP 工具 74 → 76。
+
 ## [0.6.1] - 2026-12-03
 
 ### Fixed

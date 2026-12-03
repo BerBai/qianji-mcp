@@ -255,6 +255,31 @@ def tool_debts(args):
     return {"debts": get_client().list_debts()}
 
 
+def tool_create_loan(args):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("book"))
+    counterparty_id = None
+    if args.get("counterparty_asset"):
+        counterparty_id = _asset_by_ref(client, str(args["counterparty_asset"]))["id"]
+    return {"loan": client.create_loan(
+        name=args.get("name"), money=args.get("money"),
+        direction=args.get("direction") or "borrow",
+        start_date=args.get("start_date"), end_date=args.get("end_date"),
+        bookid=bookid, counterparty_id=counterparty_id,
+        remark=args.get("remark"))}
+
+
+def tool_finish_loan(args):
+    if not args.get("loan"):
+        raise QianjiError("PARAM", "结清借贷需要借贷名称或 id")
+    client = get_client()
+    ref = str(args["loan"])
+    for row in client.list_debts():
+        if row["id"] == ref or row.get("name") == ref:
+            return client.finish_loan(row["id"])
+    raise QianjiError("LOAN_NOT_FOUND", f"找不到借贷「{ref}」")
+
+
 def tool_create_asset(args):
     return {"asset": get_client().submit_asset(
         name=args.get("name"), money=args.get("money"),
@@ -327,8 +352,19 @@ def tool_delete_asset(args):
     if not args.get("asset"):
         raise QianjiError("PARAM", "删资产需要资产名称或 id")
     client = get_client()
-    asset = _asset_by_ref(client, str(args["asset"]))
-    return client.delete_asset(asset["id"])
+    ref = str(args["asset"])
+    try:
+        asset_id = _asset_by_ref(client, ref)["id"]
+    except QianjiError:
+        # 已结清的借贷不在普通资产列表里，回退到借贷列表解析
+        asset_id = None
+        for row in client.list_debts():
+            if row["id"] == ref or row.get("name") == ref:
+                asset_id = row["id"]
+                break
+        if asset_id is None:
+            raise
+    return client.delete_asset(asset_id)
 
 
 def tool_batch_modify(args):
@@ -841,6 +877,35 @@ TOOLS = [
         "description": "借入/借出记录列表（钱迹的借贷账户，含方向与状态）",
         "inputSchema": {"type": "object", "properties": {}},
         "handler": tool_debts,
+    },
+    {
+        "name": "qianji_create_loan",
+        "description": "新建借入/借出（写入）。name 名称、money 金额（正数）必填；direction 为 borrow 借入（缺省）/ lend 借出，符号由方向决定（借入为负、借出为正）；start_date/end_date 为 yyyy-MM-dd（起始缺省今天，到期可选）；counterparty_asset 为对方资产名称或 ID（可选）；book 账本名或 ID（缺省默认账本）；remark 备注。写入后回拉借贷列表核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "money": {"type": "string"},
+                "direction": {"type": "string", "enum": ["borrow", "lend"]},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
+                "counterparty_asset": {"type": "string"},
+                "book": {"type": "string"},
+                "remark": {"type": "string"},
+            },
+            "required": ["name", "money"],
+        },
+        "handler": tool_create_loan,
+    },
+    {
+        "name": "qianji_finish_loan",
+        "description": "借贷结清（写入）。loan 为借贷名称或 ID；结清后该借贷状态变为已结清（普通资产列表不再可见，借贷列表 status 1 可查）。已结清时直接返回。写入后回拉核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"loan": {"type": "string"}},
+            "required": ["loan"],
+        },
+        "handler": tool_finish_loan,
     },
     {
         "name": "qianji_create_asset",

@@ -412,7 +412,11 @@ def cmd_repay(client, args):
 
 
 def cmd_asset_delete(client, args):
-    asset = _resolve_asset(client, args.id)
+    try:
+        asset = _resolve_asset(client, args.id)
+    except QianjiError:
+        # 已结清的借贷不在普通资产列表里，回退到借贷列表解析
+        asset = _resolve_loan(client, args.id)
     out = client.delete_asset(asset["id"])
     human = f"已删除资产并核验通过：{out.get('name')}｜资产 ID {out['id']}"
     emit(args, out, human)
@@ -616,6 +620,44 @@ def cmd_debts(client, args):
         return 0
     for r in rows:
         print(f"{r['direction']}｜{r.get('name', '')}｜金额 {r.get('money', '?')}｜状态 {r['loan_status']}｜ID {r['id']}")
+    return 0
+
+
+def _resolve_loan(client, arg):
+    rows = client.list_debts()
+    for r in rows:
+        if r["id"] == str(arg):
+            return r
+    for r in rows:
+        if r.get("name") == arg:
+            return r
+    names = "、".join(str(r.get("name")) for r in rows)
+    raise QianjiError("LOAN_NOT_FOUND", f"找不到借贷「{arg}」。现有借贷：{names or '（无）'}")
+
+
+def cmd_loan_add(client, args):
+    _pull_id, filter_id = resolve_book(client, args.book)
+    bookid = filter_id if filter_id is not None else "-1"
+    counterparty_id = None
+    if args.counterparty:
+        counterparty_id = _resolve_asset(client, args.counterparty)["id"]
+    created = client.create_loan(
+        name=args.name, money=args.money, direction=args.direction,
+        start_date=args.start, end_date=args.end, bookid=bookid,
+        counterparty_id=counterparty_id, remark=args.remark,
+    )
+    human = (f"已创建{created['direction']}并核验通过：{created.get('name')}"
+             f"｜金额 {created.get('money')}｜借贷 ID {created['id']}")
+    emit(args, created, human)
+    return 0
+
+
+def cmd_loan_finish(client, args):
+    loan = _resolve_loan(client, args.id)
+    out = client.finish_loan(loan["id"])
+    human = (f"已结清借贷并核验通过：{out.get('name')}｜{out.get('direction')}"
+             f"｜金额 {out.get('money')}｜借贷 ID {out['id']}")
+    emit(args, out, human)
     return 0
 
 
@@ -1079,6 +1121,24 @@ def build_parser():
     sp = sub.add_parser("debts", help="借入/借出记录")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_debts)
+
+    sp = sub.add_parser("loan-add", help="新建借入/借出（写入后自动核验）")
+    sp.add_argument("--name", required=True, help="借贷名称（如借款人）")
+    sp.add_argument("--money", required=True, help="金额（正数，符号由方向决定）")
+    sp.add_argument("--direction", required=True, choices=["borrow", "lend"],
+                    help="borrow 借入 / lend 借出")
+    sp.add_argument("--start", help="起始日期 YYYY-MM-DD（缺省今天）")
+    sp.add_argument("--end", help="到期日期 YYYY-MM-DD（可选）")
+    sp.add_argument("--counterparty", help="对方资产名称或 ID（可选）")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_loan_add)
+
+    sp = sub.add_parser("loan-finish", help="借贷结清（写入后自动核验）")
+    sp.add_argument("--id", required=True, help="借贷名称或 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_loan_finish)
 
     sp = sub.add_parser("asset-add", help="新建资产账户（写入后自动核验）")
     sp.add_argument("--name", required=True, help="资产名称")

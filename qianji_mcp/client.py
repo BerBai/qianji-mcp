@@ -997,6 +997,120 @@ class QianjiClient:
                 return row
         raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该资产")
 
+    # 借贷类型表自带图标/颜色（APK 4.5.6 资产类型表实测；缺失或自造会被
+    # 服务端字段级拒绝，如 icon is required）
+    _LOAN_STYLE = {
+        "borrow": {"stype": 51, "sign": -1, "label": "借入",
+                   "icon": "http://res.qianjiapp.com/assetv2/asset_icon_jieru.png",
+                   "color": "36C37E"},
+        "lend": {"stype": 52, "sign": 1, "label": "借出",
+                 "icon": "http://res.qianjiapp.com/assetv2/asset_icon_jiechu.png",
+                 "color": "ff524f"},
+    }
+
+    def create_loan(self, name, money, direction="borrow", start_date=None,
+                    end_date=None, bookid="-1", counterparty_id=None,
+                    remark=None):
+        """新建借入/借出（/asset/submit 的借贷形态）。
+
+        实测口径（2026-12-03 第五轮 APK 调用方逆向 + 测试账号双向实测）：
+        type 恒为 5、stype 51 借入 / 52 借出（此前把 51/52 当 type 填是
+        借贷建不进 listloan 的根因）；money 传正数、符号由方向决定（借入
+        为负、借出为正）；loanInfo 用混淆键 {a: 对方账户 id（新建 0）,
+        b: 起始日, c: 到期日（可选）, e: 总额（带符号）, f: 已还 0}，日期
+        yyyy-MM-dd；对方账户 id 与备注走表单 extra（{bookid, accountId?,
+        remark?}），由服务端落库；icon/color 必填且用类型表自带值。
+        成功标准：回拉 /asset/listloan 查到该借贷且名称、金额一致。
+        """
+        from decimal import Decimal
+        import datetime
+
+        style = self._LOAN_STYLE.get(direction)
+        if style is None:
+            raise QianjiError("PARAM", "direction 须为 borrow（借入）或 lend（借出）")
+        if not name:
+            raise QianjiError("PARAM", "新建借贷需要名称")
+        amount = self._validate_money(money)
+        signed = amount * style["sign"]
+        start = str(start_date) if start_date else datetime.date.today().isoformat()
+        for label, d in (("起始日期", start), ("到期日期", end_date)):
+            if d is not None:
+                try:
+                    datetime.date.fromisoformat(str(d))
+                except ValueError:
+                    raise QianjiError("PARAM", f"{label}须为 yyyy-MM-dd 格式")
+        loan_info = {"a": 0, "b": start, "e": float(signed), "f": 0.0}
+        if end_date:
+            loan_info["c"] = str(end_date)
+        obj = {
+            "color": style["color"], "createtime": 0, "icon": style["icon"],
+            "id": -1, "incount": 1, "lastPayTime": 0, "loanInfo": loan_info,
+            "money": float(signed), "name": name, "sort": 0, "status": 0,
+            "stype": style["stype"], "type": 5, "usecount": 0,
+        }
+        try:
+            extra = {"bookid": int(bookid)}
+        except (TypeError, ValueError):
+            extra = {"bookid": bookid}
+        if counterparty_id is not None:
+            try:
+                extra["accountId"] = int(counterparty_id)
+            except (TypeError, ValueError):
+                raise QianjiError("PARAM", "对方账户 id 须为数字")
+        if remark:
+            extra["remark"] = remark
+        data = self.call("/asset/submit", {
+            "v": json.dumps(obj, ensure_ascii=False),
+            "extra": json.dumps(extra, ensure_ascii=False),
+        })
+        stored = data.get("asset") if isinstance(data, dict) else None
+        sid = None
+        if isinstance(stored, dict) and stored.get("id") is not None:
+            sid = str(stored["id"])
+        for row in self.list_debts():
+            if sid is not None and row["id"] != sid:
+                continue
+            if sid is None and not (row.get("name") == name
+                                    and row["direction"] == style["label"]):
+                continue
+            if row.get("name") != name or \
+                    Decimal(str(row.get("money"))) != signed:
+                raise QianjiError("WRITE_UNCONFIRMED", "回拉到的借贷与提交不一致")
+            out = dict(row)
+            out["verified"] = True
+            return out
+        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉借贷列表未查到该借贷")
+
+    def finish_loan(self, loan_id):
+        """借贷结清（/asset/finish {did}，2026-12-03 实测确证）。
+
+        效果：借贷 status 0→1、extra 写入 ftime（结清时间戳）；已结清的
+        借贷不再出现在普通资产列表，只能经 /asset/listloan（status 1）
+        查到。成功标准：回拉 listloan 中该借贷 loan_status 变为 "1"。
+        已结清时直接返回（幂等）。
+        """
+        loan_id = str(loan_id)
+        current = None
+        for row in self.list_debts():
+            if row["id"] == loan_id:
+                current = row
+                break
+        if current is None:
+            raise QianjiError("LOAN_NOT_FOUND", "借贷记录不存在")
+        if current["loan_status"] == "1":
+            out = dict(current)
+            out["finished"] = True
+            out["verified"] = True
+            return out
+        self.call("/asset/finish", {"did": loan_id})
+        for row in self.list_debts():
+            if row["id"] == loan_id and row["loan_status"] == "1":
+                out = dict(row)
+                out["finished"] = True
+                out["verified"] = True
+                return out
+        raise QianjiError("WRITE_UNCONFIRMED", "结清后回拉状态未变为已结清")
+
     def _all_categories(self):
         """全量分类目录（/category/listv2，含子分类展开）。"""
         data = self.call("/category/listv2", {})
@@ -1596,18 +1710,27 @@ class QianjiClient:
     # ---------- 写入：资产删除 ----------
     def delete_asset(self, asset_id):
         """删除资产（/asset/delete，did 参数；2026-12-03 APK 逆向 + 实测）。
-        成功标准：回拉资产列表已无此资产。"""
+        借贷资产（含已结清、普通资产列表不可见的）也按 id 一并查找。
+        成功标准：回拉资产与借贷列表均已无此资产。"""
         current = None
         for a in self.list_assets(include_hidden=True):
             if a["id"] == str(asset_id):
                 current = a
                 break
         if current is None:
+            for d in self.list_debts():
+                if d["id"] == str(asset_id):
+                    current = d
+                    break
+        if current is None:
             raise QianjiError("ASSET_NOT_FOUND", "资产不存在")
         self.call("/asset/delete", {"did": str(asset_id)})
         for a in self.list_assets(include_hidden=True):
             if a["id"] == str(asset_id):
                 raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该资产")
+        for d in self.list_debts():
+            if d["id"] == str(asset_id):
+                raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉借贷列表仍能查到该资产")
         return {"id": str(asset_id), "name": current.get("name"),
                 "deleted": True, "verified": True}
 
