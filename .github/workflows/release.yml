@@ -86,8 +86,8 @@ jobs:
           git add pyproject.toml qianji_mcp/__init__.py CHANGELOG.md
           git diff --cached --quiet || git commit -m "chore: release v$NEXT [skip ci]"
           git tag -a "v$NEXT" -m "Release v$NEXT"
-          git push origin main
-          git push origin "v$NEXT"
+          # 分支与 tag 一次推送：分两次推时第二推曾失败，导致有版本号提交、无 tag 无 Release
+          git push origin main "v$NEXT"
 
       - uses: actions/setup-python@v5
         with:
