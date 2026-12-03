@@ -890,6 +890,9 @@ def normalize_bill(raw):
             "money": format(money, "f"),
         }
     )
+    # 服务端生成的账单（如退款单）原始记录没有 remark 字段，归一化补空串，
+    # 保证下游可以稳定取 b["remark"]（2026-12-03 实测踩到 KeyError）
+    out.setdefault("remark", "")
     return out
 
 

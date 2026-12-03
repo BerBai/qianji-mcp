@@ -184,5 +184,15 @@ class BudgetTest(unittest.TestCase):
             client.book_list()
 
 
+class NormalizeBillTest(unittest.TestCase):
+    def test_missing_remark_defaults_empty(self):
+        from qianji_mcp.client import normalize_bill
+
+        bill = normalize_bill({"id": "1", "bookid": "-1", "money": "4",
+                               "time": "1700000000", "type": "20"})
+        self.assertEqual(bill["remark"], "")
+        self.assertEqual(bill["money"], "4")
+
+
 if __name__ == "__main__":
     unittest.main()
