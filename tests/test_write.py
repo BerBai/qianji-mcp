@@ -203,6 +203,13 @@ class FakeServer:
                 stored.setdefault("status", "0")
                 stored["extra"] = {"initmoney": str(obj.get("money"))}
                 self.assets[aid] = stored
+            credit = stored.get("credit")
+            if isinstance(credit, dict) and isinstance(credit.get("paydate"), str):
+                # 实测口径（2026-12-04）：服务端落库后回读的 paydate 不带
+                # d 后缀（提交 "5d"、回读 "5"），但 App 显示口径正确。
+                credit = dict(credit)
+                credit["paydate"] = credit["paydate"].rstrip("d")
+                stored["credit"] = credit
             return json.dumps({"ec": 200, "data": {"asset": dict(stored)}})
         if path == "/asset/list":
             status = form.get("status", ["0"])[0]
@@ -1191,6 +1198,56 @@ class V080Test(unittest.TestCase):
         out = client.create_credit_asset("测试信用卡", "0.00", statedate=1,
                                          paydate="10", statein=0, limit=10000)
         self.assertTrue(out["verified"])
+
+    def test_create_credit_asset_statein_is_switch_not_days(self):
+        # 2026-12-04 APK CreditInfo 实证纠正：statein 是「出账日账单
+        # 归属」开关（字段 e stateDateInLastCycle），只能 0/1；旧版误标
+        # 「免息期天数」，传天数（如 19）必须在提交前被拦下、零写入。
+        client, server = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_credit_asset("测试信用卡", "0.00", statedate=17,
+                                       paydate="5d", statein=19, limit=10000)
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertIn("不是免息期天数", str(ctx.exception))
+        self.assertEqual(len(server.assets), 0)
+
+    def test_create_credit_asset_statein_one_and_next_month_paydate(self):
+        # statein=1（出账日算上一期）须原样落库；paydate="5d"（次月 5 号）
+        # 提交后服务端回读为 "5"（2026-12-04 实测，FakeServer 已按此
+        # 建模），客户端核验须按去 d 后缀的日号比对、不误报不一致。
+        client, server = server_client([])
+        out = client.create_credit_asset("测试信用卡", "0.00", statedate=17,
+                                         paydate="5d", statein=1, limit=206000)
+        self.assertTrue(out["verified"])
+        stored = server.assets[out["id"]]
+        self.assertEqual(str(stored["credit"]["statein"]), "1")
+        self.assertEqual(str(stored["credit"]["paydate"]), "5")
+        self.assertEqual(str(stored["credit"]["statedate"]), "17")
+
+    def test_create_credit_asset_negative_money(self):
+        # 2026-12-04 测试账号实测：信用卡资产 money=-123.45 原样落库、
+        # 回拉一致——欠款用负数记。普通资产 money 仍须 >= 0。
+        client, server = server_client([])
+        out = client.create_credit_asset("测试信用卡", "-5000", statedate=17,
+                                         paydate="5d", statein=0, limit=206000)
+        self.assertTrue(out["verified"])
+        stored = server.assets[out["id"]]
+        self.assertEqual(str(stored["type"]), "2")
+        self.assertEqual(float(stored["money"]), -5000.0)
+        self.assertEqual(str(stored["credit"]["paydate"]), "5")
+        with self.assertRaises(QianjiError) as ctx:
+            client.submit_asset(name="普通资产", money="-1", asset_type=1)
+        self.assertEqual(ctx.exception.code, "MONEY")
+        self.assertEqual(len(server.assets), 1)
+
+    def test_create_credit_asset_bad_paydate_rejected(self):
+        client, server = server_client([])
+        for bad in ("5x", "0", "32", "d5", ""):
+            with self.assertRaises(QianjiError) as ctx:
+                client.create_credit_asset("测试信用卡", "0.00", statedate=17,
+                                           paydate=bad, statein=0, limit=10000)
+            self.assertEqual(ctx.exception.code, "PARAM", bad)
+        self.assertEqual(len(server.assets), 0)
 
     def test_usercard_full_cycle(self):
         client, server = server_client([])

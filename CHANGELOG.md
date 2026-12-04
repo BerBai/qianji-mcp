@@ -6,6 +6,20 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.9.1] - 2026-12-04
+
+### Fixed
+
+- **信用卡 `statein` 语义纠正（旧版误标「免息期天数」）**：2026-12-04 扒官方 APK 4.5.6 的 CreditInfo 模型实证——该模型只有 8 个字段（账单日、还款日值/日、额度、出账日归属开关、共享额度三件），**没有免息期天数字段**；服务端描述性键 `statein` 对应字段 e `stateDateInLastCycle`，是「出账日账单算在上一期」开关（0=算当期、1=算上一期）。钱迹的免息期是 App 按账单日/还款日现算的展示值（其 FAQ 定义为出账日含到下一期还款日含的天数），不落库。client `_validate_credit` 现强制 statein 只能是 0 或 1（传天数会在提交前被拦下并说明原因）、statedate 校验 1-31、paydate 校验格式；CLI `--statein`/`--paydate` 帮助、MCP `qianji_create_credit_asset` 描述与参数说明、README 与接口文档已同步纠正。paydate 口径同时明确：纯数字=当月该日，带 `d` 后缀=次月该日（`"5d"`=次月 5 号，App 的 buildPayDateValue/isLaterPayDate 实证；次月语义经用户 App 显示亲验）。
+- **新建资产被 ec=9002 拒绝时给出疑似原因**：2026-12-04 实测：密集探针提交后的一段时间里，`/asset/submit`（及 `/asset/list`）间歇回 9002「请求错误」，其间同账号、同资产数量下单次创建又曾成功——「资产数量上限」假设已被推翻，形态更像短时风控/频率限制（未坐实）。`submit_asset` 现把该错误翻译为带原因提示与「停止密集重试、稍后再试」指引，不再只抛原始「请求错误」。
+- **信用卡资产 money 可为负（欠款）**：2026-12-04 测试账号单次干净实测——原始 `/asset/submit` 提交信用卡资产 money=-123.45，服务端原样落库（`money` 与 `extra.initmoney` 均为 `-123.45`，`/asset/info` 回拉一致），探针已删。`submit_asset` 现允许 asset_type=2 时 money 为负（新建与编辑均放行，编辑时按原资产类型判定），普通资产仍须 >= 0；离线新增 1 个测试（信用卡 -5000 落库 + 普通资产负数仍被拒）。
+- **paydate 回拉核验误报 WRITE_UNCONFIRMED**：提交 `paydate="5d"` 后服务端回执与 `/asset/info` 只回 `"5"`（d 后缀不经 API 回显），客户端逐字比对把已建成的卡误报未确认。现 paydate 核验按去 d 后缀的日号比对；离线 FakeServer 同步按服务端行为建模（落库回读不带 d）。
+
+### Notes
+
+- **paydate `d` 后缀的 API 回显口径（已定性）**：2026-12-04 实测——提交 `paydate="5d"`（次月 5 号），提交回执与 `/asset/info` 回拉的 credit.paydate 均为 `"5"`，d 后缀不经 API 回显；但用户当日亲验 App 端还款日显示正确（次月口径无误），即次月语义在服务端有保留、只是该接口字段不回显后缀。statedate/statein/limit 均原样回显。
+- 离线测试 148 个全过（新增 4：statein 传天数被拦且零写入、statein=1 落库、paydate 坏格式批量拒绝、信用卡负数 money 落库）。全部修复已于 2026-12-04 在测试账号实测复验（招商信用卡以 -5000 建卡、回拉核验通过、App 显示经用户亲验正确）。
+
 ## [0.9.0] - 2026-12-04
 
 ### Added

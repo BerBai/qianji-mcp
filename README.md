@@ -70,7 +70,7 @@
 | `qianji_user_cards` | 卡包卡片列表（银行卡/存折/债券/信用卡卡号整理器，非资产） |
 | `qianji_create_user_card` / `qianji_update_user_card` / `qianji_delete_user_card` / `qianji_reorder_user_cards` | **卡包卡片增删改与排序** |
 | `qianji_reorder_categories` | **分类排序**（数字嵌套数组，第一组为顶层分类） |
-| `qianji_create_credit_asset` | **新建信用卡资产**（账单日/还款日/免息期/额度） |
+| `qianji_create_credit_asset` | **新建信用卡资产**（账单日/还款日/出账日归属开关/额度） |
 | `qianji_import_platforms` / `qianji_import_packs` / `qianji_import_pack_bills` | 第三方账单导入平台表/导入包/包内账单（只读；平台表为服务端下发全表，pt 可按名解析；包内账单为已知限制：`/import/packbills` 在官方 App 里是零调用死代码、服务端未注册，工具直接返回 UNSUPPORTED，包内账单请用账单查询按 packid 查看） |
 | `qianji_import_file` / `qianji_import_delete_pack` | **第三方账单导入写链路（官方 13 列/旧 7 列 CSV 均可）/ 删除导入包（⚠ 连带删除该包全部账单）** |
 | `qianji_import_template` | 官方 13 列导入模板获取（只读；直拉官方静态文件，失败回退内置官方原文） |
@@ -260,7 +260,7 @@ python3 -m unittest discover -s tests -v
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
 - **分类排序已提供（v0.8.0，未发版）**：`/category/reorder3`，v 为数字嵌套数组 `[[顶层 id…], [父 1 的子 id…], …]`（第七轮实测确证），`qianji category-reorder` / `qianji_reorder_categories`。
 - **账单标签已提供（v0.8.0，未发版）**：新建账单可带标签（extra.tags = tagId 字符串数组）；改账按铁律——changelist 更新项顶层 `"tags"` 与 extra.tags 必须同时出现才落 extra；批量改账支持 `values.tags`（`[]` 清空）与 `values.flag`（位义 1=不计收支、2=不计预算，可叠加）。**单标签限制（普通用户口径，见「普通用户与会员权限边界」）**：普通用户一笔账单只能挂 1 个标签——传 2 个以上时服务端会丢弃整段 extra（改账还会清掉原有标签/flag），工具会在提交前直接拒绝多标签，不让这种提交落到服务端；会员可否多标签未验，会员账号下放行提交、保留回拉核验。
-- **信用卡资产创建已提供（v0.8.0，未发版）**：`qianji asset-add --credit` / `qianji_create_credit_asset`（type=2/stype=21，credit 描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库）。
+- **信用卡资产创建已提供（v0.8.0）**：`qianji asset-add --credit` / `qianji_create_credit_asset`（type=2/stype=21，credit 描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库）。四个键的真实语义（2026-12-04 APK 4.5.6 CreditInfo 模型实证）：statedate=账单日；paydate=还款日字符串（纯数字=当月该日、带 `d` 后缀=次月该日，如 `"5d"`=次月 5 号）；statein=**出账日账单归属开关**（0=算当期、1=算上一期）——旧版误标为「免息期天数」，v0.9.1 已纠正并加 0/1 校验，钱迹的免息期是 App 按账单日/还款日现算的展示值、不落库；limit=额度。
 - **usercard 卡包写入已提供（v0.8.0，未发版）**：增删改排序全套（`qianji card-add/card-edit/card-delete/card-reorder`），卡包是银行卡/存折/债券/信用卡的卡号整理器（非资产）；服务端给卡号加空格分段、缺省补默认 bankicon。
 - **第三方账单导入写链路已提供（v0.8.0；v0.9.0 补全）**：`qianji import-file` / `qianji_import_file`（拿七牛凭证 → http 上传 → submitfile → 确认落账）与删包（`qianji import-delete_pack` / `qianji_import_delete_pack`）。CSV 支持官方 13 列表头（时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片）与旧 7 列简化表头，工具自动识别并在返回里标注格式；官方模板可用 `qianji import-template` 获取。导入平台 `--pt`/`pt` 可传平台码或平台名（平台表由服务端下发，共 16 家，见接口文档 3.14）。逐列落账口径（2026-12-04 实测）：手续费落 `extra.transfee` 正值、优惠券落负值；账单标记 不计收支/不计预算/nc&nb → flag 1/2/3；标签列免费账号被服务端解析但落账丢弃（会员专属、不建标签）；账单图片列照常落账；导入不调整账户余额。本工具自有的 CSV 导入（`qianji import`）不受影响。
 - **⚠ 删导入包会连带删除该包全部已落账账单**：这是官方「已导入管理 → 删除」的语义（即撤销这次导入），不可恢复。删包前务必确认包 id；工具在 CLI 帮助、执行前警告、MCP 描述与返回里均有标注。

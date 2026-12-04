@@ -29,6 +29,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import ssl
 import time
 import urllib.parse
@@ -1214,15 +1215,21 @@ class QianjiClient:
 
     # ---------- 写入：资产与分类（submit 通道） ----------
     @staticmethod
-    def _asset_money(money):
+    def _asset_money(money, allow_negative=False):
         from decimal import Decimal, InvalidOperation
 
         try:
             amount = Decimal(str(money))
         except InvalidOperation:
             raise QianjiError("MONEY", "金额无效")
-        if amount < 0 or amount > Decimal("999999999.99") or \
+        low = Decimal("-999999999.99") if allow_negative else Decimal("0")
+        if amount < low or amount > Decimal("999999999.99") or \
                 amount != amount.quantize(Decimal("0.01")):
+            if allow_negative:
+                raise QianjiError(
+                    "MONEY",
+                    "金额必须在 -999999999.99 到 999999999.99 之间、最多两位小数",
+                )
             raise QianjiError("MONEY", "金额必须不小于 0、最多两位小数")
         return amount
 
@@ -1249,6 +1256,8 @@ class QianjiClient:
         信用卡（asset_type=2，stype=21）：credit 信息的线上键名是 `credit`
         （第七轮实测确证），描述性键 {"statedate", "paydate", "statein",
         "limit"} 原样落库；混淆键 a–h 只过存在性校验、值全取默认，不可用。
+        信用卡资产的 money 可为负（欠款，2026-12-04 测试账号实测：
+        money=-123.45 原样落库、回拉一致）；普通资产 money 仍须 >= 0。
         """
         from decimal import Decimal
 
@@ -1270,11 +1279,14 @@ class QianjiClient:
                     except (TypeError, ValueError):
                         pass
             obj["id"] = int(obj["id"])
-            obj["money"] = self._num(self._asset_money(current["money"]))
+            is_credit = int(current.get("type", 0)) == 2
+            obj["money"] = self._num(
+                self._asset_money(current["money"], allow_negative=is_credit))
             if name is not None:
                 obj["name"] = name
             if money is not None:
-                obj["money"] = self._num(self._asset_money(money))
+                obj["money"] = self._num(
+                    self._asset_money(money, allow_negative=is_credit))
             if currency is not None:
                 obj["currency"] = currency
             if icon is not None:
@@ -1292,7 +1304,8 @@ class QianjiClient:
                 raise QianjiError("PARAM", "新建资产需要名称")
             if money is None:
                 raise QianjiError("PARAM", "新建资产需要金额（初始余额）")
-            amount = self._asset_money(money)
+            amount = self._asset_money(
+                money, allow_negative=int(asset_type) == 2)
             is_credit = int(asset_type) == 2
             obj = {
                 "name": name, "type": int(asset_type),
@@ -1309,11 +1322,27 @@ class QianjiClient:
                     raise QianjiError(
                         "PARAM",
                         "信用卡资产需要 credit 信息（账单日 statedate / 还款日 paydate / "
-                        "免息期 statein / 额度 limit），请用 create_credit_asset",
+                        "出账日归属开关 statein / 额度 limit），请用 create_credit_asset",
                     )
                 obj["credit"] = self._validate_credit(credit)
             want_name, want_money = name, amount
-        data = self.call("/asset/submit", {"v": json.dumps(obj, ensure_ascii=False)})
+        try:
+            data = self.call("/asset/submit", {"v": json.dumps(obj, ensure_ascii=False)})
+        except QianjiError as e:
+            if getattr(e, "code", "") == "QIANJI_9002":
+                # 2026-12-04 实测观察：密集探针提交后的一段时间里，
+                # /asset/submit（以及 /asset/list）间歇回 ec=9002「请求
+                # 错误」，其间同一账号、同一资产数量下单次创建又曾成功，
+                # 「资产数量上限」假设已被该次成功推翻；形态更像短时
+                # 风控/频率限制，未坐实。提示用户停手等待、不要密集重试。
+                raise QianjiError(
+                    "QIANJI_9002",
+                    "服务端暂时拒绝新建资产（ec=9002 请求错误）：疑似短时"
+                    "风控/频率限制（2026-12-04 实测：密集请求后间歇出现、"
+                    "同条件单次创建曾成功，未坐实）；请停止密集重试，"
+                    "隔几分钟后再试",
+                ) from e
+            raise
         stored = data.get("asset") if isinstance(data, dict) else None
         if not isinstance(stored, dict) or stored.get("id") is None:
             raise QianjiError("WRITE_UNCONFIRMED", "上游未返回资产对象，写入未确认")
@@ -1330,20 +1359,61 @@ class QianjiClient:
 
     @staticmethod
     def _validate_credit(credit):
-        """校验信用卡信息描述性键（第七轮实测口径）。"""
+        """校验信用卡信息描述性键（第七轮实测口径；statein 语义经
+        2026-12-04 APK 4.5.6 CreditInfo 模型实证纠正）。
+
+        四个键的真实语义（CreditInfo 字段 a/b/e/d）：
+        - statedate：账单日（int，1-31）
+        - paydate：还款日字符串——纯数字是当月该日（"5"=当月 5 号），
+          带 "d" 后缀是次月该日（"5d"=次月 5 号，App 的
+          buildPayDateValue/isLaterPayDate 口径）
+        - statein：**出账日账单归属开关**（对应字段 e
+          stateDateInLastCycle），只能是 0 或 1——0=出账日账单算当期
+          （默认）、1=算上一期。它不是免息期天数：钱迹的免息期是 App
+          按账单日/还款日现算的展示值，不落库，CreditInfo 里没有
+          免息期字段。旧版工具曾把它误标为「免息期天数」，已纠正。
+        - limit：额度（数字）
+        """
         if not isinstance(credit, dict):
             raise QianjiError("PARAM", "credit 须为对象")
         if set(credit) - {"statedate", "paydate", "statein", "limit"}:
             raise QianjiError("PARAM", "credit 只支持 statedate/paydate/statein/limit")
         out = {}
-        for key in ("statedate", "statein"):
-            if key in credit:
-                try:
-                    out[key] = int(credit[key])
-                except (TypeError, ValueError):
-                    raise QianjiError("PARAM", f"credit.{key} 须为整数")
+        if "statedate" in credit:
+            try:
+                statedate = int(credit["statedate"])
+            except (TypeError, ValueError):
+                raise QianjiError("PARAM", "credit.statedate 须为整数")
+            if not 1 <= statedate <= 31:
+                raise QianjiError("PARAM", "credit.statedate 须为 1-31 的账单日")
+            out["statedate"] = statedate
+        if "statein" in credit:
+            try:
+                statein = int(credit["statein"])
+            except (TypeError, ValueError):
+                raise QianjiError("PARAM", "credit.statein 须为整数 0 或 1")
+            if statein not in (0, 1):
+                raise QianjiError(
+                    "PARAM",
+                    "credit.statein 只能是 0 或 1：它是「出账日账单归属」"
+                    "开关（0=算当期、1=算上一期），不是免息期天数——"
+                    "钱迹的免息期由 App 按账单日/还款日现算、不落库",
+                )
+            out["statein"] = statein
         if "paydate" in credit:
-            out["paydate"] = credit["paydate"]
+            paydate = credit["paydate"]
+            if isinstance(paydate, int):
+                paydate = str(paydate)
+            if not isinstance(paydate, str) or \
+                    not re.fullmatch(r"\d{1,2}d?", paydate) or \
+                    not 1 <= int(paydate.rstrip("d")) <= 31:
+                raise QianjiError(
+                    "PARAM",
+                    "credit.paydate 须为还款日字符串：纯数字是当月该日"
+                    "（如 \"5\"=当月 5 号），带 d 后缀是次月该日"
+                    "（如 \"5d\"=次月 5 号）",
+                )
+            out["paydate"] = paydate
         if "limit" in credit:
             try:
                 out["limit"] = float(credit["limit"])
@@ -1368,9 +1438,11 @@ class QianjiClient:
                             limit, currency="CNY"):
         """新建信用卡资产（type=2/stype=21；第七轮实测确证口径）。
 
-        credit 描述性键原样落库：statedate 账单日（int）、paydate 还款日、
-        statein 免息期天数（int）、limit 额度。成功标准：回拉资产的 credit
-        各键与提交一致。
+        credit 描述性键原样落库：statedate 账单日（int）、paydate 还款日
+        （字符串，纯数字=当月该日、带 d 后缀=次月该日，如 "5d"=次月 5 号）、
+        statein 出账日账单归属开关（int，0=算当期、1=算上一期；不是免息期
+        天数，语义经 2026-12-04 APK CreditInfo 模型实证纠正）、limit 额度。
+        成功标准：回拉资产的 credit 各键与提交一致。
         """
         credit = {
             "statedate": statedate, "paydate": paydate,
@@ -1396,7 +1468,16 @@ class QianjiClient:
                 return str(a) == str(b)
 
         for key, value in want.items():
-            if not _same(got.get(key), value):
+            if key == "paydate":
+                # 2026-12-04 实测：提交 "5d"（次月 5 号）后，服务端在提交
+                # 回执与 /asset/info 里都只回 "5"（d 后缀不经 API 回显），
+                # 但 App 端显示的还款日口径正确（Pai 当日亲验）。故 paydate
+                # 核验按去掉 d 后缀的日号比对，不再把 "5d" vs "5" 误报为
+                # 回拉不一致（此前真卡建成却报 WRITE_UNCONFIRMED）。
+                same = str(got.get(key)).rstrip("d") == str(value).rstrip("d")
+            else:
+                same = _same(got.get(key), value)
+            if not same:
                 raise QianjiError(
                     "WRITE_UNCONFIRMED",
                     f"信用卡信息回拉不一致：{key} 提交 {value}、回拉 {got.get(key)}",

@@ -380,6 +380,8 @@ def cmd_asset_add(client, args):
         )
         human = (f"已创建信用卡资产并核验通过：{created.get('name')}｜"
                  f"账单日 {created.get('credit_parsed', {}).get('statedate')}｜"
+                 f"还款日 {created.get('credit_parsed', {}).get('paydate')}｜"
+                 f"出账日归属 {'上一期' if str(created.get('credit_parsed', {}).get('statein')) == '1' else '当期'}｜"
                  f"额度 {created.get('credit_parsed', {}).get('limit')}｜资产 ID {created['id']}")
         emit(args, created, human)
         return 0
@@ -1303,8 +1305,8 @@ def build_parser():
     sp.add_argument("--remark")
     sp.add_argument("--credit", action="store_true", help="建信用卡资产（须同时给 --statedate/--paydate/--statein/--limit）")
     sp.add_argument("--statedate", type=int, help="信用卡账单日（1-28）")
-    sp.add_argument("--paydate", help="信用卡还款日（数字或 25d 形式）")
-    sp.add_argument("--statein", type=int, help="免息期天数")
+    sp.add_argument("--paydate", help="信用卡还款日（\"5\"=当月 5 号，\"5d\"=次月 5 号）")
+    sp.add_argument("--statein", type=int, help="出账日账单归属开关（0=算当期，默认；1=算上一期；不是免息期天数）")
     sp.add_argument("--limit", help="信用卡额度")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_asset_add)

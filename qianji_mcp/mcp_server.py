@@ -1692,15 +1692,15 @@ TOOLS = [
     },
     {
         "name": "qianji_create_credit_asset",
-        "description": "新建信用卡资产（写入，type=2/stype=21）。name/money 必填；statedate 账单日、paydate 还款日、statein 免息期天数、limit 额度必填；credit 信息原样落库。写入后回拉核验",
+        "description": "新建信用卡资产（写入，type=2/stype=21）。name/money 必填；statedate 账单日、paydate 还款日（字符串：\"5\"=当月 5 号、\"5d\"=次月 5 号）、statein 出账日账单归属开关（0=算当期、1=算上一期；不是免息期天数——免息期由 App 按账单日/还款日现算、不落库）、limit 额度必填；credit 信息原样落库。写入后回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
                 "money": {"type": "string"},
-                "statedate": {"type": "integer"},
-                "paydate": {"type": "string"},
-                "statein": {"type": "integer"},
+                "statedate": {"type": "integer", "description": "账单日 1-31"},
+                "paydate": {"type": "string", "description": "还款日：纯数字=当月该日，带 d 后缀=次月该日（如 5d）"},
+                "statein": {"type": "integer", "description": "出账日账单归属开关：0=算当期（默认），1=算上一期；只能是 0 或 1"},
                 "limit": {"type": "number"},
                 "currency": {"type": "string"},
             },
