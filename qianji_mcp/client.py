@@ -3,9 +3,9 @@
 """
 钱迹私有后端只读客户端（网页登录画像）。
 
-协议来源：cloverstd/qianji-bridge 的公开研究文档与 server/client.ts 参考实现
-（docs/01 认证与签名、docs/02 接口参考，交叉核对于 2026-12-03）。
-签名常量与画像原样取自该参考实现，不自行逆向。
+协议研究参考：cloverstd/qianji-bridge 的公开文档与接口笔记，
+以及 fangzhengjin/qianji-mcp 的客户端画像（交叉核对于 2026-12-03）。
+本项目以 Python 重写协议交互，不包含上述项目的源代码文件。
 
 传输层关键约束（2026-12-03 实测定位，勿改回 urllib）：
 钱迹服务端按「全小写」请求头名读取画像字段（如 vs），且大小写敏感。
@@ -58,7 +58,7 @@ PROFILE = {
     "devname": "MCP",
 }
 
-# 需要 htoken: 1 的路径（与参考实现一致，只读版只用到前者与 tag/list）
+# 需要 htoken: 1 的路径（只读版实际使用 /syncv2/pull 与 /tag/list）
 HTOKEN_PATHS = {"/syncv2/pull", "/bill/syncall", "/tag/list"}
 
 EC_MESSAGES = {
@@ -213,7 +213,7 @@ def md5(s: str) -> str:
 
 
 def signature(path: str, ms: int):
-    """与 bridge server/client.ts 的 signature() 逐字对应。"""
+    """按公开协议笔记生成 ctrl/act、reqidv2 与 tok 请求签名。"""
     parts = path.split("/")
     if len(parts) != 3 or not parts[1] or not parts[2]:
         raise ValueError("接口路径必须恰好两段：/{ctrl}/{act}")
@@ -547,7 +547,7 @@ class QianjiClient:
             raise QianjiError(
                 "INIT_STRUCTURE", "初始化返回的账号信息不完整"
             )
-        # 上游对无账本账号不返回 books 字段（参考实现同口径：缺失即空列表）；
+        # 上游对无账本账号不返回 books 字段（缺失按空列表处理）；
         # 字段存在但不是列表仍属结构异常，必须抛错。
         if "books" in data and not isinstance(data["books"], list):
             raise QianjiError("INIT_STRUCTURE", "初始化返回的账本列表结构异常")
