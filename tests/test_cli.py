@@ -162,6 +162,18 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("主账本", out)
 
+    def test_advanced_help_and_alias(self):
+        code, out, _ = run_cli(["advanced", "--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("card-delete", out)
+        code, out, _ = run_cli([
+            "advanced", "asset-delete", "--id", "L1", "--json", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["id"], "L1")
+        code, _, err = run_cli(["advanced", "status"])
+        self.assertEqual(code, 2)
+        self.assertIn("ADVANCED", err)
+
     def test_dangerous_command_requires_confirmation_without_yes(self):
         with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
             code, out, err = run_cli(["asset-delete", "--id", "L1", "--json"])
