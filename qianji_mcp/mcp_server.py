@@ -1646,7 +1646,7 @@ TOOLS = [
     },
     {
         "name": "qianji_create_saving_plan",
-        "description": "新建存钱计划（写入，会员功能）。name 计划名必填；mode 缺省 custom（目标金额型，需 total 目标总金额，start/end 为 epoch 秒、start 缺省现在）；mode=fixedAmount 为定额周期型（需 amount 每期金额、frequency 周期 day/week/month/quarter/year、period 期数）；其余 mode（fixedAmount12/36、daily365、weekly52、reverseWeekly52、random）的 rule 字段集未实测，可经 rule 参数自备整表 rule 对象（rule.mode 须与 mode 一致）。载荷为 App 实体 @SerializedName 方言（2026-12-04 会员账号实测打通），写入后回拉列表核验",
+        "description": "新建存钱计划（写入）。name 计划名必填；mode 缺省 custom（目标金额型，需 total 目标总金额，start/end 为 epoch 秒、start 缺省现在）；mode=fixedAmount 为定额周期型（需 amount 每期金额、frequency 周期 day/week/month/quarter/year、period 期数）；其余 mode（fixedAmount12/36、daily365、weekly52、reverseWeekly52、random）的 rule 字段集未实测，可经 rule 参数自备整表 rule 对象（rule.mode 须与 mode 一致）。载荷为 App 实体 @SerializedName 方言（2026-12-04 会员与免费账号均实测打通、无会员门槛），写入后回拉列表核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1767,7 +1767,7 @@ TOOLS = [
     },
     {
         "name": "qianji_create_installment",
-        "description": "新建分期计划（写入，会员功能；须挂信用卡资产）。asset_id 信用卡资产 ID、money 分期总金额、category 分类名或 ID、count 总期数、start_date 首期消费日期 yyyy-MM-dd 必填；fee 总手续费（缺省 0）、fee_type 分摊方式 ave 平均（缺省）/first/last、name 计划名、remark 备注、book 账本名或 ID 可选。载荷为 App 实体 @SerializedName 方言（starttime/feetype，2026-12-04 会员账号实测打通）；创建会立即生成首期账单（返回 bill_ids），核验以提交响应 {install, bills} 为准（单期计划创建即完结、不进分期列表，listed 字段如实标注）",
+        "description": "新建分期计划（写入；须挂信用卡资产）。asset_id 信用卡资产 ID、money 分期总金额、category 分类名或 ID、count 总期数、start_date 首期消费日期 yyyy-MM-dd 必填；fee 总手续费（缺省 0）、fee_type 分摊方式 ave 平均（缺省）/first/last、name 计划名、remark 备注、book 账本名或 ID 可选。载荷为 App 实体 @SerializedName 方言（starttime/feetype，2026-12-04 会员与免费账号均实测打通、无会员门槛）；创建会立即生成首期账单（返回 bill_ids），核验以提交响应 {install, bills} 为准（单期计划创建即完结、不进分期列表，listed 字段如实标注）",
         "inputSchema": {
             "type": "object",
             "properties": {

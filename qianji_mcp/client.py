@@ -86,7 +86,7 @@ ENTITLEMENTS = [
      "evidence": "实证：Pai App 亲验 + 服务端行为吻合（免费 2 个以上整段 extra 被丢弃）；2026-12-04 会员账号双标签账单回拉两 ID 齐全",
      "enforcement": "新建/改账/批量改账提交前拦截（普通用户口径）"},
     {"feature": "预算", "free": "不可用（服务端回 8888）", "member": "可用",
-     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）；2026-12-04 会员账号 /budget/list 正常返回；同日测试账本内 /budget/submitv2 建/删分类预算实测成功（changelist 为 (bookid, flts) 范围全量替换集，删除=整集剔除、空集传 \"[]\"）",
+     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）；2026-12-04 会员账号 /budget/list 正常返回；同日测试账本内 /budget/submitv2 建/删分类预算实测成功（changelist 为 (bookid, flts) 范围全量替换集，删除=整集剔除、空集传 \"[]\"）；2026-12-04 免费账号用现 client 复核坐实：/budget/list 回 8888「请升级会员后再使用此功能」，budget_set 写流程第一步拉全量集合即被拒——读+写门槛坐实（FREE-TIER-PROBE-20261204）",
      "enforcement": "budget_list / budget_set / budget_delete 前端拦截；服务端 8888 翻译兜底"},
     {"feature": "多账本（创建/隐藏/排序）", "free": "不可用（创建回 8888）",
      "member": "可用",
@@ -98,13 +98,13 @@ ENTITLEMENTS = [
     {"feature": "周期记账", "free": "不可用", "member": "可用",
      "evidence": "官方清单 + 实测坐实：2026-12-04 会员账号按实体 @SerializedName 方言载荷（data.start / repeat.value / fromid / targetid）提交成功、回拉一致、删除干净；免费账号未实测创建、维持保守拦截",
      "enforcement": "create/toggle/delete/reset_repeat 前端拦截（普通用户口径）"},
-    {"feature": "分期管理", "free": "不可用", "member": "可用",
-     "evidence": "官方清单；2026-12-04 会员账号按实体 @SerializedName 方言载荷（starttime / feetype=\"ave\"）/installment/submit 实测成功：首期账单自动生成、可定位可删、信用卡余额还原；单期计划创建即完结、不进 list（status=-1）；免费账号未实测创建、维持保守拦截",
-     "enforcement": "create/delete/prepay_installment 前端拦截（普通用户口径）"},
-    {"feature": "存钱计划（写入）", "free": "未验（旧探针被载荷方言错误污染、结论作废）",
+    {"feature": "分期管理", "free": "可用", "member": "可用",
+     "evidence": "官方清单曾列会员功能，但实测无门槛：2026-12-04 会员账号按实体 @SerializedName 方言载荷（starttime / feetype=\"ave\"）/installment/submit 实测成功：首期账单自动生成、可定位可删、信用卡余额还原；单期计划创建即完结、不进 list（status=-1）；同日免费测试账号同载荷实测提交成功、生成账单可删、余额还原——无会员门槛（FREE-TIER-PROBE-20261204）",
+     "enforcement": "无前端拦截（免费/会员均可写，2026-12-04 免费账号实测坐实）"},
+    {"feature": "存钱计划（写入）", "free": "可用",
      "member": "可用",
-     "evidence": "2026-12-04 结案：9002 真因是旧载荷方言错误——rule 缺 mode 键、FixedAmount 的 startInSec 应为 start（实体 @SerializedName 方言），残缺 rule 被服务端前置校验以 9002 拒；修正载荷后会员账号 submit/deposit/delete 全链路实测通过、零残留（非会员门槛、非整族拦截）；免费账号用修正载荷未验",
-     "enforcement": "create_saving_plan / saving_deposit / cancel_deposit / delete 前端拦截（普通用户口径；免费账号未验、维持保守拦截）"},
+     "evidence": "2026-12-04 结案：9002 真因是旧载荷方言错误——rule 缺 mode 键、FixedAmount 的 startInSec 应为 start（实体 @SerializedName 方言），残缺 rule 被服务端前置校验以 9002 拒；修正载荷后会员账号 submit/deposit/delete 全链路实测通过、零残留（非会员门槛、非整族拦截）；2026-12-04 免费测试账号用修正载荷 submit/deposit/delete 全链路实测通过、列表归零——存钱无会员门槛",
+     "enforcement": "无前端拦截（免费/会员均可写，2026-12-04 免费账号实测坐实）"},
     {"feature": "资产负债表 & 资产趋势", "free": "不可用", "member": "可用",
      "evidence": "官方清单", "enforcement": "工具未提供该功能"},
     {"feature": "账单图片", "free": "不可用", "member": "可用",
@@ -123,18 +123,10 @@ MEMBER_GATED_PATHS = {
     "/budget/submitv2": "预算",
     "/budget/submit": "预算",
     "/budget/list": "预算",
-    "/saving/submit": "存钱计划",
-    "/saving/deposit": "存钱计划",
-    "/saving/canceldeposit": "存钱计划",
-    "/saving/delete": "存钱计划",
-    "/saving/reorder": "存钱计划",
     "/repeat_task/submit": "周期记账",
     "/repeat_task/toggle": "周期记账",
     "/repeat_task/delete": "周期记账",
     "/repeat_task/resetcount": "周期记账",
-    "/installment/submit": "分期管理",
-    "/installment/delete": "分期管理",
-    "/installment/prepay": "分期管理",
 }
 
 def membership_from_userinfo(user, now_ts=None):
@@ -2269,7 +2261,7 @@ class QianjiClient:
                            frequency=None, period=None, start=None, end=None,
                            currency=None, remark=None, icon=None, color=None,
                            rule=None):
-        """新建存钱计划（/saving/submit，会员功能；新建不带 did）。
+        """新建存钱计划（/saving/submit；新建不带 did）。
 
         载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
         逆向 + 会员真实账号实测全链路打通）：表单参数 {mode, name,
@@ -2287,7 +2279,6 @@ class QianjiClient:
         """
         from decimal import Decimal, InvalidOperation
 
-        self._require_member("存钱计划")
         if not isinstance(name, str) or not name.strip():
             raise QianjiError("PARAM", "存钱计划需要 name（计划名称）")
         if mode not in self._SAVING_MODES:
@@ -2373,7 +2364,6 @@ class QianjiClient:
         """
         from decimal import Decimal
 
-        self._require_member("存钱计划")
         amount = self._validate_money(amount)
         before = self._find_saving_plan(plan_id)
         if before is None:
@@ -2411,7 +2401,6 @@ class QianjiClient:
 
     def saving_cancel_deposit(self, deposit_id):
         """取消一笔存入（/saving/canceldeposit {did = 存入记录 ID}）。"""
-        self._require_member("存钱计划")
         data = self.call("/saving/canceldeposit", {"did": str(deposit_id)})
         return {"deposit_id": str(deposit_id), "result": data, "verified": True}
 
@@ -2422,7 +2411,6 @@ class QianjiClient:
         {"trans": "1", "bills": "0"}：本次删除的存入记录数与关联
         账单数），供调用方核对删除范围。
         """
-        self._require_member("存钱计划")
         if self._find_saving_plan(plan_id) is None:
             raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在")
         data = self.call("/saving/delete", {
@@ -2666,7 +2654,7 @@ class QianjiClient:
     def create_installment(self, asset_id, cateid, total_money, total_count,
                            start_time, name=None, fee=0, fee_type="ave",
                            fee_in_count=0, remark=None):
-        """新建分期计划（/installment/submit {v}，会员功能）。
+        """新建分期计划（/installment/submit {v}）。
 
         载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
         逆向 + 会员真实账号实测打通）：v = Installment 实体方言
@@ -2678,16 +2666,24 @@ class QianjiClient:
         的载荷差异未实测、不开放。计划须挂信用卡资产（type=2）。
         start_time 为首期消费时间（epoch 秒）。
         成功标准（不能只靠 list 回拉）：以提交响应 {install, bills}
-        为准——install 的 assetid/totalcount/money/starttime 逐项
-        一致、自动生成的首期账单（在默认账本、挂该信用卡资产、
-        金额为分摊后每期额）字段一致；单期计划创建即完结
-        （status=-1）、不进 /installment/list，返回里 listed 如实
-        标注。生成的账单 ID 在 bill_ids 中，删除账单用 delete_bill、
-        与计划的关联即账单的 assetid + 同名 remark + packid 同源。
+        为准——install 的 assetid/totalcount/totalmoney 逐项一致、
+        starttime 与 data.cateid 在回执回带时一致、自动生成的首期
+        账单（在默认账本、挂该信用卡资产、金额为每期分摊额
+        (总额+总手续费)/期数，HALF_UP 两位小数）字段一致；单期
+        计划创建即完结（status=-1）、不进 /installment/list，
+        返回里 listed 如实标注。生成的账单 ID 在 bill_ids 中，
+        删除账单用 delete_bill、与计划的关联即账单的 assetid +
+        同名 remark + packid 同源。
+        回执口径注意：install.money 恒为 0（2026-12-04 免费测试
+        账号实测——计划实际已建成、首期账单与卡余额变动均可证，
+        money 是服务端回执字段口径、不回带提交金额），故金额
+        判据只认 totalmoney，money 不参与比对；此前拿 money 比对
+        会误报 WRITE_UNCONFIRMED、且异常在返回前抛出、丢失计划
+        id，现改为先捕获 install.id，核验不过时错误信息带 id，
+        供调用方核查/删除、勿直接重试。
         """
         from decimal import Decimal, InvalidOperation
 
-        self._require_member("分期管理")
         total = self._validate_money(total_money)
         try:
             count = int(str(total_count).strip())
@@ -2749,6 +2745,9 @@ class QianjiClient:
         if not isinstance(install, dict) or install.get("id") is None:
             raise QianjiError(
                 "WRITE_UNCONFIRMED", "提交响应未带 install 对象，创建未确认")
+        # 先捕获计划 id：核验不过时也要让调用方拿到 id 去核查/删除，
+        # 不重蹈「计划已建成却因回执核验异常丢失 id」的覆辙。
+        install_id = str(install["id"])
         problems = []
         if str(install.get("assetid")) != str(asset_id):
             problems.append(
@@ -2759,14 +2758,34 @@ class QianjiClient:
                     f"totalcount 回执 {install.get('totalcount')} ≠ 提交 {count}")
         except (TypeError, ValueError):
             problems.append(f"totalcount 回执无效：{install.get('totalcount')}")
-        for key in ("money", "totalmoney"):
+        # 金额判据只认 totalmoney：回执 install.money 恒为 0（服务端
+        # 回执口径，2026-12-04 免费账号实测），不参与比对。
+        try:
+            if Decimal(str(install.get("totalmoney"))) != total:
+                problems.append(
+                    f"totalmoney 回执 {install.get('totalmoney')} ≠ 提交 {total}")
+        except InvalidOperation:
+            problems.append(f"totalmoney 回执无效：{install.get('totalmoney')}")
+        # starttime / data.cateid：回执回带时比对，缺失不判负。
+        if install.get("starttime") is not None:
             try:
-                if Decimal(str(install.get(key))) != total:
+                if int(str(install.get("starttime"))) != start_ts:
                     problems.append(
-                        f"{key} 回执 {install.get(key)} ≠ 提交 {total}")
-            except InvalidOperation:
-                problems.append(f"{key} 回执无效：{install.get(key)}")
+                        f"starttime 回执 {install.get('starttime')} "
+                        f"≠ 提交 {start_ts}")
+            except (TypeError, ValueError):
+                problems.append(
+                    f"starttime 回执无效：{install.get('starttime')}")
+        idata = install.get("data")
+        if isinstance(idata, dict) and idata.get("cateid") is not None:
+            if str(idata.get("cateid")) != str(cateid):
+                problems.append(
+                    f"data.cateid 回执 {idata.get('cateid')} ≠ 提交 {cateid}")
         bills = data.get("bills") or []
+        # 每期分摊额判据：(总额 + 总手续费) / 期数，HALF_UP 两位小数。
+        from decimal import ROUND_HALF_UP
+        per = ((total + fee_amount) / count).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP)
         for b in bills:
             if not isinstance(b, dict):
                 problems.append("bills 含非对象行")
@@ -2779,10 +2798,20 @@ class QianjiClient:
                     and str(b.get("cateid")) != str(cateid):
                 problems.append(
                     f"生成账单 {b.get('id')} 的 cateid ≠ 提交分类 {cateid}")
+            if b.get("money") is not None:
+                try:
+                    if Decimal(str(b.get("money"))) != per:
+                        problems.append(
+                            f"生成账单 {b.get('id')} 金额 {b.get('money')} "
+                            f"≠ 每期分摊 {per}")
+                except InvalidOperation:
+                    problems.append(
+                        f"生成账单 {b.get('id')} 金额无效：{b.get('money')}")
         if problems:
             raise QianjiError(
-                "WRITE_UNCONFIRMED", "分期回执字段不一致：" + "；".join(problems))
-        install_id = str(install["id"])
+                "WRITE_UNCONFIRMED",
+                f"分期回执字段不一致（计划可能已建成，id={install_id}，"
+                "请先核查、勿直接重试）：" + "；".join(problems))
         return {"id": install_id, "install": install, "bills": bills,
                 "bill_ids": [str(b.get("id")) for b in bills
                              if isinstance(b, dict)],
@@ -2805,7 +2834,6 @@ class QianjiClient:
         并在 note 里如实说明。注意删除计划不删已生成的账单，
         账单需另行 delete_bill。
         """
-        self._require_member("分期管理")
         before = self._find_installment(plan_id)
         self.call("/installment/delete", {"did": str(plan_id)})
         if before is not None:
@@ -2824,7 +2852,6 @@ class QianjiClient:
         仍可查；字段口径未确证前不做更强的字段级断言。"""
         if not isinstance(payload, dict) or not payload:
             raise QianjiError("PARAM", "提前还款需要 payload 对象")
-        self._require_member("分期管理")
         data = self.call("/installment/prepay", {
             "v": json.dumps(payload, ensure_ascii=False)})
         return {"result": data, "verified": True}

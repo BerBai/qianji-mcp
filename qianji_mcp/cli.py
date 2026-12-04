@@ -1749,7 +1749,7 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_saving_delete)
 
-    sp = sub.add_parser("saving-create", help="新建存钱计划（会员功能，写入后自动核验）")
+    sp = sub.add_parser("saving-create", help="新建存钱计划（写入后自动核验）")
     sp.add_argument("--name", required=True, help="计划名称")
     sp.add_argument("--mode", default="custom",
                     choices=["custom", "fixedAmount"],
@@ -1808,7 +1808,7 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_installment_prepay)
 
-    sp = sub.add_parser("installment-create", help="新建分期计划（会员功能，须挂信用卡资产，写入后自动核验）")
+    sp = sub.add_parser("installment-create", help="新建分期计划（须挂信用卡资产，写入后自动核验）")
     common(sp)
     sp.add_argument("--asset", required=True, help="信用卡资产 ID 或名称")
     sp.add_argument("--money", required=True, help="分期总金额，最多两位小数")

@@ -63,11 +63,11 @@
 | `qianji_reorder_assets` / `qianji_reorder_books` / `qianji_reorder_tag_groups` / `qianji_reorder_tags` | **资产/账本/标签组/标签排序** |
 | `qianji_set_book_hidden` | **隐藏/显示账本** |
 | `qianji_book_members` | 共享账本成员列表（只读） |
-| `qianji_create_saving_plan` | **新建存钱计划**（会员功能；custom 目标金额型 / fixedAmount 定额周期型，其余 mode 可自备 rule 整表，写入后回拉核验） |
+| `qianji_create_saving_plan` | **新建存钱计划**（custom 目标金额型 / fixedAmount 定额周期型，其余 mode 可自备 rule 整表，写入后回拉核验） |
 | `qianji_saving_deposit` / `qianji_saving_cancel_deposit` / `qianji_delete_saving_plan` | **存钱计划存入/取消存入/删除** |
 | `qianji_create_repeat_task` | **新建周期记账任务**（会员功能；周期类型/值/开始日期/金额/分类，写入后回拉核验） |
 | `qianji_toggle_repeat_task` / `qianji_delete_repeat_task` / `qianji_reset_repeat_count` | **周期任务开关/删除/重置计数** |
-| `qianji_create_installment` | **新建分期计划**（会员功能；须挂信用卡资产，创建即生成首期账单，核验以提交响应为准） |
+| `qianji_create_installment` | **新建分期计划**（须挂信用卡资产，创建即生成首期账单，核验以提交响应为准） |
 | `qianji_delete_installment` / `qianji_prepay_installment` | **分期删除/提前还款** |
 | `qianji_budget_set` / `qianji_budget_delete` | **设置/删除预算**（会员功能；总预算或分类预算，全量替换语义、先拉全量合并后整集提交） |
 | `qianji_book_invite_code` / `qianji_book_info_by_code` | 共享账本邀请码生成 / 按邀请码查账本（只读） |
@@ -203,11 +203,11 @@ qianji asset-info --id <资产ID>                 # 资产详情
 qianji asset-reorder --ids 银行卡,现金钱包      # 资产排序
 qianji book-hide --book 第二账本                # 隐藏账本（book-show 恢复）
 qianji book-members --book 日常收支             # 共享账本成员
-qianji saving-create --name 旅行基金 --total 3000   # 新建存钱计划（会员功能；--mode fixedAmount 为定额周期型）
+qianji saving-create --name 旅行基金 --total 3000   # 新建存钱计划（--mode fixedAmount 为定额周期型）
 qianji saving-deposit --id <计划ID> --money 100 # 存钱计划存入
 qianji repeat-create --money 9.99 --category 餐饮 --type month --values 1 --start 2027-01-01  # 新建周期记账任务（会员功能）
 qianji repeat-toggle --id <任务ID>              # 周期任务开关
-qianji installment-create --asset <信用卡资产ID> --money 1200 --category 餐饮 --count 12 --start 2027-01-01  # 新建分期计划（会员功能）
+qianji installment-create --asset <信用卡资产ID> --money 1200 --category 餐饮 --count 12 --start 2027-01-01  # 新建分期计划
 qianji installment-delete --id <分期ID>         # 删除分期计划
 qianji budget-set --money 3000 --month 2026-11  # 设置总预算（会员功能；--category 分类名 = 分类预算）
 qianji budget-delete --category 餐饮 --month 2026-11  # 删除一条分类预算
@@ -240,7 +240,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-186 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
+188 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
 
 ## 版本规范
 
@@ -254,18 +254,18 @@ python3 -m unittest discover -s tests -v
 |---|---|---|---|---|
 | 标签总数 | 上限 6 个 | 未验 | 实证（App 亲验；超限后 App 标签页空白） | 建标签前先计数，达上限直接拦截 |
 | 每笔账单标签数 | 限 1 个 | 可用 | 实证（App 亲验 + 服务端行为吻合）；2026-12-04 会员账号双标签账单回拉两 ID 齐全 | 新建/改账/批量改账提交前拦截多标签 |
-| 预算 | 不可用 | 可用 | 官方会员清单 + 服务端实测（回 8888）；2026-12-04 会员账号列表正常返回；同日测试账本内 submitv2 建/删分类预算实测成功（changelist 为全量替换集） | 读取/设置/删除前端拦截 |
+| 预算 | 不可用 | 可用 | 官方会员清单 + 服务端实测（回 8888）；2026-12-04 会员账号列表正常返回；同日测试账本内 submitv2 建/删分类预算实测成功（changelist 为全量替换集）；同日免费账号复核坐实：/budget/list 回 8888「请升级会员后再使用此功能」、budget_set 写流程第一步拉集合即被拒（读+写门槛坐实） | 读取/设置/删除前端拦截 |
 | 多账本 | 不可用 | 可用 | 官方会员清单 + 服务端实测；2026-12-04 会员账号建测试账本成功；同日隐藏/排序以测试账本为靶实测通过、顺序已还原 | 账本隐藏/排序前端拦截（创建账本未提供） |
 | 共享账本 | 不可用 | 可用 | 官方会员清单；2026-12-04 会员账号成员列表/邀请码实测通过 | 成员列表/邀请码前端拦截 |
 | 周期记账 | 不可用 | 可用 | 官方会员清单 + 实测坐实：2026-12-04 会员账号按实体 @SerializedName 方言载荷（data.start / repeat.value / fromid / targetid）提交成功、回拉一致、删除干净；免费账号未实测创建、维持保守拦截 | 创建/开关/删除/重置计数前端拦截 |
-| 分期管理 | 不可用 | 可用 | 官方会员清单；2026-12-04 会员账号按方言载荷（starttime / feetype="ave"）创建实测成功、首期账单自动生成、清理闭环；单期计划创建即完结不进 list；免费账号未实测、维持保守拦截 | 创建/删除/提前还款前端拦截 |
-| 存钱计划（写入） | 未验（旧探针被载荷方言错误污染、结论作废） | 可用 | 2026-12-04 结案：9002 真因是旧载荷 rule 缺 mode 键、startInSec 应为 start（注解方言），修正后会员账号创建/存入/删除全链路实测通过；免费账号用修正载荷未验 | 创建/存入/取消存入/删除前端拦截 |
+| 分期管理 | 可用 | 可用 | 官方会员清单曾列会员功能，但实测无门槛：2026-12-04 会员账号按方言载荷（starttime / feetype="ave"）创建实测成功、首期账单自动生成、清理闭环；单期计划创建即完结不进 list；同日免费测试账号同载荷实测提交成功、生成账单可删、余额还原 | 无前端拦截（v0.11.1 摘除） |
+| 存钱计划（写入） | 可用 | 可用 | 2026-12-04 结案：9002 真因是旧载荷 rule 缺 mode 键、startInSec 应为 start（注解方言），修正后会员账号创建/存入/删除全链路实测通过；同日免费测试账号用修正载荷全链路实测通过、列表归零——无会员门槛 | 无前端拦截（v0.11.1 摘除） |
 | 资产负债表 & 资产趋势、账单图片、高级导出 | 不可用 | 可用 | 官方会员清单 | 工具未提供这些功能 |
 
 ## 已知限制
 
 - **借贷已支持创建与结清（v0.7.0）**：走 `/asset/submit` 的借贷形态（type 恒 5、stype 51 借入 / 52 借出，金额符号由方向决定，loanInfo 用混淆键），已在测试账号双向实测。注意已结清的借贷（status 1）不再出现在普通资产列表中，只能经借贷列表查到；`asset-delete` 已兼容按 id 删除已结清借贷。借贷的对方账户仅作登记（extra.accountId），不联动对方资产余额。
-- **存钱/分期/周期记账均已可创建（v0.11.0）**：三者的创建都栽在同一类问题上——服务端读的是实体 @SerializedName 注解方言而非 Java 字段名。存钱的 9002 已结案：旧载荷 rule 缺 `mode` 键、且 FixedAmount 的 `startInSec` 应为 `start`，残缺 rule 被前置校验拒绝，与会员门槛无关；修正后会员账号创建/存入/删除全链路实测通过（`saving-create` / `qianji_create_saving_plan`，mode 只开放 custom 与 fixedAmount，其余 mode 可自备 rule 整表）。分期旧探针卡「请设置首期消费时间」是 `starttime` 键缺失（另 feetype 真值是 `ave` 不是 `average`）；`installment-create` / `qianji_create_installment` 已按方言实现（仅信用卡分期 TYPE_CREDIT，TYPE_LOAN 未实测未开放），注意单期计划创建即完结、不进分期列表，删除这类计划时返回 verified=false 并注明无法回拉核验。周期记账见 `repeat-create`（仅支出/收入任务）。
+- **存钱/分期/周期记账均已可创建（v0.11.0）**：三者的创建都栽在同一类问题上——服务端读的是实体 @SerializedName 注解方言而非 Java 字段名。存钱的 9002 已结案：旧载荷 rule 缺 `mode` 键、且 FixedAmount 的 `startInSec` 应为 `start`，残缺 rule 被前置校验拒绝，与会员门槛无关；修正后会员账号创建/存入/删除全链路实测通过，且免费测试账号同日实测全链路通过——存钱无会员门槛，v0.11.1 已摘除其前端拦截（`saving-create` / `qianji_create_saving_plan`，mode 只开放 custom 与 fixedAmount，其余 mode 可自备 rule 整表）。分期旧探针卡「请设置首期消费时间」是 `starttime` 键缺失（另 feetype 真值是 `ave` 不是 `average`）；免费测试账号同日实测提交成功、无会员门槛，v0.11.1 同步摘除分期前端拦截；`installment-create` / `qianji_create_installment` 已按方言实现（仅信用卡分期 TYPE_CREDIT，TYPE_LOAN 未实测未开放），注意单期计划创建即完结、不进分期列表，删除这类计划时返回 verified=false 并注明无法回拉核验。周期记账见 `repeat-create`（仅支出/收入任务）。
 - **预算写入已提供（v0.11.0），账本创建仍未提供**：`/budget/submitv2` 已在会员账号实测（2026-12-04 测试账本内建/删分类预算成功）——其 changelist 是 (账本, 周期) 范围的**全量替换集**，`budget-set` / `budget-delete` 一律先拉全量集合、合并/剔除后整集提交并回拉核验其余行无损，绝不盲提局部集；服务端不接受 money=0 的行，删除请用 budget-delete。`/book/submit` 虽已在会员账号验证通过，本工具仍暂不提供账本创建（隐藏/显示、排序、成员列表、邀请码已提供）。
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
 - **分类排序已提供（v0.8.0，未发版）**：`/category/reorder3`，v 为数字嵌套数组 `[[顶层 id…], [父 1 的子 id…], …]`（第七轮实测确证），`qianji category-reorder` / `qianji_reorder_categories`。

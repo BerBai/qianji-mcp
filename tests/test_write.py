@@ -376,7 +376,8 @@ class FakeServer:
             # 按 2026-12-04 会员账号实测建模：处理器读 @SerializedName
             # 方言键——缺 starttime 回 8888「请设置首期消费时间」；
             # 成功响应 {install, bills}，首期账单即时生成进默认账本；
-            # 单期计划 count 满额、status=-1、不进 list。
+            # 单期计划 count 满额、status=-1、不进 list；回执
+            # install.money 恒为 0（免费账号实测的回执口径）。
             self.last_installment_submit_v = form["v"][0]
             entity = json.loads(form["v"][0])
             if entity.get("starttime") is None:
@@ -417,8 +418,12 @@ class FakeServer:
                        "data": idata}
             if not done:
                 self.installments.append(install)
+            # 回执口径（2026-12-04 免费账号实测）：submit 响应里的
+            # install.money 恒为 0、不回带提交金额（totalmoney 正常
+            # 回带）；list 行是另一通道，保留提交值不混。
+            receipt = dict(install, money="0")
             return json.dumps({"ec": 200, "data": {
-                "install": install, "bills": [bill]}})
+                "install": receipt, "bills": [bill]}})
         if path == "/budget/list":
             key = (form["bookid"][0], form["flts"][0])
             return json.dumps({"ec": 200, "data": {
@@ -1461,6 +1466,24 @@ class InstallmentCreateTest(unittest.TestCase):
         out_bill = client.delete_bill(out["bill_ids"][0])
         self.assertTrue(out_bill["deleted"])
 
+    def test_create_receipt_money_zero_still_verified(self):
+        # 回归（2026-12-04 免费账号实测）：submit 回执 install.money
+        # 恒为 0，旧核验拿它比对提交金额误报 WRITE_UNCONFIRMED 且
+        # 在返回前抛异常、丢失计划 id。FakeServer 已按实测建模
+        # 回执 money=0：本例断言创建仍 verified、返回带计划 id、
+        # 金额判据落在 totalmoney 与账单每期分摊上。
+        client, server = server_client([])
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        out = client.create_installment(
+            "1711207576673", "10", "0.01", 1, 1796400000, name="回执口径回归")
+        self.assertTrue(out["verified"])
+        self.assertTrue(out["id"])
+        self.assertEqual(out["install"]["money"], "0")
+        self.assertEqual(out["install"]["totalmoney"], "0.01")
+        bill = server.store[out["bill_ids"][0]]
+        self.assertEqual(bill["money"], "0.01")
+
     def test_create_multi_period_listed_then_delete_verified(self):
         client, server = server_client([])
         _seed_global_category(server)
@@ -2134,20 +2157,11 @@ class EntitlementGateTest(unittest.TestCase):
                                             "month", 2026, 1)),
             ("预算", lambda c: c.budget_delete("-1", None,
                                                "month", 2026, 1)),
-            ("存钱计划", lambda c: c.create_saving_plan(
-                "新计划", mode="custom", total="100")),
-            ("存钱计划", lambda c: c.saving_deposit("sp1", "1.00")),
-            ("存钱计划", lambda c: c.saving_cancel_deposit("d1")),
-            ("存钱计划", lambda c: c.delete_saving_plan("sp1")),
             ("周期记账", lambda c: c.create_repeat_task(
                 "-1", "10", "1.00", "month", [1], "2027-01-01")),
             ("周期记账", lambda c: c.toggle_repeat_task("rt1")),
             ("周期记账", lambda c: c.delete_repeat_task("rt1")),
             ("周期记账", lambda c: c.reset_repeat_count("rt1")),
-            ("分期管理", lambda c: c.create_installment(
-                "1711207576673", "10", "100.00", 3, 1796400000)),
-            ("分期管理", lambda c: c.delete_installment("in1")),
-            ("分期管理", lambda c: c.prepay_installment({"id": "in1"})),
             ("多账本", lambda c: c.set_book_hidden("100", True)),
             ("多账本", lambda c: c.reorder_books(["100", "-1"])),
             ("共享账本", lambda c: c.book_members("-1")),
@@ -2195,6 +2209,39 @@ class EntitlementGateTest(unittest.TestCase):
         out = client.saving_deposit("sp1", "10.00")
         self.assertTrue(out["verified"])
         self.assertIn("/saving/deposit", server.calls)
+
+    def test_free_saving_and_installment_reach_server(self):
+        # 2026-12-04 免费测试账号实测坐实：存钱/分期无会员门槛，
+        # v0.11.1 摘除前端拦截——免费档位下两族操作应直达服务端。
+        client, server = self._warmed_free_client()
+        out = client.create_saving_plan("免费计划", mode="custom",
+                                        total="100")
+        self.assertTrue(out["verified"])
+        self.assertIn("/saving/submit", server.calls)
+        dep = client.saving_deposit(out["id"], "1.00")
+        self.assertTrue(dep["verified"])
+        out_del = client.delete_saving_plan(out["id"])
+        self.assertTrue(out_del["deleted"])
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        inst = client.create_installment(
+            "1711207576673", "10", "0.01", 1, 1796400000, name="免费分期")
+        self.assertTrue(inst["verified"])
+        self.assertIn("/installment/submit", server.calls)
+
+    def test_free_installment_receipt_money_zero_verified(self):
+        # 免费档回归（误报的原始场景）：回执 install.money=0 口径下
+        # create_installment 仍应 verified 并带回计划 id，不再抛
+        # WRITE_UNCONFIRMED。
+        client, server = self._warmed_free_client()
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        inst = client.create_installment(
+            "1711207576673", "10", "0.01", 1, 1796400000, name="免费分期回归")
+        self.assertTrue(inst["verified"])
+        self.assertTrue(inst["id"])
+        self.assertEqual(inst["install"]["money"], "0")
+        self.assertEqual(inst["install"]["totalmoney"], "0.01")
 
     def test_profile_carries_membership(self):
         client, _server = _free_client()
