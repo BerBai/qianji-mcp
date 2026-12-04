@@ -284,19 +284,21 @@ python3 -m unittest discover -s tests -v
 
 ## 协议笔记（踩过的坑）
 
-- 签名与画像依据公开参考实现（见致谢），并与官方 Android 4.5.6 客户端的原生签名库反汇编结果交叉核对，公式一致。
+- 签名与客户端画像依据公开协议研究资料（见“协议研究参考”），并与官方 Android 4.5.6 客户端的原生签名库反汇编结果交叉核对，公式一致。
 - **请求头大小写坑**：钱迹服务端按**全小写**头名读取 `vs` 等画像字段且大小写敏感。
   Python `urllib` 会把头名首字母大写（`vs` → `Vs`），服务端读不到版本号，
   一切已认证接口统一返回 `ec=8888`「当前版本太旧」。本项目因此用 `http.client`
   逐字发送小写头名。`ec=8888` 也复用为登录失败码，排查时先看 `em` 原文。
 - 无账本的新账号 `/client/init` 不返回 `books` 字段，缺失即空列表。
 
-## 致谢
+## 协议研究参考
 
-协议研究参考了以下公开项目：
+本项目的协议字段、签名算法、数据模型与接口行为，参考了以下公开研究资料，并通过实际请求交叉验证：
 
-- [cloverstd/qianji-bridge](https://github.com/cloverstd/qianji-bridge) — 认证与签名文档、接口参考
-- [fangzhengjin/qianji-mcp](https://github.com/fangzhengjin/qianji-mcp) — 经真实账号验证的客户端画像
+- [cloverstd/qianji-bridge](https://github.com/cloverstd/qianji-bridge) — 认证、签名、接口与数据模型研究
+- [fangzhengjin/qianji-mcp](https://github.com/fangzhengjin/qianji-mcp) — 客户端画像与接口行为验证
+
+仓库不包含上述项目的源代码文件；相关协议交互为本项目的 Python 重写。若后续引入第三方代码，将单独保留其版权声明与许可证。
 
 ## License
 
