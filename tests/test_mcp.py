@@ -88,22 +88,6 @@ class McpCategoryTest(unittest.TestCase):
         self.assertIn("30 分钟", out["note"])
 
 
-class ImportStubClient:
-    def __init__(self):
-        self.last_pt = None
-
-    def import_template_file(self, csv_text, bookid="-1", assetid="-1",
-                             filename="import.csv", pt=77):
-        self.last_pt = pt
-        return {"pack_id": "p1", "bill_ids": ["b1"], "verified": True,
-                "format": "official13", "pt": 77, "platform": "模板导入"}
-
-    def download_import_template(self):
-        return {"csv_text": "时间,分类,二级分类\n", "source": "builtin",
-                "url": "https://res.qianjiapp.com/Qianji_MuBan_V10.csv",
-                "columns": ["时间", "分类", "二级分类"]}
-
-
 class RepeatStubClient:
     def __init__(self):
         self.last_create = None
@@ -242,39 +226,20 @@ class McpV0110WriteTest(unittest.TestCase):
             mcp_server.tool_budget_set({})
 
 
-class McpImportUpgradeTest(unittest.TestCase):
-    def setUp(self):
-        self.stub = ImportStubClient()
-        self._orig = mcp_server.get_client
-        mcp_server.get_client = lambda: self.stub
-
-    def tearDown(self):
-        mcp_server.get_client = self._orig
-
-    def test_import_template_tool_registered_and_works(self):
-        names = [t["name"] for t in mcp_server.TOOLS]
-        self.assertIn("qianji_import_template", names)
-        out = mcp_server.tool_import_template({})
-        self.assertEqual(out["source"], "builtin")
-        self.assertIn("时间", out["csv_text"])
-
-    def test_import_file_passes_platform_name_through(self):
-        # pt 传平台名（字符串）时不能被 int() 强转打死，应原样交给 client 解析
-        mcp_server.tool_import_file({"csv_text": "x", "pt": "模板导入"})
-        self.assertEqual(self.stub.last_pt, "模板导入")
-        mcp_server.tool_import_file({"csv_text": "x", "pt": 66})
-        self.assertEqual(self.stub.last_pt, 66)
-
-    def test_import_file_schema_allows_string_pt(self):
-        tool = next(t for t in mcp_server.TOOLS if t["name"] == "qianji_import_file")
-        self.assertEqual(tool["inputSchema"]["properties"]["pt"]["type"],
-                         ["integer", "string"])
-
-    def test_delete_pack_description_warns(self):
-        tool = next(t for t in mcp_server.TOOLS
-                    if t["name"] == "qianji_import_delete_pack")
-        self.assertIn("连带删除", tool["description"])
-        self.assertIn("不可恢复", tool["description"])
+class McpImportRemovedTest(unittest.TestCase):
+    def test_import_tools_are_cli_only(self):
+        names = {t["name"] for t in mcp_server.TOOLS}
+        removed = {
+            "qianji_import_file",
+            "qianji_import_template",
+            "qianji_import_delete_pack",
+            "qianji_import_platforms",
+            "qianji_import_packs",
+            "qianji_import_pack_bills",
+        }
+        self.assertTrue(removed.isdisjoint(names))
+        self.assertTrue(removed.isdisjoint(mcp_server.READ_ONLY_TOOLS))
+        self.assertTrue(removed.isdisjoint(mcp_server.DESTRUCTIVE_TOOLS))
 
 
 class McpAccessControlTest(unittest.TestCase):
