@@ -108,8 +108,8 @@ qianji login
 ```
 
 - 邮箱普通输入，密码无回显输入；密码只在本机即时 MD5 后发送，**明文不落盘、不进日志**。该摘要在上游协议中仍可视为登录凭据，请勿复用其他账号密码，并确保本机与配置目录可信。
-- 会话存 `~/.config/qianji-mcp/session.json`（0600，只含 uid / utoken / devid），
-  设备 ID 存同目录 `device.json`（0600）；可用环境变量 `QIANJI_CONFIG_DIR` 改目录。
+- 配置目录默认 `~/.config/qianji-mcp`（0700）；`session.json` 只含 uid / utoken / devid（0600），
+  设备 ID 存同目录 `device.json`（0600）；写入使用随机临时文件 + 原子替换。可用环境变量 `QIANJI_CONFIG_DIR` 改目录。
 - 旧版脚本模式放在 `~/qianji-mcp/` 的会话文件会被自动读取（回退兼容）。
 - 这两个文件是敏感文件，**不要提交、不要分享**。`qianji logout` 可删除本机会话。
 - **请求频率**：钱迹服务端对密集请求会间歇回 ec=9002「请求错误」（2026-12-04 实测，疑似按频率限流）。客户端内置限速：同一进程内相邻请求至少间隔 1 秒（环境变量 `QIANJI_MIN_INTERVAL_MS` 可调，设 0 关闭）；纯读接口遇 9002 自动退避重试（8 秒、20 秒各一次），写接口不自动重试（防重复落账）。批量操作请勿再在外部并发猛打。
@@ -209,7 +209,7 @@ qianji debts                                    # 借入/借出
 qianji loan-add --name 张三 --money 1000 --direction borrow --start 2026-12-01 --end 2027-03-01  # 新建借入
 qianji loan-finish --id <借贷ID>                # 借贷结清
 qianji search --keyword 拉面                    # 关键词搜索账单（本地）
-qianji export --file bills-out.csv              # 导出账单 CSV（本地）
+qianji export --file bills-out.csv              # 导出账单 CSV（本地，文件权限 0600）
 qianji duplicates                               # 重复账单检测（本地）
 qianji category-add-multiple --names 宠物,旅行,数码   # 批量建分类
 qianji category-move --id <子分类ID> --parent <父分类ID>  # 子分类迁移
@@ -257,7 +257,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-219 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
+223 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
 
 ## 版本规范
 
@@ -282,14 +282,14 @@ python3 -m unittest discover -s tests -v
 ## 已知限制
 
 - **借贷已支持创建与结清（v0.7.0）**：走 `/asset/submit` 的借贷形态（type 恒 5、stype 51 借入 / 52 借出，金额符号由方向决定，loanInfo 用混淆键），已在测试账号双向实测。注意已结清的借贷（status 1）不再出现在普通资产列表中，只能经借贷列表查到；`asset-delete` 已兼容按 id 删除已结清借贷。借贷的对方账户仅作登记（extra.accountId），不联动对方资产余额。
-- **存钱/分期/周期记账均已可创建（v0.11.0）**：三者的创建都栽在同一类问题上——服务端读的是实体 @SerializedName 注解方言而非 Java 字段名。存钱的 9002 已结案：旧载荷 rule 缺 `mode` 键、且 FixedAmount 的 `startInSec` 应为 `start`，残缺 rule 被前置校验拒绝，与会员门槛无关；修正后会员账号创建/存入/删除全链路实测通过，且免费测试账号同日实测全链路通过——存钱无会员门槛，v0.11.1 已摘除其前端拦截（`saving-create` / `qianji_create_saving_plan`，mode 只开放 custom 与 fixedAmount，其余 mode 可自备 rule 整表）。分期旧探针卡「请设置首期消费时间」是 `starttime` 键缺失（另 feetype 真值是 `ave` 不是 `average`）；免费测试账号同日实测提交成功、无会员门槛，v0.11.1 同步摘除分期前端拦截；`installment-create` / `qianji_create_installment` 已按方言实现（仅信用卡分期 TYPE_CREDIT，TYPE_LOAN 未实测未开放），注意单期计划创建即完结、不进分期列表，删除这类计划时返回 verified=false 并注明无法回拉核验。周期记账见 `repeat-create`（仅支出/收入任务）。
+- **存钱/分期/周期记账均已可创建（v0.11.0）**：三者的创建都栽在同一类问题上——服务端读的是实体 @SerializedName 注解方言而非 Java 字段名。存钱的 9002 已结案：旧载荷 rule 缺 `mode` 键、且 FixedAmount 的 `startInSec` 应为 `start`，残缺 rule 被前置校验拒绝，与会员门槛无关；修正后会员账号创建/存入/删除全链路实测通过，且免费测试账号同日实测全链路通过——存钱无会员门槛，v0.11.1 已摘除其前端拦截（`saving-create` / `qianji_create_saving_plan`，mode 只开放 custom 与 fixedAmount，其余 mode 可自备 rule 整表）。分期旧探针卡「请设置首期消费时间」是 `starttime` 键缺失（另 feetype 真值是 `ave` 不是 `average`）；免费测试账号同日实测提交成功、无会员门槛，v0.11.1 同步摘除分期前端拦截；`installment-create` / `qianji_create_installment` 已按方言实现（仅信用卡分期 TYPE_CREDIT，TYPE_LOAN 未实测未开放），注意单期计划创建即完结、不进分期列表，删除这类计划时返回 verified=false 并注明无法回拉核验；提前还款当前也只返回 verified=false，提示到 App 核查计划状态。周期记账见 `repeat-create`（仅支出/收入任务）。
 - **预算写入已提供（v0.11.0），账本创建仍未提供**：`/budget/submitv2` 已在会员账号实测（2026-12-04 测试账本内建/删分类预算成功）——其 changelist 是 (账本, 周期) 范围的**全量替换集**，`budget-set` / `budget-delete` 一律先拉全量集合、合并/剔除后整集提交并回拉核验其余行无损，绝不盲提局部集；服务端不接受 money=0 的行，删除请用 budget-delete。`/book/submit` 虽已在会员账号验证通过，本工具仍暂不提供账本创建（隐藏/显示、排序、成员列表、邀请码已提供）。
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
 - **分类排序已提供（v0.8.0，未发版）**：`/category/reorder3`，v 为数字嵌套数组 `[[顶层 id…], [父 1 的子 id…], …]`（第七轮实测确证），`qianji category-reorder` / `qianji_reorder_categories`。
 - **账单标签已提供（v0.8.0，未发版）**：新建账单可带标签（extra.tags = tagId 字符串数组）；改账按铁律——changelist 更新项顶层 `"tags"` 与 extra.tags 必须同时出现才落 extra；批量改账支持 `values.tags`（`[]` 清空）与 `values.flag`（位义 1=不计收支、2=不计预算，可叠加）。**单标签限制（普通用户口径，见「普通用户与会员权限边界」）**：普通用户一笔账单只能挂 1 个标签——传 2 个以上时服务端会丢弃整段 extra（改账还会清掉原有标签/flag），工具会在提交前直接拒绝多标签，不让这种提交落到服务端；会员可否多标签未验，会员账号下放行提交、保留回拉核验。
 - **信用卡资产创建已提供（v0.8.0）**：`qianji asset-add --credit` / `qianji_create_credit_asset`（type=2/stype=21，credit 描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库）。四个键的真实语义（2026-12-04 实际请求字段实证）：statedate=账单日；paydate=还款日字符串（纯数字=当月该日、带 `d` 后缀=次月该日，如 `"5d"`=次月 5 号）；statein=**出账日账单归属开关**（0=算当期、1=算上一期）——旧版误标为「免息期天数」，v0.9.1 已纠正并加 0/1 校验，钱迹的免息期是 App 按账单日/还款日现算的展示值、不落库；limit=额度。
 - **usercard 卡包写入已提供（v0.8.0，未发版）**：增删改排序全套（`qianji card-add/card-edit/card-delete/card-reorder`），卡包是银行卡/存折/债券/信用卡的卡号整理器（非资产）；服务端给卡号加空格分段、缺省补默认 bankicon。
-- **第三方账单导入写链路仅在 CLI 提供（v0.8.0；v0.9.0 补全）**：`qianji advanced import-file`（拿七牛凭证 → 上传 → submitfile → 确认落账）与 `qianji advanced import-delete-pack`。MCP 不暴露这组工具。CSV 支持官方 13 列表头（时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片）与旧 7 列简化表头，工具自动识别并在返回里标注格式；官方模板可用 `qianji advanced import-template` 获取。导入平台 `--pt`/`pt` 可传平台码或平台名（平台表由服务端下发，共 16 家，见接口文档 3.14）。逐列落账口径（2026-12-04 实测）：手续费落 `extra.transfee` 正值、优惠券落负值；账单标记 不计收支/不计预算/nc&nb → flag 1/2/3；标签列免费账号被服务端解析但落账丢弃（会员专属、不建标签）；账单图片列照常落账；导入不调整账户余额。本工具自有的 CSV 导入（`qianji import`）不受影响。
+- **第三方账单导入写链路仅在 CLI 提供（v0.8.0；v0.9.0 补全）**：`qianji advanced import-file`（拿七牛凭证 → HTTPS multipart 上传 → submitfile → 确认落账）与 `qianji advanced import-delete-pack`。上传文件名固定为 `import.csv`，原始文件名只提交给 `/import/submitfile`，不拼进 multipart。MCP 不暴露这组工具。CSV 支持官方 13 列表头（时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片）与旧 7 列简化表头，工具自动识别并在返回里标注格式；官方模板可用 `qianji advanced import-template` 获取。导入平台 `--pt`/`pt` 可传平台码或平台名（平台表由服务端下发，共 16 家，见接口文档 3.14）。逐列落账口径（2026-12-04 实测）：手续费落 `extra.transfee` 正值、优惠券落负值；账单标记 不计收支/不计预算/nc&nb → flag 1/2/3；标签列免费账号被服务端解析但落账丢弃（会员专属、不建标签）；账单图片列照常落账；导入不调整账户余额。本工具自有的 CSV 导入（`qianji import`）不受影响。
 - **⚠ 删导入包会连带删除该包全部已落账账单**：这是官方「已导入管理 → 删除」的语义（即撤销这次导入），不可恢复。删包前务必确认包 id；工具在 CLI 帮助、执行前警告与返回里均有标注。
 - **重复文件导入会被服务端判重拒绝**：同一份文件已确认落账后，服务端按文件**内容**判重（换文件名、重新上传再提交也一样），回 ec=8888 +「此文件已经导入过，请勿重复导入」；工具已把该组合翻译为 `IMPORT_REPEAT_FILE` 并给出指引，不再误报成「登录失败」（2026-12-04 实测坐实；客户端协议常量 ERROR_REPEAT_FILE=8001 未在实测中出现）。
 - **导入包内账单列表是已知限制**：`/import/packbills` 在官方 App 4.5.6 里是**零调用的死代码**（全仓交叉引用无调用方、签名停留在旧形态），生产服务端未注册该 action——工具的请求构造与 App 等价、并非调错。`qianji advanced import-pack-bills` 因此在客户端侧直接返回 UNSUPPORTED 已知限制错误，不再发请求；包内账单可用普通账单查询按账单顶层 `packid` 字段筛选查看（App 本身靠 submitfile 响应内嵌的 billList 展示包内账单）。
@@ -315,6 +315,7 @@ python3 -m unittest discover -s tests -v
 - 写/删除目标优先使用 ID。按名称解析时，如果命中多个账本、资产或分类，工具会拒绝执行并要求改用 ID。
 - 写入后工具会回拉核验，但网络中断或上游异常仍可能导致结果不确定；遇到“未确认”不要盲目重试，先查询实际状态。
 - CLI 危险命令默认要求交互确认；非交互环境请显式加 `--yes`。
+- `qianji export --file` 生成的账单 CSV 默认权限为 0600。
 
 ## 使用边界与免责声明
 

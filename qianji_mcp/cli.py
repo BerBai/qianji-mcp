@@ -20,6 +20,7 @@
 import argparse
 import getpass
 import json
+import os
 import sys
 
 from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
@@ -836,6 +837,10 @@ def cmd_export(client, args):
     if args.file:
         with open(args.file, "w", encoding="utf-8", newline="") as fh:
             fh.write(out["csv"])
+        try:
+            os.chmod(args.file, 0o600)
+        except OSError:
+            pass
         print(f"已导出 {out['count']} 笔账单到 {args.file}")
     else:
         print(out["csv"], end="")

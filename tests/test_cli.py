@@ -2,7 +2,10 @@
 """CLI 离线测试：用桩客户端，不连真实账号。"""
 import io
 import json
+import os
+import stat
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from unittest import mock
@@ -51,6 +54,10 @@ class StubClient:
         if bookid is None:
             return cats
         return [c for c in cats if str(c["bookid"]) in (str(bookid), "-1")]
+
+    def export_bills_csv(self, bookid="-1", date_from=None, date_to=None):
+        return {"csv": "date,type,money\n2026-11-01,支出,10.00\n",
+                "count": 1}
 
     def budget_list(self, bookid="-1", kind="month", year=None, month=None):
         return {"list": [{"money": "3000", "used": "150", "remaining": "2850"}],
@@ -180,6 +187,15 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("CONFIRM_REQUIRED", err)
+
+    def test_export_file_is_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bills.csv")
+            code, out, _ = run_cli(["export", "--month", "2026-11",
+                                    "--file", path])
+            self.assertEqual(code, 0)
+            self.assertIn("已导出", out)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_stats_all_books_default(self):
         code, out, _ = run_cli(["stats", "--month", "2026-11", "--json"])

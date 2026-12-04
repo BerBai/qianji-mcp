@@ -5,12 +5,15 @@
 import json
 import sys
 import os
+import stat
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from qianji_mcp.client import QianjiClient, QianjiError, signature, md5  # noqa: E402
 from qianji_mcp.client import membership_from_userinfo  # noqa: E402
+from qianji_mcp import session_store  # noqa: E402
 from qianji_mcp.stats import compute_stats  # noqa: E402
 
 
@@ -371,6 +374,16 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
         self.assertEqual(len(fake.calls), 3)
 
+    def test_asset_statend_is_write_path_and_not_retried(self):
+        fake = FakeTransport()
+        fake.add("/asset/statend", lambda h, b: envelope(None, ec=9002))
+        client = self._client(fake, min_interval=0, sleeper=lambda s: None,
+                              clock=lambda: 0.0)
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/asset/statend", {"did": "a1", "month": "202612"})
+        self.assertEqual(ctx.exception.code, "QIANJI_9002")
+        self.assertEqual(len(fake.calls), 1)
+
     def test_write_path_never_retries_on_9002(self):
         fake = FakeTransport()
         fake.add("/asset/submit", lambda h, b: envelope(None, ec=9002))
@@ -380,6 +393,17 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
             client.call("/asset/submit", {"v": "{}"})
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
         self.assertEqual(len(fake.calls), 1)
+
+
+class SessionStoreSecurityTest(unittest.TestCase):
+    def test_write_json_secures_directory_and_file(self):
+        with tempfile.TemporaryDirectory() as parent:
+            directory = os.path.join(parent, "cfg")
+            os.makedirs(directory, mode=0o755)
+            path = os.path.join(directory, "session.json")
+            session_store._write_json(path, {"uid": "u1"})
+            self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
 
 class NormalizeBillTest(unittest.TestCase):
