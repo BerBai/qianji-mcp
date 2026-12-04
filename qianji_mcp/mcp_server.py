@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 钱迹 MCP：纯 Python 标准库实现 MCP stdio（JSON-RPC），零第三方依赖。
-工具清单见本文件末尾的 TOOLS：包含查询工具与写工具，具体读写权限由
-QIANJI_MCP_READ_ONLY 控制。默认只读；显式设置 QIANJI_MCP_READ_ONLY=0
-才允许写操作。破坏性工具在写模式下还要求 confirm=true。
+工具清单见本文件末尾的 TOOLS。默认使用 core 工具集，只暴露常用记账工具；
+设置 QIANJI_MCP_TOOLSET=full 才暴露完整工具集。默认只读；显式设置
+QIANJI_MCP_READ_ONLY=0 才允许写操作。破坏性工具在写模式下还要求
+confirm=true。
 
 会话来自 session_store.py 管理的 session.json（0600）。未登录时工具返回明确
 错误，不会假装空数据。
@@ -31,6 +32,42 @@ _WRITE_ENABLED_VALUES = {"0", "false", "no", "off"}
 def _read_only_mode():
     value = os.environ.get("QIANJI_MCP_READ_ONLY")
     return str(value).strip().lower() not in _WRITE_ENABLED_VALUES
+
+
+def _toolset_mode():
+    value = os.environ.get("QIANJI_MCP_TOOLSET", "core")
+    return "full" if str(value).strip().lower() in {"full", "all"} else "core"
+
+
+def _tool_allowed(name):
+    if _toolset_mode() != "full" and name not in CORE_TOOLS:
+        return False
+    if _read_only_mode() and name not in READ_ONLY_TOOLS:
+        return False
+    return True
+
+
+CORE_TOOLS = {
+    "qianji_status",
+    "qianji_books",
+    "qianji_bills",
+    "qianji_categories",
+    "qianji_budget",
+    "qianji_stats",
+    "qianji_assets",
+    "qianji_tags",
+    "qianji_currencies",
+    "qianji_search_bills",
+    "qianji_find_duplicates",
+    "qianji_add_bill",
+    "qianji_add_bills",
+    "qianji_update_bill",
+    "qianji_delete_bill",
+    "qianji_transfer",
+    "qianji_repayment",
+    "qianji_create_refund",
+    "qianji_reimburse_bill",
+}
 
 
 READ_ONLY_TOOLS = {
@@ -2191,7 +2228,6 @@ def handle(request):
     if method == "ping":
         return {"jsonrpc": "2.0", "id": rid, "result": {}}
     if method == "tools/list":
-        read_only = _read_only_mode()
         return {
             "jsonrpc": "2.0",
             "id": rid,
@@ -2199,7 +2235,7 @@ def handle(request):
                 "tools": [
                     _listed_tool(t)
                     for t in TOOLS
-                    if not read_only or t["name"] in READ_ONLY_TOOLS
+                    if _tool_allowed(t["name"])
                 ]
             },
         }
@@ -2219,6 +2255,15 @@ def handle(request):
                 "jsonrpc": "2.0",
                 "id": rid,
                 "result": make_error("[PARAM] arguments 必须是对象"),
+            }
+        if _toolset_mode() != "full" and name not in CORE_TOOLS:
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": make_error(
+                    f"[TOOLSET] {name} 不在默认 core 工具集中；"
+                    "如确需使用，请设置 QIANJI_MCP_TOOLSET=full 后重启服务"
+                ),
             }
         if _read_only_mode() and name not in READ_ONLY_TOOLS:
             return {

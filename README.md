@@ -10,14 +10,16 @@
 ## 特性
 
 - **查询 + 常用写操作**：记账（含外币与批量导入）、改账、删账、退款、报销/取消报销、转账、信用卡还款、资产增删改、分类增删改（含子分类）、标签全套。多数写入后自动回拉核验；无法回拉的少数场景会明确返回 `verified=false` 或“未确认”。使用标签功能时工具会自动开启账号标签开关（tagon），无需手动开启。
-- **MCP 默认只读**：MCP 服务器默认只允许只读工具调用；只有设置 `QIANJI_MCP_READ_ONLY=0` 后才允许写。写模式下，删除、批量改账/删账、账号迁移、删包等危险工具还要求显式传入 `confirm=true`。
+- **MCP 默认 core + 只读**：MCP 默认只暴露 19 个核心记账工具，并且只允许只读调用；设置 `QIANJI_MCP_TOOLSET=full` 才暴露完整工具集，设置 `QIANJI_MCP_READ_ONLY=0` 才允许写。写模式下，删除、批量改账/删账、账号迁移、删包等危险工具还要求显式传入 `confirm=true`。
 - **零依赖**：只用 Python 3 标准库，系统自带 `python3` 即可运行，不需要 venv / pip install。
 - **金额无损**：ID 与金额全程按字符串 + Decimal 处理，不用 float。
 - **诚实报错**：上游返回未知结构时直接报错，绝不把异常说成「没有数据」；写入结果不明确时报「未确认」，绝不谎报成功。
 
 ## 工具一览
 
-> 下表包含读写工具。MCP 默认只读，写工具需设置 `QIANJI_MCP_READ_ONLY=0`；危险工具还需 `confirm=true`。
+> 下表是完整工具集参考。MCP 默认只暴露 core 子集且只读；完整工具集需 `QIANJI_MCP_TOOLSET=full`，写工具还需 `QIANJI_MCP_READ_ONLY=0`，危险工具还需 `confirm=true`。
+>
+> Core 工具：`status`、`books`、`bills`、`categories`、`budget`、`stats`、`assets`、`tags`、`currencies`、`search_bills`、`find_duplicates`、`add_bill`、`add_bills`、`update_bill`、`delete_bill`、`transfer`、`repayment`、`create_refund`、`reimburse_bill`。
 
 | 工具 | 作用 |
 |---|---|
@@ -146,12 +148,17 @@ Codex `~/.codex/config.toml`：
 ```toml
 [mcp_servers.qianji]
 command = "qianji-mcp"
+
+[mcp_servers.qianji.env]
+QIANJI_MCP_TOOLSET = "core"
+QIANJI_MCP_READ_ONLY = "1"
 ```
 
 会话过期时重跑 `qianji login` 再重启客户端会话即可。
 
 ### 4. MCP 安全默认值
 
+- **默认 core**：MCP 默认只暴露 19 个核心记账工具；需要完整工具集时设置 `QIANJI_MCP_TOOLSET=full`。
 - **默认只读**：MCP 服务器默认以只读模式运行。需要写操作时，在 MCP 客户端为该 server 设置 `QIANJI_MCP_READ_ONLY=0`（通常写入客户端的 `env` 配置）；未设置或其他值均为只读。
 - **危险操作确认**：写模式下，删除、批量改账/删账、账号迁移、删包等危险工具还要求 MCP 调用参数 `confirm=true`；未提供或为 `false` 时会被拒绝。CLI 危险命令需要 `--yes`，或在交互终端中确认。
 - **敏感字段**：银行卡号默认脱敏。CLI 的卡包查询使用 `--show-sensitive`，MCP 的卡包查询使用 `include_sensitive=true`，才会返回完整卡号。
@@ -159,7 +166,7 @@ command = "qianji-mcp"
 
 ## 命令行（CLI）
 
-终端里直接查（与 MCP 工具同一口径）：
+终端里直接查（与 MCP 工具同一口径）。高级/维护命令可用 `qianji advanced <command> ...` 访问，旧的平铺写法仍兼容：
 
 ```bash
 qianji status                                   # 登录态与账本
@@ -251,7 +258,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-218 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
+222 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
 
 ## 版本规范
 

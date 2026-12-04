@@ -282,6 +282,7 @@ class McpAccessControlTest(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {}, clear=False)
         self.env.start()
         os.environ.pop("QIANJI_MCP_READ_ONLY", None)
+        os.environ.pop("QIANJI_MCP_TOOLSET", None)
 
     def tearDown(self):
         self.env.stop()
@@ -299,24 +300,25 @@ class McpAccessControlTest(unittest.TestCase):
     def _error_text(response):
         return response["result"]["content"][0]["text"]
 
-    def test_default_is_read_only_and_hides_write_tools(self):
+    def test_default_is_core_read_only(self):
         response = mcp_server.handle({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = response["result"]["tools"]
         names = {tool["name"] for tool in tools}
-        self.assertEqual(names, mcp_server.READ_ONLY_TOOLS)
+        self.assertEqual(names, mcp_server.CORE_TOOLS & mcp_server.READ_ONLY_TOOLS)
         self.assertIn("qianji_bills", names)
         self.assertNotIn("qianji_add_bill", names)
+        self.assertNotIn("qianji_user_cards", names)
         for tool in tools:
             self.assertTrue(tool["annotations"]["readOnlyHint"])
             self.assertFalse(tool["annotations"]["destructiveHint"])
 
-    def test_write_tools_visible_when_explicitly_enabled(self):
+    def test_core_write_tools_visible_when_enabled(self):
         with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
             response = mcp_server.handle({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = {tool["name"]: tool for tool in response["result"]["tools"]}
-        self.assertEqual(len(tools), len(mcp_server.TOOLS))
+        self.assertEqual(set(tools), mcp_server.CORE_TOOLS)
         self.assertIn("qianji_add_bill", tools)
         self.assertFalse(tools["qianji_add_bill"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["qianji_add_bill"]["annotations"]["destructiveHint"])
@@ -325,6 +327,30 @@ class McpAccessControlTest(unittest.TestCase):
             "confirm",
             tools["qianji_delete_bill"]["inputSchema"]["properties"],
         )
+
+    def test_full_toolset_read_only(self):
+        with mock.patch.dict(os.environ, {"QIANJI_MCP_TOOLSET": "full"}):
+            response = mcp_server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        names = {tool["name"] for tool in response["result"]["tools"]}
+        self.assertEqual(names, mcp_server.READ_ONLY_TOOLS)
+
+    def test_full_toolset_write_visible(self):
+        with mock.patch.dict(os.environ, {
+                "QIANJI_MCP_TOOLSET": "full", "QIANJI_MCP_READ_ONLY": "0"}):
+            response = mcp_server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        names = {tool["name"] for tool in response["result"]["tools"]}
+        self.assertEqual(names, {tool["name"] for tool in mcp_server.TOOLS})
+
+    def test_non_core_tool_rejected_by_toolset(self):
+        with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
+            with mock.patch.object(
+                    mcp_server, "get_client",
+                    side_effect=AssertionError("toolset gate must run first")):
+                response = self._call("qianji_create_asset", {"name": "测试"})
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("[TOOLSET]", self._error_text(response))
 
     def test_write_tool_rejected_in_read_only_mode(self):
         with mock.patch.object(

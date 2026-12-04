@@ -31,6 +31,37 @@ from .session_store import (
 )
 from .stats import compute_stats, bill_date, TYPE_LABELS
 
+_ADVANCED_COMMANDS = frozenset({
+    "budget-set", "budget-delete", "loan-add", "loan-finish",
+    "asset-add", "asset-edit", "category-add", "category-edit",
+    "category-delete", "asset-delete", "batch-modify", "batch-delete",
+    "asset-hide", "asset-show", "tag-group-add", "tag-group-edit",
+    "tag-group-delete", "tag-add", "tag-edit", "tag-delete",
+    "tag-archive", "upgrade-reimbursement", "cancel-reimburse",
+    "category-add-multiple", "category-move", "category-level",
+    "category-delete-check", "category-icons", "asset-delete-check",
+    "asset-info", "asset-reorder", "asset-types", "banks",
+    "tag-reorder-group", "tag-reorder", "book-hide", "book-show",
+    "book-reorder", "book-members", "book-invite-code",
+    "book-info-by-code", "book-types", "saving-deposit",
+    "saving-cancel-deposit", "saving-delete", "saving-create",
+    "repeat-create", "repeat-toggle", "repeat-delete", "repeat-reset",
+    "installment-delete", "installment-prepay", "installment-create",
+    "cards", "card-add", "card-edit", "card-delete", "card-reorder",
+    "category-reorder", "import-file", "import-template",
+    "import-delete-pack", "asset-statend", "profile-update",
+    "import-platforms", "import-packs", "import-pack-bills",
+    "login-records", "profile",
+})
+
+
+def _advanced_help():
+    print("高级/维护命令：")
+    for name in sorted(_ADVANCED_COMMANDS):
+        print(f"  {name}")
+    print("\n用法：qianji advanced <command> [args]")
+
+
 _DANGEROUS_COMMANDS = frozenset({
     "delete", "batch-modify", "batch-delete", "budget-delete",
     "category-delete", "asset-delete", "tag-group-delete", "tag-delete",
@@ -1415,7 +1446,11 @@ def cmd_logout(_client, _args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="qianji", description="钱迹 CLI（与 MCP 同口径）")
+    p = argparse.ArgumentParser(
+        prog="qianji",
+        description="钱迹 CLI（与 MCP 同口径）",
+        epilog="高级/维护命令可用 qianji advanced <command> ... 访问；直接使用旧命令仍兼容。",
+    )
     p.add_argument("--yes", action="store_true", help="危险操作跳过交互确认")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -2034,6 +2069,15 @@ def build_parser():
 
 def main(argv=None, client_factory=get_client):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "advanced":
+        if len(raw_argv) == 1 or raw_argv[1] in ("-h", "--help"):
+            _advanced_help()
+            return 0
+        command = raw_argv[1]
+        if command not in _ADVANCED_COMMANDS:
+            print(f"[ADVANCED] 未知高级命令：{command}", file=sys.stderr)
+            return 2
+        raw_argv = raw_argv[1:]
     assume_yes = "--yes" in raw_argv
     if assume_yes:
         raw_argv = [arg for arg in raw_argv if arg != "--yes"]
