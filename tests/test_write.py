@@ -4,6 +4,7 @@ import json
 import sys
 import unittest
 import urllib.parse
+from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
 from qianji_mcp.client import QianjiClient, QianjiError  # noqa: E402
@@ -1286,7 +1287,8 @@ class PlanOpsTest(unittest.TestCase):
         client, server = server_client([])
         server.installments = [{"id": "in1", "name": "分期一"}]
         out = client.prepay_installment({"id": "in1", "money": "100"})
-        self.assertTrue(out["verified"])
+        self.assertFalse(out["verified"])
+        self.assertIn("尚未确证", out["note"])
         out = client.delete_installment("in1")
         self.assertTrue(out["deleted"])
 
@@ -1961,6 +1963,44 @@ class V080Test(unittest.TestCase):
         self.assertEqual(len(out["bill_ids"]), 2)
         deleted = client.import_delete_pack("p1")
         self.assertTrue(deleted["deleted"])
+
+
+class QiniuUploadSecurityTest(unittest.TestCase):
+    def test_upload_is_https_multipart_and_ignores_filename_injection(self):
+        captured = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return json.dumps({"key": "importfile/k1"}).encode("utf-8")
+
+        def fake_urlopen(request, timeout=None, context=None):
+            captured["url"] = request.full_url
+            captured["body"] = request.data
+            captured["timeout"] = timeout
+            return Response()
+
+        client = QianjiClient(session={
+            "uid": "", "utoken": "", "devid": "mac-0123456789abcdef"})
+        with mock.patch("qianji_mcp.client.urllib.request.urlopen",
+                        fake_urlopen):
+            out = client._qiniu_upload(
+                "upload-token", "importfile/k1", b"date,type,money\n",
+                filename="x;headers=@/etc/hosts")
+        self.assertEqual(out["key"], "importfile/k1")
+        self.assertEqual(captured["url"], "https://up-z2.qiniu.com")
+        self.assertEqual(captured["timeout"], 120)
+        body = captured["body"]
+        self.assertIn(b'filename="import.csv"', body)
+        self.assertNotIn(b"/etc/hosts", body)
+        self.assertNotIn(b"x;headers", body)
+        self.assertIn(b"upload-token", body)
+        self.assertIn(b"date,type,money", body)
 
 
 class ImportUpgradeTest(unittest.TestCase):

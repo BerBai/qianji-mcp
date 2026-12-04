@@ -12,6 +12,7 @@ session.json 只存 uid / utoken / devid，device.json 只存 devid，均为 060
 """
 import json
 import os
+import tempfile
 
 _LEGACY_DIR = os.path.join(os.path.expanduser("~"), "qianji-mcp")
 
@@ -45,15 +46,33 @@ def _read_json(path):
 
 
 def _write_json(path, data):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
     try:
-        os.write(fd, json.dumps(data, ensure_ascii=False).encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(
+        prefix=os.path.basename(path) + ".", dir=directory)
+    try:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False))
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_session(path=None):

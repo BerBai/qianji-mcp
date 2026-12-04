@@ -28,7 +28,9 @@ import os
 import re
 import ssl
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 BASE_URL = "https://api.qianjiapp.com"
 
@@ -392,7 +394,7 @@ def detect_import_csv_format(csv_text):
 # 写路径结果未知时绝不自动重提（防重复落账/重复建资产）。
 _READ_PATHS = frozenset({
     "/account/loginrecords2", "/asset/banklist", "/asset/deletecheck",
-    "/asset/info", "/asset/list", "/asset/listloan", "/asset/statend",
+    "/asset/info", "/asset/list", "/asset/listloan",
     "/asset/typelist", "/book/infobycode", "/book/list", "/book/members",
     "/book/typelist", "/budget/list", "/category/deletecheckv2",
     "/category/iconlist", "/category/listv2", "/client/init",
@@ -2886,14 +2888,21 @@ class QianjiClient:
                         "回拉核验删除结果"}
 
     def prepay_installment(self, payload):
-        """分期提前还款（/installment/prepay {v = JSON}）：v 的字段随 App 的
-        提前还款表单（HashMap）而定，本方法透传调用方给的 dict 并回拉计划确认
-        仍可查；字段口径未确证前不做更强的字段级断言。"""
+        """分期提前还款（/installment/prepay {v = JSON}）。
+
+        字段口径与回拉判据尚未完全确证；提交成功只代表上游接受了请求，
+        不做虚假核验，返回 verified=false 供调用方自行查看计划状态。
+        """
         if not isinstance(payload, dict) or not payload:
             raise QianjiError("PARAM", "提前还款需要 payload 对象")
         data = self.call("/installment/prepay", {
             "v": json.dumps(payload, ensure_ascii=False)})
-        return {"result": data, "verified": True}
+        return {
+            "result": data,
+            "verified": False,
+            "note": "上游已接受提前还款请求；字段口径与计划状态核验尚未确证，"
+                    "请到钱迹 App 查看分期计划/余额确认结果",
+        }
 
     # ---------- 只读调研：usercard / 第三方导入 / 账号 ----------
     def _list_user_cards_raw(self):
@@ -3149,33 +3158,61 @@ class QianjiClient:
         return {"token": data["v"], "expireAt": data.get("expireAt")}
 
     def _qiniu_upload(self, token, key, file_bytes, filename="import.csv"):
-        """把文件传到七牛 up-z2（http；第七轮实测：https 经 VM 代理曾超时/
-        重置，http 一次成功）。multipart 字段 token/key/file。
-        用 curl 子进程发送（本工具在受限出口下 curl 可通、直连常被拦）。"""
-        import subprocess
+        """把账单文件以 HTTPS multipart 上传到七牛 up-z2。
 
-        cmd = [
-            "curl", "-sS", "--max-time", "120",
-            "-F", f"token={token}",
-            "-F", f"key={key}",
-            "-F", f"file=@-;filename={filename};type=text/csv",
-            "http://up-z2.qiniu.com",
-        ]
-        proc = subprocess.run(cmd, input=file_bytes, capture_output=True,
-                              timeout=150)
-        out = proc.stdout.decode("utf-8", "replace")
-        if proc.returncode != 0:
+        multipart 里的上传文件名固定为 import.csv；原始 filename 只用于
+        后续 /import/submitfile，不拼进 HTTP 表单，避免文件名注入。
+        token/key 只放在请求体中，不进入进程参数或日志。
+        """
+        import secrets
+
+        boundary = "----qianji-" + secrets.token_hex(16)
+
+        def field(name, value):
+            return (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+
+        body = b"".join((
+            field("token", token),
+            field("key", key),
+            (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="file"; '
+                'filename="import.csv"\r\n'
+                "Content-Type: text/csv\r\n\r\n"
+            ).encode("utf-8"),
+            file_bytes,
+            b"\r\n",
+            f"--{boundary}--\r\n".encode("ascii"),
+        ))
+        request = urllib.request.Request(
+            "https://up-z2.qiniu.com",
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=120,
+                    context=ssl.create_default_context()) as response:
+                out = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
             raise QianjiError(
-                "IMPORT_UPLOAD",
-                f"七牛上传失败 rc={proc.returncode}: "
-                f"{proc.stderr.decode('utf-8', 'replace')[:200]}",
-            )
+                "IMPORT_UPLOAD", f"七牛上传失败 HTTP {e.code}")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise QianjiError(
+                "IMPORT_UPLOAD", f"七牛上传失败：{type(e).__name__}")
         try:
             result = json.loads(out)
         except Exception:
-            raise QianjiError("IMPORT_UPLOAD", f"七牛返回无法解析：{out[:200]}")
+            raise QianjiError("IMPORT_UPLOAD", "七牛返回无法解析")
         if result.get("key") != key:
-            raise QianjiError("IMPORT_UPLOAD", f"七牛返回的 key 与提交不一致：{out[:200]}")
+            raise QianjiError("IMPORT_UPLOAD", "七牛返回的 key 与提交不一致")
         return result
 
     def _pack_ids(self):
