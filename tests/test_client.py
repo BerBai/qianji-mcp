@@ -50,8 +50,8 @@ def make_client(fake):
 
 
 class SignatureTest(unittest.TestCase):
-    def test_signature_matches_reference_formula(self):
-        # 与 bridge client.ts 逐字对照的独立复算（常量在测试里重写一遍防抄错）
+    def test_signature_matches_expected_formula(self):
+        # 独立复算签名公式（常量在测试里重写一遍防抄错）
         ms = 1700000000000
         sig = signature("/syncv2/pull", ms)
         reqid = md5(

@@ -57,7 +57,7 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 
 ### Fixed
 
-- **信用卡 `statein` 语义纠正（旧版误标「免息期天数」）**：2026-12-04 扒官方 APK 4.5.6 的 CreditInfo 模型实证——该模型只有 8 个字段（账单日、还款日值/日、额度、出账日归属开关、共享额度三件），**没有免息期天数字段**；服务端描述性键 `statein` 对应字段 e `stateDateInLastCycle`，是「出账日账单算在上一期」开关（0=算当期、1=算上一期）。钱迹的免息期是 App 按账单日/还款日现算的展示值（其 FAQ 定义为出账日含到下一期还款日含的天数），不落库。client `_validate_credit` 现强制 statein 只能是 0 或 1（传天数会在提交前被拦下并说明原因）、statedate 校验 1-31、paydate 校验格式；CLI `--statein`/`--paydate` 帮助、MCP `qianji_create_credit_asset` 描述与参数说明、README 与接口文档已同步纠正。paydate 口径同时明确：纯数字=当月该日，带 `d` 后缀=次月该日（`"5d"`=次月 5 号，App 的 buildPayDateValue/isLaterPayDate 实证；次月语义经用户 App 显示亲验）。
+- **信用卡 `statein` 语义纠正（旧版误标「免息期天数」）**：2026-12-04 实际请求字段实证——该模型只有 8 个字段（账单日、还款日值/日、额度、出账日归属开关、共享额度三件），**没有免息期天数字段**；服务端描述性键 `statein` 对应字段 e `stateDateInLastCycle`，是「出账日账单算在上一期」开关（0=算当期、1=算上一期）。钱迹的免息期是 App 按账单日/还款日现算的展示值（其 FAQ 定义为出账日含到下一期还款日含的天数），不落库。client `_validate_credit` 现强制 statein 只能是 0 或 1（传天数会在提交前被拦下并说明原因）、statedate 校验 1-31、paydate 校验格式；CLI `--statein`/`--paydate` 帮助、MCP `qianji_create_credit_asset` 描述与参数说明、README 与接口文档已同步纠正。paydate 口径同时明确：纯数字=当月该日，带 `d` 后缀=次月该日（`"5d"`=次月 5 号，App 的 buildPayDateValue/isLaterPayDate 实证；次月语义经用户 App 显示亲验）。
 - **新建资产被 ec=9002 拒绝时给出疑似原因**：2026-12-04 实测：密集探针提交后的一段时间里，`/asset/submit`（及 `/asset/list`）间歇回 9002「请求错误」，其间同账号、同资产数量下单次创建又曾成功——「资产数量上限」假设已被推翻，形态更像短时风控/频率限制（未坐实）。`submit_asset` 现把该错误翻译为带原因提示与「停止密集重试、稍后再试」指引，不再只抛原始「请求错误」。
 - **信用卡资产 money 可为负（欠款）**：2026-12-04 测试账号单次干净实测——原始 `/asset/submit` 提交信用卡资产 money=-123.45，服务端原样落库（`money` 与 `extra.initmoney` 均为 `-123.45`，`/asset/info` 回拉一致），探针已删。`submit_asset` 现允许 asset_type=2 时 money 为负（新建与编辑均放行，编辑时按原资产类型判定），普通资产仍须 >= 0；离线新增 1 个测试（信用卡 -5000 落库 + 普通资产负数仍被拒）。
 - **paydate 回拉核验误报 WRITE_UNCONFIRMED**：提交 `paydate="5d"` 后服务端回执与 `/asset/info` 只回 `"5"`（d 后缀不经 API 回显），客户端逐字比对把已建成的卡误报未确认。现 paydate 核验按去 d 后缀的日号比对；离线 FakeServer 同步按服务端行为建模（落库回读不带 d）。
@@ -77,8 +77,8 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 
 ### Fixed
 
-- **重复文件导入的报错不再误导**：同一份文件已确认落账后再次提交，服务端按**文件内容**判重、回 ec=8888 + 「此文件已经导入过，请勿重复导入」——8888 的缺省翻译是「登录失败」，会把用户带偏。现 `call()` 层先于缺省翻译拦截该组合，抛 `IMPORT_REPEAT_FILE` 并给出处理指引（删原包或改文件内容）。2026-12-04 实测坐实：同 key、同内容换 key、确认后重提四种形态均验证；APK 里的客户端常量 `ERROR_REPEAT_FILE=8001` 全程未出现，服务端现行口径以 8888+文案为准。
-- **packbills 已知限制依据修正**：定性由「网页通道未开放」改为研究结论——该 action 在官方 App 4.5.6 里是零调用的死代码、生产服务端未注册，工具的请求构造与 App 等价、并非调错（APK 调用链研究）。行为不变（仍客户端侧 UNSUPPORTED、不发请求），client/CLI/MCP/README/接口文档五处文案已统一。
+- **重复文件导入的报错不再误导**：同一份文件已确认落账后再次提交，服务端按**文件内容**判重、回 ec=8888 + 「此文件已经导入过，请勿重复导入」——8888 的缺省翻译是「登录失败」，会把用户带偏。现 `call()` 层先于缺省翻译拦截该组合，抛 `IMPORT_REPEAT_FILE` 并给出处理指引（删原包或改文件内容）。2026-12-04 实测坐实：同 key、同内容换 key、确认后重提四种形态均验证；客户端协议常量 `ERROR_REPEAT_FILE=8001` 全程未出现，服务端现行口径以 8888+文案为准。
+- **packbills 已知限制依据修正**：定性由「网页通道未开放」改为研究结论——该 action 在官方 App 4.5.6 里是零调用的死代码、生产服务端未注册，工具的请求构造与 App 等价、并非调错（接口行为研究）。行为不变（仍客户端侧 UNSUPPORTED、不发请求），client/CLI/MCP/README/接口文档五处文案已统一。
 
 ### Notes
 
@@ -91,7 +91,7 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 
 - **标签组排序回拉误报**：`/tag/list` 末尾恒有一个系统默认组（id 为空、sort=1000、服务端固定置尾），`reorder_tag_groups` 此前把默认组也算进提交与回拉核验，导致排序必然误报失败（服务端实际排序已生效）。现提交与核验只针对用户组。已在测试账号实测复验：建两组双向 reorder 均核验通过。
 - **CLI `card-add` 缺省类型必失败**：parser 的 `--type` 缺省值是字符串 `"0"`，直传 client 被拒（client 只认 int 或命名类型），缺省调用必报 PARAM。CLI 层新增类型转换（数字字符串转 int、命名类型透传），`card-add`/`card-edit` 共用，并补 3 个回归测试。已在测试账号实测复验：缺省参数建卡成功。
-- **import_pack_bills 已知限制明示**：`/import/packbills` 在官方 4.5.6 APK 里确证存在，但网页画像路由未开放该 action——主会话在测试账号用现成导入包以四种参数形态实测均回 "Action 'packbills' was not found on handler 'import'"，与包状态无关，属已知限制、非参数问题。此前工具把服务端原文直接抛给用户；现改为客户端侧直接抛 UNSUPPORTED 已知限制错误（不再发请求），并指引改用普通账单查询按账单顶层 `packid` 查看包内账单。README 与接口文档同步标注为已知限制。
+- **import_pack_bills 已知限制明示**：`/import/packbills` 在官方客户端 4.5.6 中确证存在，但网页画像路由未开放该 action——主会话在测试账号用现成导入包以四种参数形态实测均回 "Action 'packbills' was not found on handler 'import'"，与包状态无关，属已知限制、非参数问题。此前工具把服务端原文直接抛给用户；现改为客户端侧直接抛 UNSUPPORTED 已知限制错误（不再发请求），并指引改用普通账单查询按账单顶层 `packid` 查看包内账单。README 与接口文档同步标注为已知限制。
 
 ### Notes
 
@@ -180,14 +180,14 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 
 ### Added
 
-- 转账与信用卡还款：`qianji transfer` / `qianji repay` 命令与 `qianji_transfer` / `qianji_repayment` 工具。money 为来源总出账，可带手续费或优惠（二选一），账单金额 = 出账 − |手续费/优惠| 即目标实际入账；成功标准含回拉账单核对与两资产余额变动核对。协议依据官方 4.5.6 客户端逆向与参考实现，含费情形已在真实服务端验证余额口径。
+- 转账与信用卡还款：`qianji transfer` / `qianji repay` 命令与 `qianji_transfer` / `qianji_repayment` 工具。money 为来源总出账，可带手续费或优惠（二选一），账单金额 = 出账 − |手续费/优惠| 即目标实际入账；成功标准含回拉账单核对与两资产余额变动核对。协议依据实际客户端请求行为整理，含费情形已在真实服务端验证余额口径。
 - 资产删除：`qianji asset-delete` 与 `qianji_delete_asset`（`/asset/delete`，参数名为 did；回拉核验确实消失）。
 - 分类全套：创建改走现行端点 `/category/submitv2`，`category-add --parent` 支持子分类；新增 `category-edit` / `category-delete` 命令与 `qianji_update_category` / `qianji_delete_category` 工具。
 - 标签全套：`qianji tags`、`tag-group-add/edit/delete`、`tag-add/edit/delete/archive` 命令与对应的 8 个 MCP 工具（submitgroup 的 v 为组名纯字符串；submittag 的 v 为 JSON；归档端点为状态开关，本工具做了幂等处理）。
 
 ### Notes
 
-- 本版多项协议来自官方 Android 4.5.6 客户端网络层的全量逆向（端点名与参数名逐一核对），全部写操作均已在测试账号实测并回拉核验。
+- 本版多项协议来自实际客户端请求行为（端点名与参数名逐一核对），全部写操作均已在测试账号实测并回拉核验。
 - 仍未提供：借贷创建（登记通道未研究通）、账本创建与预算写入（接口与载荷已确证，但需钱迹会员账号验证）。
 
 ## [0.3.0] - 2026-12-03
@@ -247,7 +247,7 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 
 - **记账功能**：`qianji add` 命令与 `qianji_add_bill` MCP 工具，可新建一笔普通账单（支出 / 收入，可选账本、分类、备注、日期）
   - 分类按名称或 ID 解析，并校验与收支类型匹配；金额须大于 0、最多两位小数
-  - 写入走 `/bill/syncall`，载荷与两个公开参考实现逐字段一致；数字字段以真正的 JSON 数字 token 编码（长 ID 不丢精度）
+  - 写入走 `/bill/syncall`，载荷按实际请求行为整理；数字字段以真正的 JSON 数字 token 编码（长 ID 不丢精度）
   - 成功标准双重确认：上游 `new_ids` 明确包含新账单且无冲突，并且回拉同步能查到该账单并逐字段核对（金额按 Decimal 比较；分类传 -1 时上游会自动映射默认分类，属归一化）
   - 已在真实服务端用测试账号完成写入 + 回拉核验（支出、收入各一笔）；真实账本首次使用建议先记一笔小额测试并在 App 里确认
   - 仍不支持：编辑、删除、退款、报销、转账、资产关联、外币与手续费

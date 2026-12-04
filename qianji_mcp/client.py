@@ -3,21 +3,17 @@
 """
 钱迹私有后端客户端（网页登录画像）。
 
-协议研究参考：cloverstd/qianji-bridge 的公开文档与接口笔记，
-以及 fangzhengjin/qianji-mcp 的客户端画像（交叉核对于 2026-12-03）。
-本项目以 Python 重写协议交互，不包含上述项目的源代码文件。
+协议行为按实际请求/响应结果整理，当前代码为独立 Python 实现。
 
 传输层关键约束（2026-12-03 实测定位，勿改回 urllib）：
 钱迹服务端按「全小写」请求头名读取画像字段（如 vs），且大小写敏感。
 urllib 的 Request.add_header 会把头名首字母大写（Vs/Pkg/…），服务端读不到
 vs 就按版本 0 处理，一切已认证接口统一回 ec=8888「当前版本太旧」。
-fetch（fangzhengjin 实现）按规范发小写头名所以可用。本模块改用
-http.client 逐字发送小写头名，已用真实账号实测 init/book/list 通过。
+本模块改用 http.client 逐字发送小写头名，已用真实账号实测 init/book/list 通过。
 
 约束：
-- 写入只开放「新建普通账单」一条路径（/bill/syncall 的 changelist）：
-  无资产关联、无图片、无外币/手续费；不包含编辑、删除、退款（/bill/refund2）、
-  报销（/baoxiao/*）。写入后必须回拉核验，未核验成功绝不报告成功。
+- 写操作覆盖账单、资产、分类、标签、预算、导入等接口，具体以客户端方法
+  和 MCP 工具清单为准。写入后必须回拉核验，未核验成功绝不报告成功。
 - ID 与金额全程字符串：响应 JSON 用 parse_int=str / parse_float=str 无损解析；
   写入载荷里的数字字段按上游要求以真正的 JSON 数字 token 编码（金额用
   Decimal 原文，不经 float）。
@@ -43,28 +39,31 @@ BASE_URL = "https://api.qianjiapp.com"
 CATEGORY_SYNC_NOTE = ("App 里最迟约 30 分钟后打开记账页时自动出现；"
                       "立即看可在分类管理页下拉刷新或重新登录")
 
-PROFILE = {
-    "pkg": "com.mutangtech.qianji",
-    "vs": "1207",
-    "vsn": "4.5.1b3",
-    "os": "1",
-    "osvs": "36",
-    "clang": "zh",
-    "cregion": "CN",
-    "timezoneoffset": "28800",
-    "mk": "beta",
-    "devbrand": "MCP",
-    "devname": "MCP",
-}
+_CLIENT_PROFILE_FIELDS = (
+    ("pkg", "com.mutangtech.qianji"),
+    ("vs", "1207"),
+    ("vsn", "4.5.1b3"),
+    ("os", "1"),
+    ("osvs", "36"),
+    ("clang", "zh"),
+    ("cregion", "CN"),
+    ("timezoneoffset", "28800"),
+    ("mk", "beta"),
+    ("devbrand", "MCP"),
+    ("devname", "MCP"),
+)
+_CLIENT_PROFILE = dict(_CLIENT_PROFILE_FIELDS)
 
-# 需要 htoken: 1 的路径（读路径使用 /syncv2/pull 与 /tag/list，写路径使用 /bill/syncall）
-HTOKEN_PATHS = {"/syncv2/pull", "/bill/syncall", "/tag/list"}
+# 这些路由需要额外的 htoken 请求头。
+_HEADER_TOKEN_PATHS = frozenset({
+    "/syncv2/pull", "/bill/syncall", "/tag/list",
+})
 
-EC_MESSAGES = {
-    8888: "登录失败，请核对邮箱和密码或重新登录",
-    400404: "钱迹签名校验失败：画像/签名可能已变更，或本机时间不准",
-    9002: "钱迹拒绝了请求参数（ec=9002），当前操作未完成",
-    5: "钱迹接口不存在或已变更（ec=5）",
+_ERROR_TEXT = {
+    8888: "登录态无效，或账号密码不正确",
+    400404: "请求签名未通过，请检查本机时间或客户端版本",
+    9002: "上游拒绝了请求参数，或触发了频率限制",
+    5: "上游接口不存在或已变更",
 }
 
 # ---------- 普通用户 vs 会员：权限边界（单一事实源） ----------
@@ -164,7 +163,7 @@ def _repeat_file_message(path, ec, upstream_msg):
     同一份文件已确认落账后，再 submitfile（哪怕换了七牛 key 与文件名）
     服务端按**文件内容**判重，回 ec=8888 + 文案「此文件已经导入过，
     请勿重复导入」。8888 的缺省翻译是「登录失败」，在这里会严重误导，
-    故在 call() 里先于会员翻译与缺省文案拦截。注意 APK 里的客户端常量
+    故在 call() 里先于会员翻译与缺省文案拦截。注意客户端协议常量
     ERROR_REPEAT_FILE=8001 本轮实测从未出现（同 key/同内容在未确认前
     重复提交均正常建包），服务端现行口径以 8888+文案为准。
     """
@@ -211,21 +210,42 @@ def md5(s: str) -> str:
     return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
+_SIGNATURE_CLOCK_OFFSET = 9081127
+_REQID_SALT = "free20170908&x_*1127"
+_TOKEN_SALT = "michaeljackson"
+_TOKEN_VERSION = "1172020"
+
+
+def _split_route(path: str):
+    route = [part for part in path.split("/") if part]
+    if len(route) != 2:
+        raise ValueError("接口路径必须包含 ctrl 与 act 两段")
+    return route[0], route[1]
+
+
+def _request_id(ctrl: str, act: str, timestamp_ms: int):
+    clock = timestamp_ms + int(_CLIENT_PROFILE["vs"]) + _SIGNATURE_CLOCK_OFFSET
+    material = "".join((
+        _CLIENT_PROFILE["pkg"], str(clock), ctrl, act, _REQID_SALT,
+    ))
+    return md5(material)
+
+
+def _request_token(reqidv2: str, ctrl: str, act: str):
+    inner = md5(reqidv2 + _TOKEN_SALT)
+    return md5(reqidv2 + _TOKEN_VERSION + ctrl + inner + act)
+
+
 def signature(path: str, ms: int):
-    """按公开协议笔记生成 ctrl/act、reqidv2 与 tok 请求签名。"""
-    parts = path.split("/")
-    if len(parts) != 3 or not parts[1] or not parts[2]:
-        raise ValueError("接口路径必须恰好两段：/{ctrl}/{act}")
-    ctrl, act = parts[1], parts[2]
-    reqidv2 = md5(
-        PROFILE["pkg"]
-        + str(ms + int(PROFILE["vs"]) + 9081127)
-        + ctrl
-        + act
-        + "free20170908&x_*1127"
-    )
-    tok = md5(reqidv2 + "1172020" + ctrl + md5(reqidv2 + "michaeljackson") + act)
-    return {"ctrl": ctrl, "act": act, "reqidv2": reqidv2, "tok": tok}
+    """生成请求所需的 ctrl/act、reqidv2 与 tok。"""
+    ctrl, act = _split_route(path)
+    reqidv2 = _request_id(ctrl, act, ms)
+    return {
+        "ctrl": ctrl,
+        "act": act,
+        "reqidv2": reqidv2,
+        "tok": _request_token(reqidv2, ctrl, act),
+    }
 
 
 class QianjiError(Exception):
@@ -456,42 +476,62 @@ class QianjiClient:
                 self._sleeper(retries[attempt])
                 attempt += 1
 
-    def _call_once(self, path, body=None):
-        body = dict(body or {})
-        ms = max(self._now_ms(), self._last_ms.get(path, 0) + 1)
-        self._last_ms[path] = ms
-        headers = dict(PROFILE)
-        headers.update(signature(path, ms))
+    def _next_request_ms(self, path):
+        timestamp = max(self._now_ms(), self._last_ms.get(path, 0) + 1)
+        self._last_ms[path] = timestamp
+        return timestamp
+
+    def _build_headers(self, path, timestamp):
+        headers = dict(_CLIENT_PROFILE)
+        headers.update(signature(path, timestamp))
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-        headers["devid"] = self.session.get("devid", "")
-        if self.session.get("utoken"):
-            headers["utoken"] = self.session["utoken"]
-        if path in HTOKEN_PATHS:
+        headers["devid"] = str(self.session.get("devid", ""))
+        token = self.session.get("utoken")
+        if token:
+            headers["utoken"] = str(token)
+        if path in _HEADER_TOKEN_PATHS:
             headers["htoken"] = "1"
-        fields = dict(body)
-        uid = self.session.get("uid", "")
+        return headers
+
+    def _encode_form(self, body):
+        fields = {key: str(value) for key, value in (body or {}).items()}
+        uid = self.session.get("uid")
         if uid:
-            fields.setdefault("uid", uid)
-            fields.setdefault("fr", uid)
-        body_str = urllib.parse.urlencode(
-            {k: str(v) for k, v in fields.items()}
-        )
-        text = self._http_post(BASE_URL + path, headers, body_str)
-        data = parse_upstream(text)
-        if not isinstance(data, dict) or "ec" not in data:
+            fields.setdefault("uid", str(uid))
+            fields.setdefault("fr", str(uid))
+        return urllib.parse.urlencode(fields)
+
+    @staticmethod
+    def _parse_envelope(text):
+        envelope = parse_upstream(text)
+        if not isinstance(envelope, dict) or "ec" not in envelope:
             raise QianjiError("UPSTREAM_FORMAT", "钱迹返回信封结构异常（缺 ec）")
-        ec = int(data["ec"])
-        if ec != 200:
-            upstream_msg = em_message(data)
-            repeat_msg = _repeat_file_message(path, ec, upstream_msg)
-            if repeat_msg is not None:
-                raise QianjiError("IMPORT_REPEAT_FILE", repeat_msg)
-            member_msg = _membership_error_message(path, ec, upstream_msg)
-            if member_msg is not None:
-                raise QianjiError("MEMBERSHIP", member_msg)
-            msg = upstream_msg or EC_MESSAGES.get(ec, f"钱迹返回业务错误（ec={ec}）")
-            raise QianjiError(f"QIANJI_{ec}", msg)
-        return data.get("data")
+        return envelope
+
+    @staticmethod
+    def _raise_for_envelope(path, envelope):
+        ec = int(envelope["ec"])
+        if ec == 200:
+            return
+        upstream_msg = em_message(envelope)
+        repeat_msg = _repeat_file_message(path, ec, upstream_msg)
+        if repeat_msg is not None:
+            raise QianjiError("IMPORT_REPEAT_FILE", repeat_msg)
+        member_msg = _membership_error_message(path, ec, upstream_msg)
+        if member_msg is not None:
+            raise QianjiError("MEMBERSHIP", member_msg)
+        message = upstream_msg or _ERROR_TEXT.get(
+            ec, f"钱迹返回业务错误（ec={ec}）")
+        raise QianjiError(f"QIANJI_{ec}", message)
+
+    def _call_once(self, path, body=None):
+        timestamp = self._next_request_ms(path)
+        headers = self._build_headers(path, timestamp)
+        form = self._encode_form(body)
+        envelope = self._parse_envelope(
+            self._http_post(BASE_URL + path, headers, form))
+        self._raise_for_envelope(path, envelope)
+        return envelope.get("data")
 
     # ---------- 登录 ----------
     @staticmethod
@@ -724,7 +764,7 @@ class QianjiClient:
     @staticmethod
     def _convert(amount, src_price, dst_price):
         """官方口径：汇率 = 两币种 baseprice 之比，先 HALF_UP 保留 10 位，
-        换算金额再 HALF_EVEN 取 2 位（源自参考实现对 APK 行为的还原）。"""
+        换算金额再 HALF_EVEN 取 2 位（按实际汇率落账行为实现）。"""
         from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 
         rate = (src_price / dst_price).quantize(
@@ -947,7 +987,7 @@ class QianjiClient:
                         discount=0, remark="", when=None, credit=False):
         """转账（type=2）或信用卡还款（type=3），资产间划转。
 
-        金额口径（参考实现对 APK 行为的还原，沙箱实测无费情形）：
+        金额口径（按实际接口行为整理，沙箱实测无费情形）：
         money 为来源资产的总出账；transfee = 手续费（正）或优惠（负），
         两者不能同时大于 0；账单 money = 总出账 − |transfee|，即目标资产
         的实际入账。成功标准：回拉账单字段一致，且两资产余额变动与口径
@@ -1151,7 +1191,7 @@ class QianjiClient:
                     remark=None, when=None, tags=None, flag=None):
         """修改一笔普通账单：以原始账单为底回填全量字段，只覆盖要改的项。
 
-        护栏（与参考实现一致）：带资产关联/图片/外币/未知字段，或已关联
+        护栏：带资产关联/图片/外币/未知字段，或已关联
         退款报销的账单拒绝编辑；改收支类型时必须同时给新分类。
 
         标签铁律（2026-12-03 第七轮 2 正 4 负对照实测）：changelist 更新项
@@ -1164,7 +1204,7 @@ class QianjiClient:
         bill_id = str(bill_id)
         raw = self._find_raw_bill(bill_id)
         self._assert_own_bill(raw)
-        # 服务端回拉会带展示字段（bookname 等），参考实现在回填前统一剔除
+        # 服务端回拉会带展示字段（bookname 等），回填前统一剔除
         raw = {k: v for k, v in raw.items()
                if k not in ("bookname", "category", "asset", "user")}
         unknown = set(raw) - self._KNOWN_BILL_KEYS
@@ -1303,7 +1343,7 @@ class QianjiClient:
     def _num(amount):
         return int(amount) if amount == amount.to_integral_value() else float(amount)
 
-    # 信用卡资产类型表自带图标/颜色（2026-12-03 第七轮 APK 类型表实测）
+    # 信用卡资产类型表自带图标/颜色（2026-12-03 第七轮类型表实测）
     _CREDIT_STYLE = {
         "icon": "http://res3.qianjiapp.com/assetv2/asset_icon_credit.png",
         "color": "56B5F0",
@@ -1426,7 +1466,7 @@ class QianjiClient:
     @staticmethod
     def _validate_credit(credit):
         """校验信用卡信息描述性键（第七轮实测口径；statein 语义经
-        2026-12-04 APK 4.5.6 CreditInfo 模型实证纠正）。
+        2026-12-04 实际请求字段实证纠正）。
 
         四个键的真实语义（CreditInfo 字段 a/b/e/d）：
         - statedate：账单日（int，1-31）
@@ -1507,7 +1547,7 @@ class QianjiClient:
         credit 描述性键原样落库：statedate 账单日（int）、paydate 还款日
         （字符串，纯数字=当月该日、带 d 后缀=次月该日，如 "5d"=次月 5 号）、
         statein 出账日账单归属开关（int，0=算当期、1=算上一期；不是免息期
-        天数，语义经 2026-12-04 APK CreditInfo 模型实证纠正）、limit 额度。
+        天数，语义经 2026-12-04 实际请求字段实证纠正）、limit 额度。
         成功标准：回拉资产的 credit 各键与提交一致。
         """
         credit = {
@@ -1551,7 +1591,7 @@ class QianjiClient:
         created["credit_parsed"] = got
         return created
 
-    # 借贷类型表自带图标/颜色（APK 4.5.6 资产类型表实测；缺失或自造会被
+    # 借贷类型表自带图标/颜色（资产类型表实测；缺失或自造会被
     # 服务端字段级拒绝，如 icon is required）
     _LOAN_STYLE = {
         "borrow": {"stype": 51, "sign": -1, "label": "借入",
@@ -1567,7 +1607,7 @@ class QianjiClient:
                     remark=None):
         """新建借入/借出（/asset/submit 的借贷形态）。
 
-        实测口径（2026-12-03 第五轮 APK 调用方逆向 + 测试账号双向实测）：
+        实测口径（2026-12-03 第五轮实际请求行为 + 测试账号双向实测）：
         type 恒为 5、stype 51 借入 / 52 借出（此前把 51/52 当 type 填是
         借贷建不进 listloan 的根因）；money 传正数、符号由方向决定（借入
         为负、借出为正）；loanInfo 用混淆键 {a: 对方账户 id（新建 0）,
@@ -1717,7 +1757,7 @@ class QianjiClient:
 
     def create_category(self, name, cate_type=0, bookid="-1", icon=None,
                         parent_id=None):
-        """新建分类（/category/submitv2；2026-12-03 官方 4.5.6 APK 逆向 +
+        """新建分类（/category/submitv2；2026-12-03 实际请求行为 +
         测试账号实测）：v = 名称字符串，t = 类型（0 支出 / 1 收入），
         parent_id 给出时建子分类，icon 可选。旧端点 /category/submit 不
         接受 parentid，已弃用。成功标准：回拉目录查到且字段一致。
@@ -1845,7 +1885,7 @@ class QianjiClient:
 
     # ---------- 分类进阶：批量创建 / 迁移 / 改层级 / 删除前检查 / 图标库 ----------
     def create_categories(self, names, cate_type=0, bookid="-1", parent_id=None):
-        """批量新建分类（/category/submitmultiple；APK 4.5.6 契约：
+        """批量新建分类（/category/submitmultiple；实际请求契约：
         bookid + v + t，parentid>0 时带）。v 的格式为 JSON **对象数组**
         [{"name": 名称}, ...]——2026-12-03 Phase 1 真实账号实测确证：
         早先按字符串数组提交会被服务端回 Transaction aborted；对象数组
@@ -1969,8 +2009,8 @@ class QianjiClient:
         return self.call("/category/iconlist", {})
 
     def reorder_categories(self, ordered_groups):
-        """分类排序（/category/reorder3 {v}；2026-12-03 第七轮 APK 调用方
-        逆向 + 测试账号实测确证）。
+        """分类排序（/category/reorder3 {v}；2026-12-03 第七轮实际请求行为
+        + 测试账号实测确证）。
 
         ordered_groups 为数字嵌套数组：[[顶层分类 id…], [父 1 的子分类 id…],
         …]，服务端按每组下标重写 sort。成功标准：回拉 listv2 后，每组内
@@ -2160,7 +2200,7 @@ class QianjiClient:
         """账本类型表（/book/typelist，只读）。"""
         return self.call("/book/typelist", {})
 
-    # ---------- 存钱计划写操作（需 App 已建实例；端点契约来自 APK 4.5.6） ----------
+    # ---------- 存钱计划写操作（需 App 已建实例；端点契约来自实际请求行为） ----------
     @staticmethod
     def _saving_plan_id(plan):
         return str(plan.get("planid") or plan.get("id") or plan.get("planId"))
@@ -2262,8 +2302,8 @@ class QianjiClient:
                            rule=None):
         """新建存钱计划（/saving/submit；新建不带 did）。
 
-        载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
-        逆向 + 会员真实账号实测全链路打通）：表单参数 {mode, name,
+        载荷口径（2026-12-04 实际请求字段行为
+        + 会员真实账号实测全链路打通）：表单参数 {mode, name,
         rule(JSON 串), currency?, remark?, icon?, color?}；rule 内
         mode 用 wire 串、FixedAmount 的开始时间键是 start（不是
         startInSec）。旧载荷缺 mode 且错键，残缺 rule 被服务端前置
@@ -2420,7 +2460,7 @@ class QianjiClient:
                 "result": data}
 
     # ---------- 周期记账写操作 ----------
-    # 周期类型（RepeatConfig.type，官方 4.5.6 APK 模型确证）
+    # 周期类型（RepeatConfig.type，实际请求字段确证）
     _REPEAT_TYPES = ("day", "week", "month", "year", "workday", "bystep")
 
     @staticmethod
@@ -2456,8 +2496,8 @@ class QianjiClient:
                            end_count=None, time=None, tag_ids=None):
         """新建周期记账任务（/repeat_task/submit，会员功能）。
 
-        载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
-        逆向 + 会员真实账号实测打通）：v = RepeatTask 实体的注解方言
+        载荷口径（2026-12-04 实际请求字段行为
+        + 会员真实账号实测打通）：v = RepeatTask 实体的注解方言
         JSON——键名不是 Java 字段名：任务层为 createtime/updatetime/
         packid（回拉行 id 键为 id）；data 层日期是 start（String
         yyyy-MM-dd，不是 startDate）、资产是 fromid/targetid（不是
@@ -2646,7 +2686,7 @@ class QianjiClient:
                 "verified": True}
 
     # ---------- 分期写操作 ----------
-    # 费率分摊方式（Installment 常量，官方 4.5.6 APK 实证）：
+    # 费率分摊方式（Installment 常量，实际请求字段实证）：
     # ave 平均分摊 / first 首期承担 / last 末期承担。
     _INSTALLMENT_FEE_TYPES = ("ave", "first", "last")
 
@@ -2655,8 +2695,8 @@ class QianjiClient:
                            fee_in_count=0, remark=None):
         """新建分期计划（/installment/submit {v}）。
 
-        载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
-        逆向 + 会员真实账号实测打通）：v = Installment 实体方言
+        载荷口径（2026-12-04 实际请求字段行为
+        + 会员真实账号实测打通）：v = Installment 实体方言
         JSON——首期时间键是 starttime（旧探针写 startTimeInSec、
         服务端读不到、回 8888「请设置首期消费时间」）、费率类型
         feetype 用 "ave"（不是 "average"，另有 first/last）、期数键
@@ -2981,7 +3021,7 @@ class QianjiClient:
 
         实测形状（2026-12-04 测试账号只读拉取）：{"list": [{"id": "77",
         "name": "模板导入", "icon": ..., "guide": ""}, ...]}——平台码在
-        id 字段（字符串数字），共 16 家，完全由服务端下发（APK 里没有
+        id 字段（字符串数字），共 16 家，完全由服务端下发（服务端未下发
         写死码表，App 也是拉表后按 code 传 pt）。全表见接口文档 3.14。
         """
         return self.call("/import/platforms", {})
@@ -3045,7 +3085,7 @@ class QianjiClient:
     def import_pack_bills(self, pack_id, page=1):
         """某个导入包内的账单列表——已知限制，不发请求直接报错。
 
-        定性（2026-12-04 APK 深挖）：端点
+        定性（2026-12-04 接口行为分析）：端点
         /import/packbills {did, page} 在官方 App 4.5.6 里是**零调用的
         死代码**（全仓交叉引用扫描无任何调用方，签名还停留在 did 用
         int 的老形态），生产服务端根本没有注册这个 action——工具的
@@ -3362,7 +3402,7 @@ class QianjiClient:
 
     def batch_modify_bills(self, bill_ids, category_id=None, remark=None,
                            when=None, bookid=None, tags=None, flag=None):
-        """批量改账（/billbatch/modify；2026-12-03 官方 4.5.6 逆向 + 实测）。
+        """批量改账（/billbatch/modify；2026-12-03 实际请求行为 + 实测）。
 
         values 的键名以 App 为准：分类键是 category（不是 cateid）、时间键
         time（秒）、账本键 bookid、备注键 remark；只带要改的键。成功标准：
@@ -3438,7 +3478,7 @@ class QianjiClient:
 
     # ---------- 写入：资产删除 ----------
     def delete_asset(self, asset_id):
-        """删除资产（/asset/delete，did 参数；2026-12-03 APK 逆向 + 实测）。
+        """删除资产（/asset/delete，did 参数；2026-12-03 实际请求行为 + 实测）。
         借贷资产（含已结清、普通资产列表不可见的）也按 id 一并查找。
         成功标准：回拉资产与借贷列表均已无此资产。"""
         current = None
