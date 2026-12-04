@@ -170,6 +170,25 @@ def membership_from_userinfo(user, now_ts=None):
     return dict(base, tier="member", basis="viptype 为会员类型且未见过期")
 
 
+def _repeat_file_message(path, ec, upstream_msg):
+    """重复文件导入翻译（2026-12-04 测试账号实测坐实）。
+
+    同一份文件已确认落账后，再 submitfile（哪怕换了七牛 key 与文件名）
+    服务端按**文件内容**判重，回 ec=8888 + 文案「此文件已经导入过，
+    请勿重复导入」。8888 的缺省翻译是「登录失败」，在这里会严重误导，
+    故在 call() 里先于会员翻译与缺省文案拦截。注意 APK 里的客户端常量
+    ERROR_REPEAT_FILE=8001 本轮实测从未出现（同 key/同内容在未确认前
+    重复提交均正常建包），服务端现行口径以 8888+文案为准。
+    """
+    if path == "/import/submitfile" and ec == 8888 and (
+            "已经导入过" in upstream_msg or "重复导入" in upstream_msg):
+        return ("该文件已经导入过，请勿重复导入：服务端按文件内容判重"
+                "（同一份文件已确认落账后，换文件名或重新上传再提交也会"
+                "被拒，ec=8888）。如需重新导入，请先删除原导入包（注意："
+                "删包会连带删除该包全部账单），或修改文件内容后再导")
+    return None
+
+
 def _membership_error_message(path, ec, upstream_msg):
     """服务端码翻译（兜底层）：把会员门槛的拒绝翻成明确提示。
 
@@ -287,6 +306,75 @@ def _raw_post(url, headers, body_str):
     return text
 
 
+# ---------- 官方导入模板（Qianji_MuBan_V10.csv） ----------
+# 官方模板是 res 静态文件（指南页 docs.qianjiapp.com/other/import_templete.html
+# 给出下载链），不是服务端端点。实拉确证（2026-12-04）：https 直拉可达，
+# 但 CDN 按 UA 拦截（缺省 UA 回 403），须带浏览器 UA。真实列序以官方
+# 文件为准：时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,
+# 手续费,优惠券,标签,账单图片（账单图片在最后一列）。
+IMPORT_TEMPLATE_URL = "https://res.qianjiapp.com/Qianji_MuBan_V10.csv"
+IMPORT_TEMPLATE_COLUMNS = [
+    "时间", "分类", "二级分类", "类型", "金额", "账户1", "账户2", "备注",
+    "账单标记", "手续费", "优惠券", "标签", "账单图片",
+]
+# 内置回退：官方模板原文（2026-12-04 实拉落档，表头 + 4 行官方示例，
+# 行尾统一为 \n、写文件时由调用方按 utf-8-sig 编码）。CDN 不可达时用它，
+# 保证用户永远能拿到与官方列定义一致的模板。
+OFFICIAL_IMPORT_TEMPLATE_CSV = (
+    "时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片\n"
+    "2022/7/12 21:20,三餐,午餐,支出,28.58,微信,,去肯德基吃汉堡（此行数据是示例，可以删除）,不计收支,,,种草,http://billimg.qianjiapp.com/202006300908267611e24759b6c1c8781361af861!webporigin\n"
+    "2022/7/8 22:15,工资,,收入,1000,,,7月份工资（此行数据是示例，可以删除）,,,,#老婆#旅行,\n"
+    "2022/7/8 10:10,,,转账,200,支付宝,招商银行卡,支付宝提现1000元到银行卡（此行数据是示例，可以删除）,,,,#冲动消费#拔草,\n"
+    "2022/7/8 22:15,零食,奶茶,支出,12.5,,,茶百道（此行数据是示例，可以删除）,不计收支&预算,,,,\n"
+)
+# 旧 7 列简化表头（v0.8.x 工具口径，服务端按表头名解析、至今兼容）。
+LEGACY_IMPORT_TEMPLATE_COLUMNS = ["日期", "类型", "金额", "分类", "子分类", "账户", "备注"]
+
+
+def _download_text(url, timeout=30):
+    """拉一个静态文本文件（curl 子进程 + 浏览器 UA）。
+
+    与 _qiniu_upload 同口径：本工具的运行环境里 curl 可通、Python
+    直连常被出口拦；且钱迹 CDN 按 UA 拦截（缺省 UA 回 403），必须
+    带浏览器 UA。失败抛异常，由 download_import_template 回退内置。
+    """
+    import subprocess
+
+    proc = subprocess.run(
+        ["curl", "-sS", "--fail", "--max-time", str(timeout),
+         "-A", ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0 Safari/537.36"),
+         url],
+        capture_output=True, timeout=timeout + 10)
+    if proc.returncode != 0:
+        raise QianjiError(
+            "IMPORT_TEMPLATE",
+            f"官方模板下载失败 rc={proc.returncode}: "
+            f"{proc.stderr.decode('utf-8', 'replace')[:200]}")
+    return proc.stdout.decode("utf-8-sig")
+
+
+def detect_import_csv_format(csv_text):
+    """按首行表头识别导入 CSV 的格式：official13 / legacy7 / unknown。
+
+    服务端按表头名解析，两种已知表头都是子集/全集关系；unknown 只做
+    标注、照常透传提交（服务端能认多少算多少），不在客户端拦。
+    """
+    first = ""
+    for line in str(csv_text or "").splitlines():
+        if line.strip():
+            first = line
+            break
+    first = first.lstrip("﻿")
+    cells = [c.strip() for c in first.split(",")]
+    if cells[:len(IMPORT_TEMPLATE_COLUMNS)] == IMPORT_TEMPLATE_COLUMNS:
+        return "official13"
+    if cells[:len(LEGACY_IMPORT_TEMPLATE_COLUMNS)] == LEGACY_IMPORT_TEMPLATE_COLUMNS:
+        return "legacy7"
+    return "unknown"
+
+
 class QianjiClient:
     def __init__(self, session=None, fetcher=None, now_ms=None):
         # session: {"uid": str, "utoken": str, "devid": str}
@@ -296,6 +384,7 @@ class QianjiClient:
         self._last_ms = {}
         self._tagon_on = False  # 标签开关已确认开启后缓存，避免反复拉 init
         self._membership = None  # 账号档位判定结果缓存（见 account_membership）
+        self._platform_rows = None  # 导入平台表缓存（见 _import_platform_rows）
 
     # ---------- 传输层 ----------
     def _http_post(self, url, headers, body_str):
@@ -330,6 +419,9 @@ class QianjiClient:
         ec = int(data["ec"])
         if ec != 200:
             upstream_msg = em_message(data)
+            repeat_msg = _repeat_file_message(path, ec, upstream_msg)
+            if repeat_msg is not None:
+                raise QianjiError("IMPORT_REPEAT_FILE", repeat_msg)
             member_msg = _membership_error_message(path, ec, upstream_msg)
             if member_msg is not None:
                 raise QianjiError("MEMBERSHIP", member_msg)
@@ -2141,8 +2233,66 @@ class QianjiClient:
         return {"ids": ids, "verified": True}
 
     def import_platforms(self):
-        """第三方账单导入平台表（/import/platforms，只读）。"""
+        """第三方账单导入平台表（/import/platforms，只读）。
+
+        实测形状（2026-12-04 测试账号只读拉取）：{"list": [{"id": "77",
+        "name": "模板导入", "icon": ..., "guide": ""}, ...]}——平台码在
+        id 字段（字符串数字），共 16 家，完全由服务端下发（APK 里没有
+        写死码表，App 也是拉表后按 code 传 pt）。全表见接口文档 3.14。
+        """
         return self.call("/import/platforms", {})
+
+    def import_platform_rows(self):
+        """导入平台表归一化只读出口：[{"code", "name", "icon", "guide"}]。"""
+        return self._import_platform_rows()
+
+    def _import_platform_rows(self):
+        """平台表归一化为 [{"code": "77", "name": "模板导入", ...}]（实例内缓存）。
+
+        服务端现行键是 id，个别旧形态用 pt/code，一并兼容。
+        """
+        if self._platform_rows is None:
+            data = self.import_platforms()
+            rows = data.get("list") if isinstance(data, dict) else data
+            out = []
+            for r in rows or []:
+                if not isinstance(r, dict):
+                    continue
+                code = r.get("id", r.get("pt", r.get("code")))
+                name = r.get("name")
+                if code is None or not name:
+                    continue
+                out.append({"code": str(code), "name": str(name),
+                            "icon": r.get("icon"), "guide": r.get("guide")})
+            self._platform_rows = out
+        return self._platform_rows
+
+    def resolve_import_platform(self, ref):
+        """把导入平台引用解析成数字 pt 码（int 返回）。
+
+        ref 可为：数字码（77 / "77"）、平台全名（"模板导入"）、或去掉
+        「账单」后缀的常用简称（"支付宝" → "支付宝账单"）——简称须唯一
+        命中，歧义或查无此平台抛 PARAM 并附全表供挑选。
+        """
+        if ref is None or str(ref).strip() == "":
+            raise QianjiError("PARAM", "导入平台不能为空")
+        s = str(ref).strip()
+        if s.isdigit():
+            # 数字码直接透传：服务端平台表是事实源、可能增删，客户端不
+            # 拿一份缓存表去否决数字码；码错了 submitfile 会拒绝。
+            return int(s)
+        rows = self._import_platform_rows()
+        for r in rows:
+            if r["name"] == s:
+                return int(r["code"])
+        hits = [r for r in rows
+                if r["name"].removesuffix("账单") == s or r["name"].startswith(s)]
+        if len(hits) == 1:
+            return int(hits[0]["code"])
+        raise QianjiError(
+            "PARAM",
+            f"平台「{s}」无法唯一解析；可用平台："
+            + "、".join(f"{r['name']}({r['code']})" for r in rows))
 
     def import_packs(self):
         """已上传的导入包列表（/import/packs，只读）。"""
@@ -2151,17 +2301,21 @@ class QianjiClient:
     def import_pack_bills(self, pack_id, page=1):
         """某个导入包内的账单列表——已知限制，不发请求直接报错。
 
-        端点 /import/packbills {did, page} 在官方 4.5.6 APK 里确证存在，
-        但网页画像路由未开放该 action：主会话在测试账号用现成导入包以
-        四种参数形态实测，均回 "Action 'packbills' was not found on
-        handler 'import'"，与包状态无关。故客户端侧直接抛 UNSUPPORTED，
-        不再把服务端原文抛给用户。包内账单可用普通账单查询按账单顶层
+        定性（2026-12-04 APK 深挖，RESEARCH-import-apk.md）：端点
+        /import/packbills {did, page} 在官方 App 4.5.6 里是**零调用的
+        死代码**（全仓交叉引用扫描无任何调用方，签名还停留在 did 用
+        int 的老形态），生产服务端根本没有注册这个 action——工具的
+        请求构造（URL/POST/uid+did+page/签名头）与 App 等价、并非调错。
+        App 自己也不用它：确认页的包内账单来自 submitfile 响应内嵌的
+        billList，落账后就是带顶层 packid 的普通账单。故客户端侧直接
+        抛 UNSUPPORTED，不发请求。包内账单可用普通账单查询按账单顶层
         packid 字段筛选查看（导入落账的账单均带 packid）。
         """
         raise QianjiError(
             "UNSUPPORTED",
-            "导入包内账单列表是已知限制：/import/packbills 未对网页通道开放"
-            "（服务端不路由该 action），无法经本工具读取；包内账单可用账单"
+            "导入包内账单列表是已知限制：/import/packbills 在官方 App 里"
+            "是零调用的死代码、生产服务端未注册该 action（工具的请求构造"
+            "与 App 等价，并非调错），无法经本工具读取；包内账单可用账单"
             "查询按 packid 查看（导入落账的账单顶层带 packid 字段）。")
 
     # ---------- 写入：第三方账单导入（第七轮全流程实测确证） ----------
@@ -2258,36 +2412,84 @@ class QianjiClient:
         return {"pack_id": str(pack_id), "confirmed": True,
                 "bill_ids": bill_ids, "verified": True}
 
+    # 删包危险性（官方指南语义）：删包 = 撤销这次导入，会连带删除该包
+    # 全部已落账账单，不可恢复。CLI/MCP 描述与返回都带这句警告。
+    DELETE_PACK_WARNING = ("警告：删除导入包会连带删除该包全部已落账账单"
+                           "（官方「已导入管理 → 删除」语义），不可恢复")
+
     def import_delete_pack(self, pack_id):
-        """删除导入包（/import/deletepack {did}）。"""
+        """删除导入包（/import/deletepack {did}）。
+
+        ⚠ 危险：删包会**连带删除该包全部已落账账单**（官方指南明文，
+        这就是钱迹的「撤销导入」），不可恢复。调用前请确认包 id 无误。
+        """
         self.call("/import/deletepack", {"did": str(pack_id)})
         packs = self.import_packs()
         rows = packs.get("list") if isinstance(packs, dict) else packs
         if isinstance(rows, list) and any(
                 str(r.get("id")) == str(pack_id) for r in rows):
             raise QianjiError("WRITE_UNCONFIRMED", "删包后回拉仍能查到该导入包")
-        return {"pack_id": str(pack_id), "deleted": True, "verified": True}
+        return {"pack_id": str(pack_id), "deleted": True, "verified": True,
+                "warning": self.DELETE_PACK_WARNING}
 
     def import_template_file(self, csv_text, bookid="-1", assetid="-1",
                              filename="import.csv", pt=77):
-        """模板导入全链路（pt=77，CSV 列序：日期,类型,金额,分类,子分类,
-        账户,备注）：拿 token → 七牛上传 → submitfile → 确认落账。
-        返回导入包与落账账单 ID；清理（删账单、删包）由调用方另行处理。"""
+        """模板导入全链路：拿 token → 七牛上传 → submitfile → 确认落账。
+
+        CSV 由服务端按表头名解析，两种表头都支持：
+        - 官方 13 列（Qianji_MuBan_V10.csv）：时间,分类,二级分类,类型,
+          金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片
+          ——双账户转账/还款、手续费、优惠券、账单标记只有这套表头
+          表达得了（标签与账单图片是会员相关，免费账号的服务端行为
+          见接口文档 3.14 的逐列实测表）；
+        - 旧 7 列简化表头（日期,类型,金额,分类,子分类,账户,备注）继续
+          兼容，老文件照常能导。
+        pt 可传平台码（77）或平台名（"模板导入"/"支付宝"），经
+        resolve_import_platform 解析。返回导入包与落账账单 ID，另带
+        format（识别出的表头格式）与解析后的 pt/platform。
+        清理（删账单、删包）由调用方另行处理。
+        """
         import secrets
 
         if not csv_text or not str(csv_text).strip():
             raise QianjiError("PARAM", "导入内容不能为空")
+        pt_code = self.resolve_import_platform(pt)
+        fmt = detect_import_csv_format(csv_text)
         token_info = self.import_upload_token()
         uid = str(self.session.get("uid") or "u")
         key = (f"importfile/{uid}_"
                f"{int(time.time())}{secrets.randbelow(1000)}.csv")
         self._qiniu_upload(token_info["token"], key,
                            str(csv_text).encode("utf-8"), filename)
-        pack = self.import_submit_file(key, pt, bookid, assetid, filename)
+        pack = self.import_submit_file(key, pt_code, bookid, assetid, filename)
         pack_id = str(pack.get("id"))
         confirmed = self.import_confirm_pack(pack_id, bookid=bookid)
+        platform_name = next(
+            (r["name"] for r in self._import_platform_rows()
+             if r["code"] == str(pt_code)), None)
         return {"pack": pack, "pack_id": pack_id,
-                "bill_ids": confirmed["bill_ids"], "verified": True}
+                "bill_ids": confirmed["bill_ids"], "verified": True,
+                "format": fmt, "pt": pt_code, "platform": platform_name}
+
+    def download_import_template(self):
+        """获取官方 13 列导入模板（Qianji_MuBan_V10.csv）。
+
+        优先直拉 res 静态文件（须带浏览器 UA，CDN 会拦缺省 UA）；
+        拉不到时回退内置的官方模板原文（2026-12-04 实拉落档），
+        列定义与官方一致。返回 {"csv_text", "source", "url",
+        "columns"}；csv_text 不含 BOM，写文件时请用 utf-8-sig 编码。
+        """
+        try:
+            text = _download_text(IMPORT_TEMPLATE_URL)
+            if detect_import_csv_format(text) != "official13":
+                raise QianjiError("UPSTREAM_FORMAT", "拉到的模板表头与官方 13 列不一致")
+            return {"csv_text": text, "source": "live",
+                    "url": IMPORT_TEMPLATE_URL,
+                    "columns": list(IMPORT_TEMPLATE_COLUMNS)}
+        except Exception:
+            return {"csv_text": OFFICIAL_IMPORT_TEMPLATE_CSV,
+                    "source": "builtin", "url": IMPORT_TEMPLATE_URL,
+                    "columns": list(IMPORT_TEMPLATE_COLUMNS)}
 
     # ---------- 写入小件：资产统计截止月 / 个人资料 ----------
     def set_asset_statend(self, asset_id, year_month):

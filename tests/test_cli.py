@@ -87,6 +87,20 @@ class StubClient:
                 "type": kwargs.get("card_type", 0),
                 "bank": kwargs.get("bank", ""), "verified": True}
 
+    DELETE_PACK_WARNING = "警告：删除导入包会连带删除该包全部已落账账单，不可恢复"
+
+    def download_import_template(self):
+        return {"csv_text": "时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片\n",
+                "source": "builtin",
+                "url": "https://res.qianjiapp.com/Qianji_MuBan_V10.csv",
+                "columns": ["时间", "分类", "二级分类", "类型", "金额", "账户1",
+                            "账户2", "备注", "账单标记", "手续费", "优惠券",
+                            "标签", "账单图片"]}
+
+    def import_delete_pack(self, pack_id):
+        return {"pack_id": str(pack_id), "deleted": True, "verified": True,
+                "warning": self.DELETE_PACK_WARNING}
+
 
 def run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
@@ -242,6 +256,37 @@ class SubcategoryListingTest(unittest.TestCase):
         payload = json.loads(out)
         item = next(b for b in payload["list"] if b["id"] == "9")
         self.assertEqual(item["category_name"], "早餐")
+
+
+class CliImportUpgradeTest(unittest.TestCase):
+    """v0.9.0：import-template / import-delete-pack 的 CLI 表面。"""
+
+    def test_import_template_to_file(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "tpl.csv")
+            code, out, _ = run_cli(["import-template", "--out", path])
+            self.assertEqual(code, 0)
+            self.assertIn("官方导入模板已保存到", out)
+            with open(path, encoding="utf-8-sig") as fh:
+                text = fh.read()
+            self.assertTrue(text.startswith("时间,分类,二级分类"))
+            self.assertIn("账单图片", text)
+
+    def test_import_template_stdout(self):
+        code, out, _ = run_cli(["import-template"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("时间,分类,二级分类"))
+
+    def test_import_delete_pack_warns(self):
+        code, out, err = run_cli(["import-delete-pack", "--id", "p9", "--json"])
+        self.assertEqual(code, 0)
+        # 执行前警告走 stderr，不污染 --json 的 stdout
+        self.assertIn("连带删除", err)
+        payload = json.loads(out)
+        self.assertTrue(payload["deleted"])
+        self.assertIn("连带删除", payload["warning"])
 
 
 if __name__ == "__main__":

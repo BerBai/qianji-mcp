@@ -71,8 +71,9 @@
 | `qianji_create_user_card` / `qianji_update_user_card` / `qianji_delete_user_card` / `qianji_reorder_user_cards` | **卡包卡片增删改与排序** |
 | `qianji_reorder_categories` | **分类排序**（数字嵌套数组，第一组为顶层分类） |
 | `qianji_create_credit_asset` | **新建信用卡资产**（账单日/还款日/免息期/额度） |
-| `qianji_import_platforms` / `qianji_import_packs` / `qianji_import_pack_bills` | 第三方账单导入平台表/导入包/包内账单（只读；其中包内账单为已知限制：`/import/packbills` 未对网页通道开放，工具直接返回 UNSUPPORTED，包内账单请用账单查询按 packid 查看） |
-| `qianji_import_file` / `qianji_import_delete_pack` | **第三方模板导入写链路 / 删除导入包** |
+| `qianji_import_platforms` / `qianji_import_packs` / `qianji_import_pack_bills` | 第三方账单导入平台表/导入包/包内账单（只读；平台表为服务端下发全表，pt 可按名解析；包内账单为已知限制：`/import/packbills` 在官方 App 里是零调用死代码、服务端未注册，工具直接返回 UNSUPPORTED，包内账单请用账单查询按 packid 查看） |
+| `qianji_import_file` / `qianji_import_delete_pack` | **第三方账单导入写链路（官方 13 列/旧 7 列 CSV 均可）/ 删除导入包（⚠ 连带删除该包全部账单）** |
+| `qianji_import_template` | 官方 13 列导入模板获取（只读；直拉官方静态文件，失败回退内置官方原文） |
 | `qianji_set_asset_statend` | **设置资产统计截止月**（仅隐藏资产可用） |
 | `qianji_update_user_profile` | **改个人资料**（改名/头像） |
 | `qianji_login_records` / `qianji_user_profile` | 登录记录 / 个人资料（只读） |
@@ -201,7 +202,10 @@ qianji saving-deposit --id <计划ID> --money 100 # 存钱计划存入（计划�
 qianji repeat-toggle --id <任务ID>              # 周期任务开关
 qianji installment-delete --id <分期ID>         # 删除分期计划
 qianji cards                                    # 用户卡片（只读）
-qianji import-platforms                         # 第三方导入平台（只读）
+qianji import-platforms                         # 第三方导入平台全表（只读，服务端下发）
+qianji import-template --out tpl.csv            # 获取官方 13 列导入模板（缺省打印到 stdout）
+qianji import-file --file tpl.csv --pt 模板导入  # 第三方导入（--pt 可传平台码或平台名）
+qianji import-delete-pack --id <包ID>           # ⚠ 删包会连带删除该包全部账单，不可恢复
 qianji login-records                            # 登录记录（只读）
 qianji profile                                  # 个人资料（只读）
 ```
@@ -226,7 +230,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-126 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱/周期/分期的计划级操作，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888/9002 会员翻译兜底）。
+144 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱/周期/分期的计划级操作，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888/9002 会员翻译兜底）。
 
 ## 版本规范
 
@@ -258,8 +262,10 @@ python3 -m unittest discover -s tests -v
 - **账单标签已提供（v0.8.0，未发版）**：新建账单可带标签（extra.tags = tagId 字符串数组）；改账按铁律——changelist 更新项顶层 `"tags"` 与 extra.tags 必须同时出现才落 extra；批量改账支持 `values.tags`（`[]` 清空）与 `values.flag`（位义 1=不计收支、2=不计预算，可叠加）。**单标签限制（普通用户口径，见「普通用户与会员权限边界」）**：普通用户一笔账单只能挂 1 个标签——传 2 个以上时服务端会丢弃整段 extra（改账还会清掉原有标签/flag），工具会在提交前直接拒绝多标签，不让这种提交落到服务端；会员可否多标签未验，会员账号下放行提交、保留回拉核验。
 - **信用卡资产创建已提供（v0.8.0，未发版）**：`qianji asset-add --credit` / `qianji_create_credit_asset`（type=2/stype=21，credit 描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库）。
 - **usercard 卡包写入已提供（v0.8.0，未发版）**：增删改排序全套（`qianji card-add/card-edit/card-delete/card-reorder`），卡包是银行卡/存折/债券/信用卡的卡号整理器（非资产）；服务端给卡号加空格分段、缺省补默认 bankicon。
-- **第三方账单导入写链路已提供（v0.8.0，未发版）**：`qianji import-file` / `qianji_import_file`（拿七牛凭证 → http 上传 → submitfile → 确认落账）与 `qianji_import_delete_pack`（删包）。本工具自有的 CSV 导入（`qianji import`）不受影响。
-- **导入包内账单列表是已知限制（v0.8.1 起明示）**：`/import/packbills` 在官方 4.5.6 APK 里确证存在，但网页画像路由未开放该 action——主会话在测试账号用现成导入包以四种参数形态实测均回 "Action 'packbills' was not found on handler 'import'"，与包状态无关，属服务端路由限制、非参数问题。`qianji import-pack-bills` / `qianji_import_pack_bills` 因此在客户端侧直接返回 UNSUPPORTED 已知限制错误，不再发请求；包内账单可用普通账单查询按账单顶层 `packid` 字段筛选查看。
+- **第三方账单导入写链路已提供（v0.8.0；v0.9.0 补全）**：`qianji import-file` / `qianji_import_file`（拿七牛凭证 → http 上传 → submitfile → 确认落账）与删包（`qianji import-delete_pack` / `qianji_import_delete_pack`）。CSV 支持官方 13 列表头（时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片）与旧 7 列简化表头，工具自动识别并在返回里标注格式；官方模板可用 `qianji import-template` 获取。导入平台 `--pt`/`pt` 可传平台码或平台名（平台表由服务端下发，共 16 家，见接口文档 3.14）。逐列落账口径（2026-12-04 实测）：手续费落 `extra.transfee` 正值、优惠券落负值；账单标记 不计收支/不计预算/nc&nb → flag 1/2/3；标签列免费账号被服务端解析但落账丢弃（会员专属、不建标签）；账单图片列照常落账；导入不调整账户余额。本工具自有的 CSV 导入（`qianji import`）不受影响。
+- **⚠ 删导入包会连带删除该包全部已落账账单**：这是官方「已导入管理 → 删除」的语义（即撤销这次导入），不可恢复。删包前务必确认包 id；工具在 CLI 帮助、执行前警告、MCP 描述与返回里均有标注。
+- **重复文件导入会被服务端判重拒绝**：同一份文件已确认落账后，服务端按文件**内容**判重（换文件名、重新上传再提交也一样），回 ec=8888 +「此文件已经导入过，请勿重复导入」；工具已把该组合翻译为 `IMPORT_REPEAT_FILE` 并给出指引，不再误报成「登录失败」（2026-12-04 实测坐实；APK 常量 ERROR_REPEAT_FILE=8001 未在实测中出现）。
+- **导入包内账单列表是已知限制**：`/import/packbills` 在官方 App 4.5.6 里是**零调用的死代码**（全仓交叉引用无调用方、签名停留在旧形态），生产服务端未注册该 action——工具的请求构造与 App 等价、并非调错（深挖见 RESEARCH-import-apk.md）。`qianji import-pack-bills` / `qianji_import_pack_bills` 因此在客户端侧直接返回 UNSUPPORTED 已知限制错误，不再发请求；包内账单可用普通账单查询按账单顶层 `packid` 字段筛选查看（App 本身靠 submitfile 响应内嵌的 billList 展示包内账单）。
 - **资产统计截止月与改资料已提供（v0.8.0，未发版）**：`qianji asset-statend`（仅隐藏资产可用）与 `qianji profile-update`（改名/头像）。
 - **共享账本的加入/复制/退出/删除暂不提供**：端点已确证（`/book/addbycode`、`/book/copy`、`/book/quit`、`/book/delete`），但退出与删除不可逆、复制可能受会员限制，本轮只做了邀请码生成与按码查看、成员列表等低风险项。
 - **账号类只剩改密码未提供**：登录记录、个人资料可查，改资料（`/user/update`）已提供；改密码走验证码流程（`/account/setpwd` 需短信/邮箱验证码），暂不提供。

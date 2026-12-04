@@ -1029,7 +1029,34 @@ def cmd_import_file(client, args):
         filename=args.file.rsplit("/", 1)[-1], pt=args.pt,
     )
     human = (f"已导入并核验落账：导入包 {out['pack_id']}｜"
+             f"平台 {out.get('platform') or out.get('pt')}｜表头格式 {out.get('format')}｜"
              f"落账 {len(out['bill_ids'])} 笔｜账单 ID {','.join(out['bill_ids'])}")
+    emit(args, out, human)
+    return 0
+
+
+def cmd_import_template(client, args):
+    out = client.download_import_template()
+    if args.out:
+        with open(args.out, "w", encoding="utf-8-sig", newline="") as fh:
+            fh.write(out["csv_text"].replace("\r\n", "\n"))
+        human = (f"官方导入模板已保存到 {args.out}"
+                 f"（来源：{'官方直拉' if out['source'] == 'live' else '内置官方原文'}，"
+                 f"13 列：{','.join(out['columns'])}）")
+        emit(args, {**out, "saved_to": args.out}, human)
+    elif getattr(args, "json", False):
+        emit(args, out, out["csv_text"])
+    else:
+        print(out["csv_text"])
+    return 0
+
+
+def cmd_import_delete_pack(client, args):
+    # 删包不可逆且连带删账单：执行前先把警告打到 stderr（--json 时也不污染 stdout）
+    print(f"⚠ {client.DELETE_PACK_WARNING}", file=sys.stderr)
+    out = client.import_delete_pack(args.id)
+    human = (f"已删除导入包并核验通过：{out['pack_id']}｜"
+             f"⚠ {out['warning']}")
     emit(args, out, human)
     return 0
 
@@ -1049,7 +1076,10 @@ def cmd_profile_update(client, args):
 
 def cmd_import_platforms(client, args):
     out = client.import_platforms()
-    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    rows = client.import_platform_rows()
+    human = "导入平台（服务端下发全表，pt 传码或名均可）：\n" + "\n".join(
+        f"  {r['code']:>4}  {r['name']}" for r in rows)
+    emit(args, out, human)
     return 0
 
 
@@ -1642,13 +1672,23 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_category_reorder)
 
-    sp = sub.add_parser("import-file", help="第三方模板导入写链路（pt=77 CSV：日期,类型,金额,分类,子分类,账户,备注）")
+    sp = sub.add_parser("import-file", help="第三方账单导入写链路（CSV：官方 13 列模板或旧 7 列简化表头均可，服务端按表头名解析）")
     sp.add_argument("--file", required=True, help="CSV 文件路径")
     sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
     sp.add_argument("--asset", help="账户资产名或 ID（缺省 -1）")
-    sp.add_argument("--pt", type=int, default=77, help="导入模板类型（缺省 77）")
+    sp.add_argument("--pt", default="77", help="导入平台：平台码或平台名（如 77 / 模板导入 / 支付宝），缺省 77=模板导入")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_import_file)
+
+    sp = sub.add_parser("import-template", help="获取官方 13 列导入模板 Qianji_MuBan_V10.csv（直拉官方静态文件，失败回退内置官方原文）")
+    sp.add_argument("--out", help="保存到文件路径；缺省直接打印模板内容到 stdout")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_import_template)
+
+    sp = sub.add_parser("import-delete-pack", help="删除导入包（⚠ 危险：会连带删除该包全部已落账账单，不可恢复）")
+    sp.add_argument("--id", required=True, help="导入包 ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_import_delete_pack)
 
     sp = sub.add_parser("asset-statend", help="设置资产统计截止月（仅隐藏资产可用，YYYYMM）")
     sp.add_argument("--id", required=True, help="资产名称或 ID")
@@ -1670,7 +1710,7 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_import_packs)
 
-    sp = sub.add_parser("import-pack-bills", help="导入包内账单列表（已知限制：网页通道未开放该接口，调用直接报错；包内账单请按 packid 查账单）")
+    sp = sub.add_parser("import-pack-bills", help="导入包内账单列表（已知限制：该 action 在官方 App 里是零调用死代码、服务端未注册，调用直接报错；包内账单请按 packid 查账单）")
     sp.add_argument("--id", required=True, help="导入包 ID")
     sp.add_argument("--page", type=int, default=1)
     sp.add_argument("--json", action="store_true")

@@ -405,6 +405,11 @@ class FakeServer:
         if path == "/common/uploadtoken":
             return json.dumps({"ec": 200, "data": {"v": "fake-qiniu-token", "expireAt": 9999999999}})
         if path == "/import/submitfile":
+            self.last_submitfile_form = form
+            if getattr(self, "submitfile_repeat", False):
+                # 实测（2026-12-04）：已确认落账的文件按内容判重，回
+                # ec=8888 + 文案，而不是 APK 常量里的 8001
+                return json.dumps({"ec": 8888, "em": "此文件已经导入过，请勿重复导入"})
             pack = {"id": "p1", "count": 2, "billlist": []}
             self.import_packs.append(pack)
             if getattr(self, "submitfile_silent", False):
@@ -438,8 +443,12 @@ class FakeServer:
                 self.user_name = changes["name"]
             return json.dumps({"ec": 200, "data": {}})
         if path == "/import/platforms":
+            # 实测真实形状（2026-12-04）：码在 id 字段、name 为全名
             return json.dumps({"ec": 200, "data": {"list": [
-                {"name": "支付宝", "pt": "1"}]}})
+                {"id": "77", "name": "模板导入", "icon": "", "guide": ""},
+                {"id": "66", "name": "支付宝账单", "icon": "", "guide": ""},
+                {"id": "102", "name": "微信账单", "icon": "", "guide": ""},
+                {"id": "1", "name": "钱迹", "icon": "", "guide": ""}]}})
         if path == "/import/packs":
             return json.dumps({"ec": 200, "data": {"list": [dict(p) for p in self.import_packs]}})
         if path == "/import/packbills":
@@ -1067,6 +1076,9 @@ class ReadonlyResearchTest(unittest.TestCase):
             client.import_pack_bills("1")
         self.assertEqual(ctx.exception.code, "UNSUPPORTED")
         self.assertIn("已知限制", str(ctx.exception))
+        # 依据口径（2026-12-04 APK 深挖）：官方 App 零调用的死代码、服务端未注册
+        self.assertIn("死代码", str(ctx.exception))
+        self.assertIn("未注册", str(ctx.exception))
         self.assertNotIn("/import/packbills", server.calls)
         self.assertEqual(len(server.calls), calls_before)
         self.assertEqual(client.login_records()["list"], [])
@@ -1257,6 +1269,96 @@ class V080Test(unittest.TestCase):
         self.assertEqual(len(out["bill_ids"]), 2)
         deleted = client.import_delete_pack("p1")
         self.assertTrue(deleted["deleted"])
+
+
+class ImportUpgradeTest(unittest.TestCase):
+    """v0.9.0：导入补全——平台名解析 / 13 列识别 / 重复文件翻译 / 删包警告 / 模板获取。"""
+
+    OFFICIAL13 = ("时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片\n"
+                  "2026/12/3 10:00,三餐,午餐,支出,1.01,现金,,导入升级探针,不计收支,,,,\n")
+    LEGACY7 = ("日期,类型,金额,分类,子分类,账户,备注\n"
+               "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入探针\n")
+
+    def _client(self):
+        client, server = server_client([])
+        client._qiniu_upload = lambda token, key, data, filename="import.csv": {"key": key}
+        return client, server
+
+    def test_resolve_platform_code_passthrough(self):
+        client, _ = self._client()
+        self.assertEqual(client.resolve_import_platform(77), 77)
+        self.assertEqual(client.resolve_import_platform("102"), 102)
+
+    def test_resolve_platform_by_name(self):
+        client, _ = self._client()
+        self.assertEqual(client.resolve_import_platform("模板导入"), 77)
+        self.assertEqual(client.resolve_import_platform("支付宝账单"), 66)
+        # 简称：去掉「账单」后缀唯一命中
+        self.assertEqual(client.resolve_import_platform("支付宝"), 66)
+        self.assertEqual(client.resolve_import_platform("微信"), 102)
+
+    def test_resolve_platform_unknown(self):
+        client, _ = self._client()
+        with self.assertRaises(QianjiError) as ctx:
+            client.resolve_import_platform("不存在的平台")
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertIn("模板导入", str(ctx.exception))  # 附全表供挑选
+        with self.assertRaises(QianjiError):
+            client.resolve_import_platform("")
+
+    def test_import_file_with_platform_name(self):
+        client, server = self._client()
+        out = client.import_template_file(self.LEGACY7, pt="模板导入")
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.last_submitfile_form["pt"], ["77"])
+        self.assertEqual(out["pt"], 77)
+        self.assertEqual(out["platform"], "模板导入")
+        self.assertEqual(out["format"], "legacy7")
+
+    def test_import_file_official13_format_detected(self):
+        client, _ = self._client()
+        out = client.import_template_file(self.OFFICIAL13)
+        self.assertEqual(out["format"], "official13")
+        self.assertEqual(out["pt"], 77)
+
+    def test_import_repeat_file_translation(self):
+        client, server = self._client()
+        server.submitfile_repeat = True
+        with self.assertRaises(QianjiError) as ctx:
+            client.import_submit_file("importfile/k.csv", 77, "-1", "-1", "x.csv")
+        self.assertEqual(ctx.exception.code, "IMPORT_REPEAT_FILE")
+        self.assertIn("重复导入", str(ctx.exception))
+        self.assertIn("连带删除", str(ctx.exception))  # 指引里带删包警告
+
+    def test_delete_pack_carries_warning(self):
+        client, _ = self._client()
+        client.import_template_file(self.LEGACY7)
+        out = client.import_delete_pack("p1")
+        self.assertTrue(out["deleted"])
+        self.assertIn("连带删除", out["warning"])
+        self.assertIn("不可恢复", out["warning"])
+
+    def test_download_template_live_and_builtin(self):
+        import qianji_mcp.client as client_mod
+        client, _ = self._client()
+        orig = client_mod._download_text
+        try:
+            client_mod._download_text = lambda url, timeout=30: client_mod.OFFICIAL_IMPORT_TEMPLATE_CSV
+            out = client.download_import_template()
+            self.assertEqual(out["source"], "live")
+            self.assertEqual(out["csv_text"], client_mod.OFFICIAL_IMPORT_TEMPLATE_CSV)
+            self.assertEqual(out["columns"][0], "时间")
+            self.assertEqual(out["columns"][-1], "账单图片")
+
+            def boom(url, timeout=30):
+                raise OSError("CDN 不可达")
+            client_mod._download_text = boom
+            out = client.download_import_template()
+            self.assertEqual(out["source"], "builtin")
+            self.assertEqual(
+                client_mod.detect_import_csv_format(out["csv_text"]), "official13")
+        finally:
+            client_mod._download_text = orig
 
 
 class TagOnTest(unittest.TestCase):

@@ -761,7 +761,11 @@ def tool_import_file(args):
     return client.import_template_file(
         str(csv_text), bookid=bookid, assetid=assetid,
         filename=str(args.get("filename") or "import.csv"),
-        pt=int(args.get("pt", 77)))
+        pt=args.get("pt", 77))
+
+
+def tool_import_template(args):
+    return get_client().download_import_template()
 
 
 def tool_import_delete_pack(args):
@@ -1706,7 +1710,7 @@ TOOLS = [
     },
     {
         "name": "qianji_import_file",
-        "description": "第三方模板导入写链路（写入）。csv_text 为模板 CSV 全文（列序：日期,类型,金额,分类,子分类,账户,备注；pt 缺省 77）；book/asset 可填名称或 ID。流程：拿七牛凭证 → 上传 → 提交 → 确认落账，返回导入包与落账账单 ID",
+        "description": "第三方账单导入写链路（写入）。csv_text 为 CSV 全文，服务端按表头名解析：官方 13 列模板（时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片）或旧 7 列简化表头（日期,类型,金额,分类,子分类,账户,备注）均可；pt 可传平台码（缺省 77）或平台名（如 模板导入/支付宝）；book/asset 可填名称或 ID。流程：拿七牛凭证 → 上传 → 提交 → 确认落账，返回导入包、落账账单 ID、识别出的表头格式与平台。注意：同一份文件已确认落账后按内容判重、重复提交会被服务端拒绝",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1714,15 +1718,21 @@ TOOLS = [
                 "book": {"type": "string"},
                 "asset": {"type": "string"},
                 "filename": {"type": "string"},
-                "pt": {"type": "integer"},
+                "pt": {"type": ["integer", "string"]},
             },
             "required": ["csv_text"],
         },
         "handler": tool_import_file,
     },
     {
+        "name": "qianji_import_template",
+        "description": "获取官方 13 列导入模板 Qianji_MuBan_V10.csv（只读）：优先直拉官方静态文件、失败回退内置官方原文；返回 csv_text（不含 BOM）与来源 source（live/builtin）",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": tool_import_template,
+    },
+    {
         "name": "qianji_import_delete_pack",
-        "description": "删除第三方账单导入包（写入）。id 为导入包 ID；删除后回拉确认不存在",
+        "description": "删除第三方账单导入包（写入）。⚠ 危险：删包会连带删除该包全部已落账账单（官方「已导入管理 → 删除」语义），不可恢复。id 为导入包 ID；删除后回拉确认不存在",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string"}},
@@ -1751,7 +1761,7 @@ TOOLS = [
     },
     {
         "name": "qianji_import_platforms",
-        "description": "第三方账单导入平台表（只读，如支付宝/微信）",
+        "description": "第三方账单导入平台表（只读）：服务端下发的全表（id=平台码、name=平台名，共 16 家）；qianji_import_file 的 pt 可直接传平台名解析",
         "inputSchema": {"type": "object", "properties": {}},
         "handler": tool_import_platforms,
     },
@@ -1763,7 +1773,7 @@ TOOLS = [
     },
     {
         "name": "qianji_import_pack_bills",
-        "description": "某个导入包内的账单列表——已知限制：/import/packbills 未对网页通道开放，调用直接返回 UNSUPPORTED 错误；包内账单请用账单查询按 packid 查看",
+        "description": "某个导入包内的账单列表——已知限制：/import/packbills 在官方 App 里是零调用的死代码、生产服务端未注册该 action，调用直接返回 UNSUPPORTED 错误；包内账单请用账单查询按 packid 查看",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string"}, "page": {"type": "integer"}},
