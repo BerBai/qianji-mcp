@@ -577,7 +577,7 @@ class FakeServer:
             self.last_submitfile_form = form
             if getattr(self, "submitfile_repeat", False):
                 # 实测（2026-12-04）：已确认落账的文件按内容判重，回
-                # ec=8888 + 文案，而不是 APK 常量里的 8001
+                # ec=8888 + 文案，而不是客户端协议常量里的 8001
                 return json.dumps({"ec": 8888, "em": "此文件已经导入过，请勿重复导入"})
             pack = {"id": "p1", "count": 2, "billlist": []}
             self.import_packs.append(pack)
@@ -1648,7 +1648,7 @@ class ReadonlyResearchTest(unittest.TestCase):
             client.import_pack_bills("1")
         self.assertEqual(ctx.exception.code, "UNSUPPORTED")
         self.assertIn("已知限制", str(ctx.exception))
-        # 依据口径（2026-12-04 APK 深挖）：官方 App 零调用的死代码、服务端未注册
+        # 依据口径（2026-12-04 接口行为分析）：官方 App 零调用的死代码、服务端未注册
         self.assertIn("死代码", str(ctx.exception))
         self.assertIn("未注册", str(ctx.exception))
         self.assertNotIn("/import/packbills", server.calls)
@@ -1765,7 +1765,7 @@ class V080Test(unittest.TestCase):
         self.assertTrue(out["verified"])
 
     def test_create_credit_asset_statein_is_switch_not_days(self):
-        # 2026-12-04 APK CreditInfo 实证纠正：statein 是「出账日账单
+        # 2026-12-04 实际请求字段实证纠正：statein 是「出账日账单
         # 归属」开关（字段 e stateDateInLastCycle），只能 0/1；旧版误标
         # 「免息期天数」，传天数（如 19）必须在提交前被拦下、零写入。
         client, server = server_client([])

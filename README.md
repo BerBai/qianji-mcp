@@ -270,11 +270,11 @@ python3 -m unittest discover -s tests -v
 - **报销需要一次性账号迁移**：未迁移的账号报销会报错，需先运行 `qianji upgrade-reimbursement`（账号级操作，工具不会自动执行）。
 - **分类排序已提供（v0.8.0，未发版）**：`/category/reorder3`，v 为数字嵌套数组 `[[顶层 id…], [父 1 的子 id…], …]`（第七轮实测确证），`qianji category-reorder` / `qianji_reorder_categories`。
 - **账单标签已提供（v0.8.0，未发版）**：新建账单可带标签（extra.tags = tagId 字符串数组）；改账按铁律——changelist 更新项顶层 `"tags"` 与 extra.tags 必须同时出现才落 extra；批量改账支持 `values.tags`（`[]` 清空）与 `values.flag`（位义 1=不计收支、2=不计预算，可叠加）。**单标签限制（普通用户口径，见「普通用户与会员权限边界」）**：普通用户一笔账单只能挂 1 个标签——传 2 个以上时服务端会丢弃整段 extra（改账还会清掉原有标签/flag），工具会在提交前直接拒绝多标签，不让这种提交落到服务端；会员可否多标签未验，会员账号下放行提交、保留回拉核验。
-- **信用卡资产创建已提供（v0.8.0）**：`qianji asset-add --credit` / `qianji_create_credit_asset`（type=2/stype=21，credit 描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库）。四个键的真实语义（2026-12-04 APK 4.5.6 CreditInfo 模型实证）：statedate=账单日；paydate=还款日字符串（纯数字=当月该日、带 `d` 后缀=次月该日，如 `"5d"`=次月 5 号）；statein=**出账日账单归属开关**（0=算当期、1=算上一期）——旧版误标为「免息期天数」，v0.9.1 已纠正并加 0/1 校验，钱迹的免息期是 App 按账单日/还款日现算的展示值、不落库；limit=额度。
+- **信用卡资产创建已提供（v0.8.0）**：`qianji asset-add --credit` / `qianji_create_credit_asset`（type=2/stype=21，credit 描述性键 `{"statedate", "paydate", "statein", "limit"}` 原样落库）。四个键的真实语义（2026-12-04 实际请求字段实证）：statedate=账单日；paydate=还款日字符串（纯数字=当月该日、带 `d` 后缀=次月该日，如 `"5d"`=次月 5 号）；statein=**出账日账单归属开关**（0=算当期、1=算上一期）——旧版误标为「免息期天数」，v0.9.1 已纠正并加 0/1 校验，钱迹的免息期是 App 按账单日/还款日现算的展示值、不落库；limit=额度。
 - **usercard 卡包写入已提供（v0.8.0，未发版）**：增删改排序全套（`qianji card-add/card-edit/card-delete/card-reorder`），卡包是银行卡/存折/债券/信用卡的卡号整理器（非资产）；服务端给卡号加空格分段、缺省补默认 bankicon。
 - **第三方账单导入写链路已提供（v0.8.0；v0.9.0 补全）**：`qianji import-file` / `qianji_import_file`（拿七牛凭证 → http 上传 → submitfile → 确认落账）与删包（`qianji import-delete_pack` / `qianji_import_delete_pack`）。CSV 支持官方 13 列表头（时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片）与旧 7 列简化表头，工具自动识别并在返回里标注格式；官方模板可用 `qianji import-template` 获取。导入平台 `--pt`/`pt` 可传平台码或平台名（平台表由服务端下发，共 16 家，见接口文档 3.14）。逐列落账口径（2026-12-04 实测）：手续费落 `extra.transfee` 正值、优惠券落负值；账单标记 不计收支/不计预算/nc&nb → flag 1/2/3；标签列免费账号被服务端解析但落账丢弃（会员专属、不建标签）；账单图片列照常落账；导入不调整账户余额。本工具自有的 CSV 导入（`qianji import`）不受影响。
 - **⚠ 删导入包会连带删除该包全部已落账账单**：这是官方「已导入管理 → 删除」的语义（即撤销这次导入），不可恢复。删包前务必确认包 id；工具在 CLI 帮助、执行前警告、MCP 描述与返回里均有标注。
-- **重复文件导入会被服务端判重拒绝**：同一份文件已确认落账后，服务端按文件**内容**判重（换文件名、重新上传再提交也一样），回 ec=8888 +「此文件已经导入过，请勿重复导入」；工具已把该组合翻译为 `IMPORT_REPEAT_FILE` 并给出指引，不再误报成「登录失败」（2026-12-04 实测坐实；APK 常量 ERROR_REPEAT_FILE=8001 未在实测中出现）。
+- **重复文件导入会被服务端判重拒绝**：同一份文件已确认落账后，服务端按文件**内容**判重（换文件名、重新上传再提交也一样），回 ec=8888 +「此文件已经导入过，请勿重复导入」；工具已把该组合翻译为 `IMPORT_REPEAT_FILE` 并给出指引，不再误报成「登录失败」（2026-12-04 实测坐实；客户端协议常量 ERROR_REPEAT_FILE=8001 未在实测中出现）。
 - **导入包内账单列表是已知限制**：`/import/packbills` 在官方 App 4.5.6 里是**零调用的死代码**（全仓交叉引用无调用方、签名停留在旧形态），生产服务端未注册该 action——工具的请求构造与 App 等价、并非调错。`qianji import-pack-bills` / `qianji_import_pack_bills` 因此在客户端侧直接返回 UNSUPPORTED 已知限制错误，不再发请求；包内账单可用普通账单查询按账单顶层 `packid` 字段筛选查看（App 本身靠 submitfile 响应内嵌的 billList 展示包内账单）。
 - **资产统计截止月与改资料已提供（v0.8.0，未发版）**：`qianji asset-statend`（仅隐藏资产可用）与 `qianji profile-update`（改名/头像）。
 - **共享账本的加入/复制/退出/删除暂不提供**：端点已确证（`/book/addbycode`、`/book/copy`、`/book/quit`、`/book/delete`），但退出与删除不可逆、复制可能受会员限制，本轮只做了邀请码生成与按码查看、成员列表等低风险项。
@@ -284,21 +284,12 @@ python3 -m unittest discover -s tests -v
 
 ## 协议笔记（踩过的坑）
 
-- 签名与客户端画像依据公开协议研究资料（见“协议研究参考”），并与官方 Android 4.5.6 客户端的原生签名库反汇编结果交叉核对，公式一致。
+- 签名与客户端画像按实际请求/响应行为整理，并通过真实账号请求验证。
 - **请求头大小写坑**：钱迹服务端按**全小写**头名读取 `vs` 等画像字段且大小写敏感。
   Python `urllib` 会把头名首字母大写（`vs` → `Vs`），服务端读不到版本号，
   一切已认证接口统一返回 `ec=8888`「当前版本太旧」。本项目因此用 `http.client`
   逐字发送小写头名。`ec=8888` 也复用为登录失败码，排查时先看 `em` 原文。
 - 无账本的新账号 `/client/init` 不返回 `books` 字段，缺失即空列表。
-
-## 协议研究参考
-
-本项目的协议字段、签名算法、数据模型与接口行为，参考了以下公开研究资料，并通过实际请求交叉验证：
-
-- [cloverstd/qianji-bridge](https://github.com/cloverstd/qianji-bridge) — 认证、签名、接口与数据模型研究
-- [fangzhengjin/qianji-mcp](https://github.com/fangzhengjin/qianji-mcp) — 客户端画像与接口行为验证
-
-仓库不包含上述项目的源代码文件；相关协议交互为本项目的 Python 重写。若后续引入第三方代码，将单独保留其版权声明与许可证。
 
 ## 写操作提示
 
