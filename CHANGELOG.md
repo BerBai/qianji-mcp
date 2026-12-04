@@ -6,6 +6,24 @@ MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后�
 版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
 Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
 
+## [0.11.0] - 2026-12-04
+
+### Added
+
+- **存钱计划创建（`saving-create` / `qianji_create_saving_plan`，会员功能）**：2026-12-04 剩余功能探测结案——存钱写家族的 9002 不是会员门槛、也不是整族拦截，真因是旧载荷方言错误：rule 缺 `mode` 键、FixedAmountDepositRule 的 `startInSec` 注解键应为 `start`，残缺 rule 被服务端前置校验以 9002 拒。修正载荷后会员真实账号 submit → deposit 0.01 → delete 全链路实测通过、零残留（delete 回执 `{"trans": "1", "bills": "0"}`）。client 新增 `create_saving_plan`（提交响应 planid/快照差集定位新计划 + name/rule 逐项回拉核验）；参数面只开放字段集已逐项实测的 custom（目标金额型）与 fixedAmount（定额周期型），其余 mode（fixedAmount12/36、daily365、weekly52、reverseWeekly52、random）留 `rule` 整表自备口与 `_build_saving_rule` 扩展点，未实测不臆造。既有 `saving_deposit` 核验加强（回拉 transactions 定位金额一致的新记录并返回 trans_id；存入不生成账本账单、billid=null 为实测口径）、`delete_saving_plan` 返回带上游删除计数；三处 `suspected=True` 疑似口径全部撤销，改走普通会员拦截（免费账号用修正载荷未验、维持保守拦截并如实标注）。
+- **分期创建（`installment-create` / `qianji_create_installment`，会员功能）**：旧探针卡 8888「请设置首期消费时间」同为方言病——首期时间键应为 `starttime`、费率类型 `feetype` 真值是 `"ave"`（非 `"average"`，另有 first/last）。修正载荷后会员账号实测：submit 成功、首期账单自动生成于默认账本、删除账单后信用卡余额还原。client 新增 `create_installment`（仅 TYPE_CREDIT 信用卡分期；TYPE_LOAN=2 载荷差异未实测、不开放），**核验以提交响应 {install, bills} 为准**（install 字段逐项 + 生成账单的 assetid/cateid），不只靠 list——单期计划创建即完结（status=-1）、不进 /installment/list，返回 `listed` 如实标注，生成账单 ID 在 `bill_ids`（与计划的关联：同 assetid + 同名 remark + 同源 packid，删账单用 delete-bill）。`delete_installment` 同步修正：不在活跃列表的计划不再误判「不存在」，照常提交删除（服务端接受），但无法回拉核验、返回 verified=false 并注明。
+- **预算写入（`budget-set` / `budget-delete` / `qianji_budget_set` / `qianji_budget_delete`，会员功能）**：2026-12-04 会员账号在测试账本内实测 submitv2 建/删分类预算成功，并摸清删除语义：**changelist 是 (bookid, flts) 范围的全量替换集**（删除 = 整集剔除该行、清空传 `"[]"`；money=0 回提被服务端以 8888「保存预算失败，参数错误」拒）。client 新增 `budget_set` / `budget_delete`，硬约束落地：先拉当前全量集合 → 合并变更/剔除目标 → 整集提交（行按 Budget.toAPIJson 口径去 category/createtime 两键透传）→ 回拉核验目标生效且其余行（budgetid → money）逐项无损，杜绝盲提局部集误清同范围其它预算。总预算（flag=1）与分类预算（flag=2）均可设/删；新建总预算行的 cateid 取 `-1`（沿用钱迹「无分类」的 -1 约定，此点未单独实测、已在代码与文档标注）。
+- **权限表证据升级**：ENTITLEMENTS 中「存钱计划（写入）」改写为结案口径（free 改「未验（旧探针被载荷错误污染）」、member 改「可用」）；「分期管理」evidence 补创建实测；「预算」evidence 补写入实测与全量替换语义；「多账本」evidence 升级为会员实测坐实（2026-12-04 以测试账本为靶：隐藏/取消隐藏、排序移位/还原均回拉核验、基线顺序逐项还原——功能本已存在，仅改证据文案）。
+
+### Fixed
+
+- **`__version__` 与 pyproject 脱节**：`qianji_mcp/__init__.py` 的手写字面量自 0.8.0 起未再更新。现改为运行时从 `importlib.metadata` 读发行版本（源头即 pyproject），未安装（源码直跑）时回退到与 pyproject 一致的字面量，并新增离线测试断言两者恒等，防再次漂移。
+- **存钱 9002 的兜底翻译撤销**：call() 层此前对存钱写家族的 9002 有一段「疑似会员门槛/整族拦截」特殊翻译，真因（载荷方言）结案后已不成立，现 9002 在所有路径一律原样抛出通用口径，不再误导。离线测试同步改断言（存钱路径 9002 → QIANJI_9002 直通）。
+
+### Notes
+
+- 离线测试 187 个全过（新增 22：存钱创建方言/全链路/参数校验、分期创建响应核验/单期删除口径/参数校验、预算全量替换防误清与删除语义、会员门控零请求清单扩充、CLI/MCP 入口、__version__ 与 pyproject 一致性守护）。免费账号上存钱/分期/预算写入仍未实测（旧探针结论被载荷错误污染作废），工具维持普通用户前端拦截、会员放行 + 回拉核验。
+
 ## [0.10.0] - 2026-12-04
 
 ### Added

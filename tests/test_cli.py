@@ -76,6 +76,20 @@ class StubClient:
         return {"id": "rt9", "verified": True,
                 "data": {"start": kwargs.get("start_date")}}
 
+    def create_saving_plan(self, name, **kwargs):
+        return {"id": "sp9", "name": name, "verified": True}
+
+    def create_installment(self, **kwargs):
+        return {"id": "in9", "verified": True, "bill_ids": ["b9"],
+                "listed": False}
+
+    def budget_set(self, **kwargs):
+        return {"budgetid": "b9", "money": str(kwargs.get("money")),
+                "verified": True}
+
+    def budget_delete(self, **kwargs):
+        return {"deleted": True, "verified": True, "remaining": 0}
+
     def finish_loan(self, loan_id):
         return {"id": str(loan_id), "name": "已结清借贷", "money": "-80",
                 "direction": "借入", "loan_status": "1",
@@ -166,6 +180,43 @@ class CliTest(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["id"], "rt9")
         self.assertTrue(payload["verified"])
+
+    def test_saving_create(self):
+        code, out, _ = run_cli(["saving-create", "--name", "旅行基金",
+                                "--total", "3000", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["id"], "sp9")
+        self.assertTrue(payload["verified"])
+
+    def test_saving_create_fixed_amount(self):
+        code, out, _ = run_cli(["saving-create", "--name", "月存",
+                                "--mode", "fixedAmount", "--amount", "100",
+                                "--frequency", "month", "--period", "12",
+                                "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["id"], "sp9")
+
+    def test_installment_create(self):
+        code, out, _ = run_cli(["installment-create", "--asset", "a1",
+                                "--money", "120", "--category", "餐饮",
+                                "--count", "12", "--start", "2027-01-01",
+                                "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["id"], "in9")
+        self.assertTrue(payload["verified"])
+
+    def test_budget_set_and_delete(self):
+        code, out, _ = run_cli(["budget-set", "--money", "500",
+                                "--category", "餐饮", "--month", "2026-11",
+                                "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["budgetid"], "b9")
+        code, out, _ = run_cli(["budget-delete", "--month", "2026-11",
+                                "--json"])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["deleted"])
 
     def test_repeat_create_bad_values(self):
         code, _out, err = run_cli(["repeat-create", "--money", "9.99",

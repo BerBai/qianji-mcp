@@ -149,6 +149,97 @@ class McpRepeatCreateTest(unittest.TestCase):
             mcp_server.tool_create_repeat_task({"money": "1.00"})
 
 
+class V0110StubClient:
+    """v0.11.0 新写工具（存钱创建/分期创建/预算写入）的桩客户端。"""
+
+    def __init__(self):
+        self.calls = {}
+
+    def book_list(self, include_hidden=False):
+        return [{"bookid": "-1", "name": "主账本"}]
+
+    def resolve_category(self, bookid, category, bill_type):
+        return {"id": "10", "name": "餐饮", "type": bill_type}
+
+    def create_saving_plan(self, name, **kwargs):
+        self.calls["saving"] = (name, kwargs)
+        return {"id": "sp9", "name": name, "verified": True}
+
+    def create_installment(self, **kwargs):
+        self.calls["installment"] = kwargs
+        return {"id": "in9", "verified": True, "bill_ids": ["b9"],
+                "listed": False}
+
+    def budget_set(self, **kwargs):
+        self.calls["budget_set"] = kwargs
+        return {"budgetid": "b9", "verified": True}
+
+    def budget_delete(self, **kwargs):
+        self.calls["budget_delete"] = kwargs
+        return {"deleted": True, "verified": True}
+
+
+class McpV0110WriteTest(unittest.TestCase):
+    def setUp(self):
+        self.stub = V0110StubClient()
+        self._orig = mcp_server.get_client
+        mcp_server.get_client = lambda: self.stub
+
+    def tearDown(self):
+        mcp_server.get_client = self._orig
+
+    def test_new_tools_registered(self):
+        by_name = {t["name"]: t for t in mcp_server.TOOLS}
+        self.assertEqual(
+            set(by_name["qianji_create_saving_plan"]
+                ["inputSchema"]["required"]), {"name"})
+        self.assertEqual(
+            set(by_name["qianji_create_installment"]
+                ["inputSchema"]["required"]),
+            {"asset_id", "money", "category", "count", "start_date"})
+        self.assertEqual(
+            set(by_name["qianji_budget_set"]["inputSchema"]["required"]),
+            {"money"})
+        self.assertIn("qianji_budget_delete", by_name)
+
+    def test_create_saving_plan_handler(self):
+        out = mcp_server.tool_create_saving_plan(
+            {"name": "旅行基金", "total": "3000"})
+        self.assertEqual(out["id"], "sp9")
+        name, kw = self.stub.calls["saving"]
+        self.assertEqual(name, "旅行基金")
+        self.assertEqual(kw["mode"], "custom")
+        self.assertEqual(kw["total"], "3000")
+        with self.assertRaises(Exception):
+            mcp_server.tool_create_saving_plan({})
+
+    def test_create_installment_handler_resolves_category(self):
+        out = mcp_server.tool_create_installment({
+            "asset_id": "1711", "money": "1200", "category": "餐饮",
+            "count": 12, "start_date": "2027-01-01"})
+        self.assertEqual(out["id"], "in9")
+        self.assertEqual(out["category_name"], "餐饮")
+        kw = self.stub.calls["installment"]
+        self.assertEqual(kw["cateid"], "10")
+        self.assertEqual(kw["total_count"], 12)
+        self.assertIsInstance(kw["start_time"], int)
+        with self.assertRaises(Exception):
+            mcp_server.tool_create_installment({"asset_id": "1711"})
+
+    def test_budget_set_delete_handlers(self):
+        out = mcp_server.tool_budget_set(
+            {"money": "500", "cateid": "10", "kind": "month",
+             "year": 2027, "month": 1})
+        self.assertEqual(out["budgetid"], "b9")
+        self.assertEqual(self.stub.calls["budget_set"]["cateid"], "10")
+        out = mcp_server.tool_budget_delete(
+            {"kind": "month", "year": 2027, "month": 1})
+        self.assertTrue(out["deleted"])
+        self.assertIsNone(self.stub.calls["budget_delete"]["cateid"])
+        with self.assertRaises(Exception):
+            mcp_server.tool_budget_set({})
+
+
 class McpImportUpgradeTest(unittest.TestCase):
     def setUp(self):
         self.stub = ImportStubClient()

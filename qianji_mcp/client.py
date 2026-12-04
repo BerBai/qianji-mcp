@@ -86,11 +86,11 @@ ENTITLEMENTS = [
      "evidence": "实证：Pai App 亲验 + 服务端行为吻合（免费 2 个以上整段 extra 被丢弃）；2026-12-04 会员账号双标签账单回拉两 ID 齐全",
      "enforcement": "新建/改账/批量改账提交前拦截（普通用户口径）"},
     {"feature": "预算", "free": "不可用（服务端回 8888）", "member": "可用",
-     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）；2026-12-04 会员账号 /budget/list 正常返回",
-     "enforcement": "budget_list 前端拦截；服务端 8888 翻译兜底"},
+     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）；2026-12-04 会员账号 /budget/list 正常返回；同日测试账本内 /budget/submitv2 建/删分类预算实测成功（changelist 为 (bookid, flts) 范围全量替换集，删除=整集剔除、空集传 \"[]\"）",
+     "enforcement": "budget_list / budget_set / budget_delete 前端拦截；服务端 8888 翻译兜底"},
     {"feature": "多账本（创建/隐藏/排序）", "free": "不可用（创建回 8888）",
      "member": "可用",
-     "evidence": "官方清单 + 服务端实测（book/submit 回 8888「请升级会员」）；2026-12-04 会员账号 /book/submit 建测试账本成功",
+     "evidence": "官方清单 + 服务端实测（book/submit 回 8888「请升级会员」）；2026-12-04 会员账号 /book/submit 建测试账本成功；同日 set_book_hidden / reorder_books 以测试账本为靶实测通过（隐藏/还原、排序移位/还原均回拉核验，基线顺序逐项还原）",
      "enforcement": "set_book_hidden / reorder_books 前端拦截（创建账本工具未提供）"},
     {"feature": "共享账本（成员/邀请码）", "free": "不可用", "member": "可用",
      "evidence": "官方清单；2026-12-04 会员账号 members/invitecode 实测通过（个人账本取不到邀请码是账本类型限制）",
@@ -99,12 +99,12 @@ ENTITLEMENTS = [
      "evidence": "官方清单 + 实测坐实：2026-12-04 会员账号按实体 @SerializedName 方言载荷（data.start / repeat.value / fromid / targetid）提交成功、回拉一致、删除干净；免费账号未实测创建、维持保守拦截",
      "enforcement": "create/toggle/delete/reset_repeat 前端拦截（普通用户口径）"},
     {"feature": "分期管理", "free": "不可用", "member": "可用",
-     "evidence": "官方清单",
-     "enforcement": "delete/prepay_installment 前端拦截（创建工具未提供）"},
-    {"feature": "存钱计划（写入）", "free": "写端点整族回 9002（校验前拦截）",
-     "member": "写仍回 9002（会员门槛说已推翻）",
-     "evidence": "2026-12-04 终身会员账号 /saving/submit 仍回 9002；门槛不是会员档位，真因未定",
-     "enforcement": "saving_deposit / cancel_deposit / delete 前端拦截（会员账号同样被拒，拦截保留待查）"},
+     "evidence": "官方清单；2026-12-04 会员账号按实体 @SerializedName 方言载荷（starttime / feetype=\"ave\"）/installment/submit 实测成功：首期账单自动生成、可定位可删、信用卡余额还原；单期计划创建即完结、不进 list（status=-1）；免费账号未实测创建、维持保守拦截",
+     "enforcement": "create/delete/prepay_installment 前端拦截（普通用户口径）"},
+    {"feature": "存钱计划（写入）", "free": "未验（旧探针被载荷方言错误污染、结论作废）",
+     "member": "可用",
+     "evidence": "2026-12-04 结案：9002 真因是旧载荷方言错误——rule 缺 mode 键、FixedAmount 的 startInSec 应为 start（实体 @SerializedName 方言），残缺 rule 被服务端前置校验以 9002 拒；修正载荷后会员账号 submit/deposit/delete 全链路实测通过、零残留（非会员门槛、非整族拦截）；免费账号用修正载荷未验",
+     "enforcement": "create_saving_plan / saving_deposit / cancel_deposit / delete 前端拦截（普通用户口径；免费账号未验、维持保守拦截）"},
     {"feature": "资产负债表 & 资产趋势", "free": "不可用", "member": "可用",
      "evidence": "官方清单", "enforcement": "工具未提供该功能"},
     {"feature": "账单图片", "free": "不可用", "member": "可用",
@@ -136,10 +136,6 @@ MEMBER_GATED_PATHS = {
     "/installment/delete": "分期管理",
     "/installment/prepay": "分期管理",
 }
-
-# 存钱写家族：9002 是在参数校验之前的账号级拦截（整族一致）。
-_SAVING_WRITE_PATHS = {p for p in MEMBER_GATED_PATHS if p.startswith("/saving/")}
-
 
 def membership_from_userinfo(user, now_ts=None):
     """由 /client/init 的 userinfo.vip* 字段判定账号档位。
@@ -200,10 +196,12 @@ def _membership_error_message(path, ec, upstream_msg):
     上的 8888 也可能是纯参数校验（「请选择账本」「此分类不存在」
     「请设置开始执行日期」），此前仅凭路径就翻成「会员未开通」是误
     标；返回 None 时 call() 会原样抛出上游文案。9002 是通用参数/状
-    态拒绝码，只对存钱写家族（账号级、校验前拦截）按疑似会员门槛翻
-    译，其余 9002（如资产 statend 的状态要求）保持原样。前端拦截
-    （_require_member 等）才是主防线，本翻译只在档位识别不了、或服
-    务端规则变化、或工具未设前端拦截的端点上兜底。
+    态拒绝码，一律不翻译、保持原样：存钱写家族当年的 9002 已于
+    2026-12-04 结案——真因是旧载荷方言错误（rule 缺 mode 键、
+    startInSec 应为 start），修正载荷后会员账号全链路通过，此前按
+    「疑似会员门槛」的特殊翻译已随之撤销。前端拦截（_require_member
+    等）才是主防线，本翻译只在档位识别不了、或服务端规则变化、或
+    工具未设前端拦截的端点上兜底。
     """
     if "版本" in upstream_msg or "太旧" in upstream_msg:
         return None
@@ -215,11 +213,6 @@ def _membership_error_message(path, ec, upstream_msg):
         detail = upstream_msg or "服务端要求升级会员"
         return (f"「{name}」是会员功能，当前账号未开通会员，服务端已拒绝："
                 f"{detail}（ec=8888）")
-    if ec == 9002 and path in _SAVING_WRITE_PATHS:
-        return ("「存钱计划」写入被服务端拒绝（ec=9002）：该拦截发生在参数"
-                "校验之前、存钱写家族整族一致；2026-12-04 在终身会员账号"
-                "上仍被同样拒绝，「会员门槛」的猜测已被推翻，真因未定；"
-                "当前账号无法写入存钱计划")
     return None
 
 
@@ -2177,44 +2170,267 @@ class QianjiClient:
         return self.call("/book/typelist", {})
 
     # ---------- 存钱计划写操作（需 App 已建实例；端点契约来自 APK 4.5.6） ----------
+    @staticmethod
+    def _saving_plan_id(plan):
+        return str(plan.get("planid") or plan.get("id") or plan.get("planId"))
+
     def _find_saving_plan(self, plan_id):
         for p in self.list_saving_plans():
-            if str(p.get("id") or p.get("planId")) == str(plan_id):
+            if self._saving_plan_id(p) == str(plan_id):
                 return p
         return None
 
+    @staticmethod
+    def _parse_saving_rule(raw):
+        """存钱计划 rule 归一：服务端回存为 JSON 串（值字符串化），
+        也可能是对象；解析失败返回 {}。"""
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
+    @staticmethod
+    def _epoch_seconds(value, label):
+        try:
+            ts = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise QianjiError("PARAM", f"{label} 须为 epoch 秒（整数）")
+        if str(value).strip() != str(ts) or ts <= 0:
+            raise QianjiError("PARAM", f"{label} 须为 epoch 秒（整数）")
+        return ts
+
+    # 存钱 rule 的 mode wire 串全集（DepositRule 枚举；服务端存储的
+    # rule JSON 里 mode 即此串，「首负」计划原文实证）。
+    _SAVING_MODES = ("fixedAmount", "fixedAmount12", "fixedAmount36",
+                     "daily365", "weekly52", "reverseWeekly52", "random",
+                     "custom")
+    _SAVING_FREQUENCIES = ("day", "week", "month", "quarter", "year")
+
+    def _build_saving_rule(self, mode, total, amount, frequency, period,
+                           start, end):
+        """按 mode 组装 rule（@SerializedName 方言）。
+
+        只开放字段集已逐项实测的 custom 与 fixedAmount：custom =
+        {mode, total, start[, end]}（CustomDepositRule），fixedAmount =
+        {mode, amount, frequency, period, start}（FixedAmountDepositRule，
+        startInSec 的注解键是 start——旧载荷写 startInSec 且缺 mode，
+        被服务端前置校验以 9002 拒，即当年「整族拦截」的真相）。
+        其余 mode（fixedAmount12/36、daily365、weekly52、
+        reverseWeekly52、random）的 rule 字段集未逐项实测，不臆造；
+        Increasing 家族（initialAmount/increment/start/period）虽有
+        注解表，仍待实测后再按本方法加分支开放，调用方也可经
+        create_saving_plan 的 rule 参数按已确证规格自备整表。
+        """
+        def _amount(value, label):
+            try:
+                return self._validate_money(value)
+            except QianjiError:
+                raise QianjiError("PARAM", f"{label} 无效：须大于 0、最多两位小数")
+
+        start_ts = (self._epoch_seconds(start, "start")
+                    if start is not None else int(time.time()))
+        if mode == "custom":
+            if total is None:
+                raise QianjiError("PARAM", "custom 模式需要 total（目标总金额）")
+            rule = {"mode": "custom",
+                    "total": float(_amount(total, "total")),
+                    "start": start_ts}
+            if end is not None:
+                rule["end"] = self._epoch_seconds(end, "end")
+            return rule
+        if mode == "fixedAmount":
+            if amount is None:
+                raise QianjiError("PARAM", "fixedAmount 模式需要 amount（每期金额）")
+            if frequency not in self._SAVING_FREQUENCIES:
+                raise QianjiError(
+                    "PARAM", "frequency 须为 day/week/month/quarter/year 之一")
+            try:
+                period_n = int(str(period).strip())
+            except (TypeError, ValueError):
+                raise QianjiError("PARAM", "period 须为正整数（期数）")
+            if period is None or str(period).strip() != str(period_n) \
+                    or period_n <= 0:
+                raise QianjiError("PARAM", "period 须为正整数（期数）")
+            return {"mode": "fixedAmount",
+                    "amount": float(_amount(amount, "amount")),
+                    "frequency": str(frequency), "period": period_n,
+                    "start": start_ts}
+        raise QianjiError(
+            "PARAM",
+            f"mode {mode} 的 rule 字段集尚未逐项实测、本版未开放"
+            "（可经 rule 参数按已确证规格自备整表 rule）")
+
+    def create_saving_plan(self, name, mode="custom", total=None, amount=None,
+                           frequency=None, period=None, start=None, end=None,
+                           currency=None, remark=None, icon=None, color=None,
+                           rule=None):
+        """新建存钱计划（/saving/submit，会员功能；新建不带 did）。
+
+        载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
+        逆向 + 会员真实账号实测全链路打通）：表单参数 {mode, name,
+        rule(JSON 串), currency?, remark?, icon?, color?}；rule 内
+        mode 用 wire 串、FixedAmount 的开始时间键是 start（不是
+        startInSec）。旧载荷缺 mode 且错键，残缺 rule 被服务端前置
+        校验回 9002——那不是会员门槛也不是整族拦截（已结案）。
+        参数面：mode 只开放 custom（目标金额型）与 fixedAmount
+        （定额周期型）；其余 mode 可经 rule 参数自备整表（须为 dict
+        且 rule["mode"] 与 mode 一致）。start/end 为 epoch 秒，
+        start 缺省取当前时间。
+        成功标准：提交后回拉计划列表定位到新计划（优先用提交响应
+        的 planid、其次提交前快照差集），且 name 与 rule 的 mode /
+        关键金额字段逐项一致。
+        """
+        from decimal import Decimal, InvalidOperation
+
+        self._require_member("存钱计划")
+        if not isinstance(name, str) or not name.strip():
+            raise QianjiError("PARAM", "存钱计划需要 name（计划名称）")
+        if mode not in self._SAVING_MODES:
+            raise QianjiError(
+                "PARAM", "mode 须为 " + "/".join(self._SAVING_MODES) + " 之一")
+        if rule is not None:
+            if not isinstance(rule, dict) or rule.get("mode") != mode:
+                raise QianjiError(
+                    "PARAM", "rule 须为 dict 且 rule['mode'] 与 mode 一致")
+            rule_obj = dict(rule)
+        else:
+            rule_obj = self._build_saving_rule(
+                mode, total, amount, frequency, period, start, end)
+        body = {"mode": str(mode), "name": name,
+                "rule": json.dumps(rule_obj, ensure_ascii=False)}
+        for key, value in (("currency", currency), ("remark", remark),
+                           ("icon", icon), ("color", color)):
+            if value is not None:
+                body[key] = str(value)
+        before_ids = {self._saving_plan_id(p)
+                      for p in self.list_saving_plans()}
+        data = self.call("/saving/submit", body)
+        resp_id = None
+        if isinstance(data, dict):
+            resp_id = data.get("planid") or data.get("id")
+        rows = self.list_saving_plans()
+        new_plan = None
+        if resp_id is not None:
+            new_plan = next(
+                (p for p in rows
+                 if self._saving_plan_id(p) == str(resp_id)), None)
+        if new_plan is None:
+            fresh = [p for p in rows
+                     if self._saving_plan_id(p) not in before_ids]
+            if len(fresh) == 1:
+                new_plan = fresh[0]
+            elif len(fresh) > 1:
+                named = [p for p in fresh if p.get("name") == name]
+                if len(named) == 1:
+                    new_plan = named[0]
+        if new_plan is None:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "提交后回拉未能定位到新建的存钱计划")
+        problems = []
+        if new_plan.get("name") != name:
+            problems.append(
+                f"name 回拉 {new_plan.get('name')} ≠ 提交 {name}")
+        got_rule = self._parse_saving_rule(new_plan.get("rule"))
+        if got_rule.get("mode") != mode:
+            problems.append(
+                f"rule.mode 回拉 {got_rule.get('mode')} ≠ 提交 {mode}")
+        for key, want in (("total", total), ("amount", amount)):
+            if want is not None and got_rule.get(key) is not None:
+                try:
+                    if Decimal(str(got_rule[key])) != Decimal(str(want)):
+                        problems.append(
+                            f"rule.{key} 回拉 {got_rule.get(key)} ≠ 提交 {want}")
+                except InvalidOperation:
+                    problems.append(f"rule.{key} 回拉值无效：{got_rule.get(key)}")
+        if mode == "fixedAmount" and got_rule:
+            if got_rule.get("frequency") not in (None, str(frequency)):
+                problems.append(
+                    f"rule.frequency 回拉 {got_rule.get('frequency')} ≠ 提交 {frequency}")
+            if got_rule.get("period") not in (None, str(period), period):
+                problems.append(
+                    f"rule.period 回拉 {got_rule.get('period')} ≠ 提交 {period}")
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "新计划回拉字段不一致：" + "；".join(problems))
+        out = dict(new_plan)
+        out["id"] = self._saving_plan_id(new_plan)
+        out["planid"] = out["id"]
+        out["verified"] = True
+        return out
+
     def saving_deposit(self, plan_id, amount, remark="", when=None):
         """向存钱计划存入一笔（/saving/deposit {did, amount, remark, time}）。
-        成功标准：提交后计划仍在列表中，并返回上游的存入结果。"""
-        self._require_member("存钱计划", suspected=True)
+
+        存入不生成账本账单（2026-12-04 会员账号实测：transaction 的
+        billid=null）。成功标准：提交后回拉计划，transactions 出现
+        一笔金额一致的新记录（计划行不带 transactions 字段时退化为
+        计划仍在列表中），返回中带 trans_id（定位到时）。
+        """
+        from decimal import Decimal
+
+        self._require_member("存钱计划")
         amount = self._validate_money(amount)
-        if self._find_saving_plan(plan_id) is None:
-            raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在（需先在 App 里创建）")
+        before = self._find_saving_plan(plan_id)
+        if before is None:
+            raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在")
+        before_trans = {str(t.get("transid") or t.get("id"))
+                        for t in before.get("transactions") or []
+                        if isinstance(t, dict)}
         ts = int(when) if when is not None else int(time.time())
         data = self.call("/saving/deposit", {
             "did": str(plan_id), "amount": format(amount, "f"),
             "remark": remark or "", "time": str(ts)})
-        if self._find_saving_plan(plan_id) is None:
+        after = self._find_saving_plan(plan_id)
+        if after is None:
             raise QianjiError("WRITE_UNCONFIRMED", "存入已提交，但回拉不到该存钱计划")
-        return {"plan_id": str(plan_id), "amount": format(amount, "f"),
-                "result": data, "verified": True}
+        out = {"plan_id": str(plan_id), "amount": format(amount, "f"),
+               "result": data, "verified": True}
+        trans = after.get("transactions")
+        if isinstance(trans, list):
+            def _amt_eq(t):
+                try:
+                    return Decimal(str(t.get("amount"))) == amount
+                except Exception:
+                    return False
+
+            fresh = [t for t in trans if isinstance(t, dict)
+                     and str(t.get("transid") or t.get("id")) not in before_trans]
+            matched = [t for t in fresh if _amt_eq(t)]
+            if not matched:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED",
+                    "存入已提交，但回拉计划的 transactions 未见金额一致的新记录")
+            out["trans_id"] = str(matched[-1].get("transid")
+                                  or matched[-1].get("id"))
+        return out
 
     def saving_cancel_deposit(self, deposit_id):
         """取消一笔存入（/saving/canceldeposit {did = 存入记录 ID}）。"""
-        self._require_member("存钱计划", suspected=True)
+        self._require_member("存钱计划")
         data = self.call("/saving/canceldeposit", {"did": str(deposit_id)})
         return {"deposit_id": str(deposit_id), "result": data, "verified": True}
 
     def delete_saving_plan(self, plan_id, delete_bills=False):
-        """删除存钱计划（/saving/delete {did, deleteBills}）。回拉确认消失。"""
-        self._require_member("存钱计划", suspected=True)
+        """删除存钱计划（/saving/delete {did, deleteBills}）。回拉确认消失。
+
+        返回带上游 result（2026-12-04 会员账号实测形如
+        {"trans": "1", "bills": "0"}：本次删除的存入记录数与关联
+        账单数），供调用方核对删除范围。
+        """
+        self._require_member("存钱计划")
         if self._find_saving_plan(plan_id) is None:
             raise QianjiError("SAVING_NOT_FOUND", "存钱计划不存在")
-        self.call("/saving/delete", {
+        data = self.call("/saving/delete", {
             "did": str(plan_id), "deleteBills": "1" if delete_bills else "0"})
         if self._find_saving_plan(plan_id) is not None:
             raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该存钱计划")
-        return {"plan_id": str(plan_id), "deleted": True, "verified": True}
+        return {"plan_id": str(plan_id), "deleted": True, "verified": True,
+                "result": data}
 
     # ---------- 周期记账写操作 ----------
     # 周期类型（RepeatConfig.type，官方 4.5.6 APK 模型确证）
@@ -2442,7 +2658,137 @@ class QianjiClient:
         return {"task_id": str(task_id), "result": data, "task": after,
                 "verified": True}
 
-    # ---------- 分期写操作（需 App 已建实例） ----------
+    # ---------- 分期写操作 ----------
+    # 费率分摊方式（Installment 常量，官方 4.5.6 APK 实证）：
+    # ave 平均分摊 / first 首期承担 / last 末期承担。
+    _INSTALLMENT_FEE_TYPES = ("ave", "first", "last")
+
+    def create_installment(self, asset_id, cateid, total_money, total_count,
+                           start_time, name=None, fee=0, fee_type="ave",
+                           fee_in_count=0, remark=None):
+        """新建分期计划（/installment/submit {v}，会员功能）。
+
+        载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
+        逆向 + 会员真实账号实测打通）：v = Installment 实体方言
+        JSON——首期时间键是 starttime（旧探针写 startTimeInSec、
+        服务端读不到、回 8888「请设置首期消费时间」）、费率类型
+        feetype 用 "ave"（不是 "average"，另有 first/last）、期数键
+        totalcount、data 内 cateid/billflag/feeincount 等均为注解键。
+        type 固定 1（TYPE_CREDIT 信用卡分期，常量实证）；TYPE_LOAN=2
+        的载荷差异未实测、不开放。计划须挂信用卡资产（type=2）。
+        start_time 为首期消费时间（epoch 秒）。
+        成功标准（不能只靠 list 回拉）：以提交响应 {install, bills}
+        为准——install 的 assetid/totalcount/money/starttime 逐项
+        一致、自动生成的首期账单（在默认账本、挂该信用卡资产、
+        金额为分摊后每期额）字段一致；单期计划创建即完结
+        （status=-1）、不进 /installment/list，返回里 listed 如实
+        标注。生成的账单 ID 在 bill_ids 中，删除账单用 delete_bill、
+        与计划的关联即账单的 assetid + 同名 remark + packid 同源。
+        """
+        from decimal import Decimal, InvalidOperation
+
+        self._require_member("分期管理")
+        total = self._validate_money(total_money)
+        try:
+            count = int(str(total_count).strip())
+        except (TypeError, ValueError):
+            raise QianjiError("PARAM", "total_count 须为正整数（总期数）")
+        if isinstance(total_count, bool) or str(total_count).strip() != str(count) \
+                or count <= 0:
+            raise QianjiError("PARAM", "total_count 须为正整数（总期数）")
+        try:
+            fee_amount = Decimal(str(fee))
+        except InvalidOperation:
+            raise QianjiError("PARAM", "fee 须为金额（总手续费）")
+        if fee_amount < 0 or fee_amount != fee_amount.quantize(Decimal("0.01")):
+            raise QianjiError("PARAM", "fee 须为不小于 0、最多两位小数的金额")
+        if fee_type not in self._INSTALLMENT_FEE_TYPES:
+            raise QianjiError(
+                "PARAM", "fee_type 须为 ave（平均分摊）/ first / last 之一")
+        try:
+            fic = int(str(fee_in_count).strip())
+        except (TypeError, ValueError):
+            raise QianjiError("PARAM", "fee_in_count 须为不小于 0 的整数")
+        if str(fee_in_count).strip() != str(fic) or fic < 0:
+            raise QianjiError("PARAM", "fee_in_count 须为不小于 0 的整数")
+        start_ts = self._epoch_seconds(start_time, "start_time")
+        asset = next((a for a in self.list_assets(include_hidden=True)
+                      if str(a.get("id")) == str(asset_id)), None)
+        if asset is None:
+            raise QianjiError("ASSET", f"资产不存在：{asset_id}")
+        if asset.get("type") is not None and str(asset.get("type")) != "2":
+            raise QianjiError(
+                "PARAM", "分期计划须挂信用卡资产（type=2），该资产不是信用卡")
+        raw_cat = self._find_category(cateid)
+        if raw_cat is None:
+            raise QianjiError(
+                "CATEGORY",
+                f"分类不存在或在全量目录中不可见：{cateid}（账本专属分类在 "
+                "/category/listv2 不可见、无法内嵌 category 对象，请改用全局分类）")
+        plan_name = name if name is not None else (remark or "分期")
+        entity = {
+            "assetid": int(str(asset_id)),
+            "count": 0, "createtime": 0,
+            "data": {
+                "asset": str(asset_id), "billflag": 0,
+                "cateid": int(str(cateid)),
+                "category": self._category_dialect(raw_cat),
+                "feeincount": fic, "feetype": str(fee_type),
+                "images": [], "lefttype": "first", "prepay": 0,
+                "remark": remark if remark is not None else plan_name,
+            },
+            "fee": float(fee_amount), "incount": 0,
+            "money": float(total), "name": plan_name, "packid": 0,
+            "starttime": start_ts, "status": 0,
+            "totalcount": count, "totalfee": float(fee_amount),
+            "totalmoney": float(total), "type": 1, "updatetime": 0,
+        }
+        data = self.call("/installment/submit",
+                         {"v": json.dumps(entity, ensure_ascii=False)})
+        install = data.get("install") if isinstance(data, dict) else None
+        if not isinstance(install, dict) or install.get("id") is None:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "提交响应未带 install 对象，创建未确认")
+        problems = []
+        if str(install.get("assetid")) != str(asset_id):
+            problems.append(
+                f"assetid 回执 {install.get('assetid')} ≠ 提交 {asset_id}")
+        try:
+            if int(str(install.get("totalcount"))) != count:
+                problems.append(
+                    f"totalcount 回执 {install.get('totalcount')} ≠ 提交 {count}")
+        except (TypeError, ValueError):
+            problems.append(f"totalcount 回执无效：{install.get('totalcount')}")
+        for key in ("money", "totalmoney"):
+            try:
+                if Decimal(str(install.get(key))) != total:
+                    problems.append(
+                        f"{key} 回执 {install.get(key)} ≠ 提交 {total}")
+            except InvalidOperation:
+                problems.append(f"{key} 回执无效：{install.get(key)}")
+        bills = data.get("bills") or []
+        for b in bills:
+            if not isinstance(b, dict):
+                problems.append("bills 含非对象行")
+                continue
+            if b.get("assetid") is not None \
+                    and str(b.get("assetid")) != str(asset_id):
+                problems.append(
+                    f"生成账单 {b.get('id')} 的 assetid ≠ 提交资产 {asset_id}")
+            if b.get("cateid") is not None \
+                    and str(b.get("cateid")) != str(cateid):
+                problems.append(
+                    f"生成账单 {b.get('id')} 的 cateid ≠ 提交分类 {cateid}")
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "分期回执字段不一致：" + "；".join(problems))
+        install_id = str(install["id"])
+        return {"id": install_id, "install": install, "bills": bills,
+                "bill_ids": [str(b.get("id")) for b in bills
+                             if isinstance(b, dict)],
+                "listed": self._find_installment(install_id) is not None,
+                "verified": True}
+
     def _find_installment(self, plan_id):
         for p in self.list_installments():
             if str(p.get("id")) == str(plan_id):
@@ -2450,14 +2796,27 @@ class QianjiClient:
         return None
 
     def delete_installment(self, plan_id):
-        """删除分期计划（/installment/delete {did}）。回拉确认消失。"""
+        """删除分期计划（/installment/delete {did}）。
+
+        活跃列表中的计划：删除后回拉确认消失。在列表中查不到的
+        计划（单期/已满额计划创建即完结、不进 list，2026-12-04
+        会员账号实测）不再误判「不存在」：照常提交删除（服务端
+        接受、回 {}），但这类计划无法回拉核验，返回 verified=False
+        并在 note 里如实说明。注意删除计划不删已生成的账单，
+        账单需另行 delete_bill。
+        """
         self._require_member("分期管理")
-        if self._find_installment(plan_id) is None:
-            raise QianjiError("INSTALLMENT_NOT_FOUND", "分期计划不存在")
+        before = self._find_installment(plan_id)
         self.call("/installment/delete", {"did": str(plan_id)})
-        if self._find_installment(plan_id) is not None:
-            raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该分期计划")
-        return {"plan_id": str(plan_id), "deleted": True, "verified": True}
+        if before is not None:
+            if self._find_installment(plan_id) is not None:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED", "删除后回拉仍能查到该分期计划")
+            return {"plan_id": str(plan_id), "deleted": True, "verified": True}
+        return {"plan_id": str(plan_id), "deleted": True, "verified": False,
+                "note": "计划不在活跃列表（单期/已满额计划创建即完结、"
+                        "不进 list），删除请求已被服务端接受，但无法"
+                        "回拉核验删除结果"}
 
     def prepay_installment(self, payload):
         """分期提前还款（/installment/prepay {v = JSON}）：v 的字段随 App 的
@@ -3446,18 +3805,55 @@ class QianjiClient:
             "CATEGORY", f"在该账本找不到{kind}分类「{category}」，请先用 categories 查看可用分类"
         )
 
+    @staticmethod
+    def _budget_period(kind, year, month):
+        """预算周期编码：返回 (flts, type, typeinfo)。
+
+        type（Budget 实体口径）：1 月 / 2 年 / 3 区间（本工具只开放
+        月与年）；typeinfo 与 flts 的值同形（月 "2027,1"、年 "2027"）。
+        """
+        if kind == "month":
+            if year is None or month is None:
+                raise QianjiError("PERIOD", "月预算需要 year 与 month")
+            info = f"{int(year)},{int(month)}"
+            return json.dumps({"month": info}), 1, info
+        if kind == "year":
+            if year is None:
+                raise QianjiError("PERIOD", "年预算需要 year")
+            info = str(int(year))
+            return json.dumps({"year": info}), 2, info
+        raise QianjiError("PERIOD", "kind 只支持 month / year")
+
+    def _budget_raw_rows(self, bookid, flts):
+        """预算原始行（/budget/list，不做归一化）：写操作的全量集合来源。"""
+        data = self.call("/budget/list", {"bookid": str(bookid), "flts": flts})
+        return require_list(data, "list")
+
+    @staticmethod
+    def _budget_api_row(row):
+        """Budget.toAPIJson() 口径：Gson 树去掉 category 与 createtime
+        两键，其余字段（含 budgetid/used/count）原样透传。"""
+        return {k: v for k, v in row.items()
+                if k not in ("category", "createtime")}
+
+    @staticmethod
+    def _budget_target(rows, cateid):
+        """在预算集合里定位目标行：cateid=None 为总预算（flag=1），
+        否则为该分类的分类预算（flag=2）。"""
+        for row in rows:
+            if cateid is None:
+                if str(row.get("flag")) == "1":
+                    return row
+            elif str(row.get("flag")) == "2" \
+                    and str(row.get("cateid")) == str(cateid):
+                return row
+        return None
+
     def budget_list(self, bookid="-1", kind="month", year=None, month=None):
         # 预算是会员功能：普通用户口径下前端直接拦截，不发请求
         # （服务端对普通账号连列表也回 8888，翻译层只是兜底）。
         self._require_member("预算")
-        if kind == "month":
-            if year is None or month is None:
-                raise QianjiError("PERIOD", "月预算需要 year 与 month")
-            flts = json.dumps({"month": f"{int(year)},{int(month)}"})
-        else:
-            if year is None:
-                raise QianjiError("PERIOD", "年预算需要 year")
-            flts = json.dumps({"year": str(int(year))})
+        flts, _type, _info = self._budget_period(kind, year, month)
         data = self.call("/budget/list", {"bookid": str(bookid), "flts": flts})
         out = []
         for b in require_list(data, "list"):
@@ -3479,6 +3875,117 @@ class QianjiClient:
             )
             out.append(item)
         return {"list": out, "daystats": data.get("daystats") if isinstance(data, dict) else None}
+
+    def budget_set(self, bookid="-1", money=None, cateid=None, kind="month",
+                   year=None, month=None):
+        """设置一条预算（/budget/submitv2，会员功能）。
+
+        cateid=None 设总预算（flag=1），给出 cateid 设该分类的分类
+        预算（flag=2）；目标行已存在则改其 money、其余字段原样保留，
+        不存在则按实测字段集新建（新总预算行的 cateid 取 "-1"，
+        沿用钱迹「无分类」的 -1 约定，此点未单独实测、特此标注）。
+        **全量替换语义（硬约束）**：changelist 是 (bookid, flts)
+        范围的全量替换集——本方法先拉当前全量集合、合并本次变更
+        后整集提交，绝不盲提局部集（否则同范围其它预算会被清掉）。
+        服务端不接受 money=0 的预算行（回 8888「保存预算失败，参数
+        错误」），删除预算走 budget_delete。
+        成功标准：回拉集合中目标行 money 与提交一致，且其余各行
+        （budgetid → money 映射）与提交前逐项相同、无一丢失。
+        """
+        from decimal import Decimal, InvalidOperation
+
+        self._require_member("预算")
+        amount = self._validate_money(money)
+        flts, type_code, typeinfo = self._budget_period(kind, year, month)
+        rows = self._budget_raw_rows(bookid, flts)
+        target = self._budget_target(rows, cateid)
+        target_bid = str(target.get("budgetid")) if target is not None else None
+        others_before = {
+            str(r.get("budgetid")): str(r.get("money"))
+            for r in rows if target is None
+            or str(r.get("budgetid")) != target_bid}
+        changelist = []
+        for row in rows:
+            api_row = self._budget_api_row(row)
+            if row is target:
+                api_row["money"] = float(amount)
+            changelist.append(api_row)
+        if target is None:
+            user = self.user_profile().get("user") or {}
+            changelist.append({
+                "bookid": str(bookid),
+                "cateid": str(cateid) if cateid is not None else "-1",
+                "flag": 1 if cateid is None else 2,
+                "type": type_code, "typeinfo": typeinfo,
+                "money": float(amount), "count": 0, "used": 0,
+                "userid": str(user.get("id") or self.session.get("uid", "")),
+                "notbudget": 0, "totalCateLimit": 0, "totalCateUsed": 0})
+        self.call("/budget/submitv2", {
+            "bookid": str(bookid), "flts": flts,
+            "changelist": json.dumps(changelist, ensure_ascii=False)})
+        after = self._budget_raw_rows(bookid, flts)
+        problems = []
+        new_target = self._budget_target(after, cateid)
+        if new_target is None:
+            problems.append("回拉未找到目标预算行")
+        else:
+            try:
+                if Decimal(str(new_target.get("money"))) != amount:
+                    problems.append(
+                        f"money 回拉 {new_target.get('money')} ≠ 提交 {amount}")
+            except InvalidOperation:
+                problems.append(f"money 回拉值无效：{new_target.get('money')}")
+        others_after = {
+            str(r.get("budgetid")): str(r.get("money"))
+            for r in after if new_target is None
+            or str(r.get("budgetid")) != str(new_target.get("budgetid"))}
+        if others_after != others_before:
+            problems.append("其余预算行在提交后发生变化（全量替换可能误清）")
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "预算回拉核验失败：" + "；".join(problems))
+        return {"bookid": str(bookid),
+                "cateid": str(cateid) if cateid is not None else None,
+                "money": format(amount, "f"),
+                "budgetid": str(new_target.get("budgetid")),
+                "rows": len(after), "verified": True}
+
+    def budget_delete(self, bookid="-1", cateid=None, kind="month",
+                      year=None, month=None):
+        """删除一条预算（/budget/submitv2，会员功能）。
+
+        删除语义（2026-12-04 会员账号实测）：changelist 是
+        (bookid, flts) 范围的全量替换集，删除 = 把目标行从集合中
+        剔除后整集回提；集合清空时 changelist 为 "[]"。本方法先拉
+        全量集合再剔除，绝不盲提局部集。
+        成功标准：回拉集合中目标行已消失，且其余各行（budgetid →
+        money 映射）与提交前逐项相同。
+        """
+        self._require_member("预算")
+        flts, _type, _info = self._budget_period(kind, year, month)
+        rows = self._budget_raw_rows(bookid, flts)
+        target = self._budget_target(rows, cateid)
+        if target is None:
+            raise QianjiError("BUDGET_NOT_FOUND", "该范围内没有这条预算可删")
+        rest = [r for r in rows if r is not target]
+        before = {str(r.get("budgetid")): str(r.get("money")) for r in rest}
+        changelist = [self._budget_api_row(r) for r in rest]
+        self.call("/budget/submitv2", {
+            "bookid": str(bookid), "flts": flts,
+            "changelist": json.dumps(changelist, ensure_ascii=False)})
+        after = self._budget_raw_rows(bookid, flts)
+        problems = []
+        if self._budget_target(after, cateid) is not None:
+            problems.append("删除后回拉仍能查到目标预算行")
+        after_map = {str(r.get("budgetid")): str(r.get("money")) for r in after}
+        if after_map != before:
+            problems.append("其余预算行在提交后发生变化（全量替换可能误清）")
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "预算删除回拉核验失败：" + "；".join(problems))
+        return {"bookid": str(bookid),
+                "cateid": str(cateid) if cateid is not None else None,
+                "deleted": True, "verified": True, "remaining": len(after)}
 
 
 def require_list(data, field="list"):

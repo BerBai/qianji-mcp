@@ -115,6 +115,7 @@ class FakeServer:
         self.saving_plans = []
         self.repeat_tasks = []
         self.installments = []
+        self.budgets = {}
         self.deposits = {}
         self.cards = []
         self.user_name = "测试用户"
@@ -248,18 +249,64 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {}})
         if path == "/saving/list":
             return json.dumps({"ec": 200, "data": {"list": self.saving_plans}})
+        if path == "/saving/submit":
+            # 按 2026-12-04 会员账号实测建模：rule 残缺（缺 mode /
+            # startInSec 错键 / 关键字段缺失）被前置校验回 9002；
+            # 修正方言后建计划成功，回存 rule 的值字符串化。
+            self.last_saving_submit = dict(form)
+            mode = form.get("mode", [""])[0]
+            try:
+                rule = json.loads(form["rule"][0])
+            except (KeyError, ValueError):
+                rule = None
+            bad = not isinstance(rule, dict) or rule.get("mode") != mode \
+                or "startInSec" in rule
+            if not bad and mode == "custom":
+                bad = rule.get("total") is None or rule.get("start") is None
+            if not bad and mode == "fixedAmount":
+                bad = any(rule.get(k) is None for k in
+                          ("amount", "frequency", "period", "start"))
+            if bad:
+                return json.dumps({"ec": 9002, "em": "请求错误"})
+            stored_rule = {k: (v if k in ("mode", "frequency") else str(v))
+                           for k, v in rule.items()}
+            planid = f"2612046b1250dc9502656{len(self.saving_plans):02d}"
+            plan = {"planid": planid, "userid": "u-test",
+                    "name": form["name"][0],
+                    "rule": json.dumps(stored_rule, ensure_ascii=False),
+                    "status": "1", "transactions": [],
+                    "currency": form.get("currency", ["CNY"])[0],
+                    "remark": form.get("remark", [""])[0]}
+            self.saving_plans.append(plan)
+            return json.dumps({"ec": 200, "data": {
+                "planid": planid, "name": plan["name"],
+                "rule": plan["rule"]}})
         if path == "/saving/deposit":
             dep_id = f"dep{len(self.deposits) + 1}"
             self.deposits[dep_id] = {"plan": form["did"][0],
                                      "amount": form["amount"][0]}
+            for p in self.saving_plans:
+                if str(p.get("planid") or p.get("id")) == form["did"][0] \
+                        and isinstance(p.get("transactions"), list):
+                    p["transactions"].append({
+                        "transid": dep_id, "planid": form["did"][0],
+                        "amount": form["amount"][0],
+                        "time": form["time"][0],
+                        "remark": form.get("remark", [""])[0],
+                        "billid": None})
             return json.dumps({"ec": 200, "data": {"id": dep_id}})
         if path == "/saving/canceldeposit":
             self.deposits.pop(form["did"][0], None)
             return json.dumps({"ec": 200, "data": {}})
         if path == "/saving/delete":
+            did = form["did"][0]
+            plan = next((p for p in self.saving_plans
+                         if str(p.get("planid") or p.get("id")) == did), None)
+            trans = len((plan or {}).get("transactions") or [])
             self.saving_plans = [p for p in self.saving_plans
-                                 if str(p.get("id")) != form["did"][0]]
-            return json.dumps({"ec": 200, "data": {}})
+                                 if str(p.get("planid") or p.get("id")) != did]
+            return json.dumps({"ec": 200, "data": {
+                "result": {"trans": str(trans), "bills": "0"}}})
         if path == "/repeat_task/list":
             page = form.get("page", ["1"])[0]
             rows = self.repeat_tasks if page == "1" else []
@@ -325,6 +372,78 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {}})
         if path == "/installment/prepay":
             return json.dumps({"ec": 200, "data": {"prepaid": True}})
+        if path == "/installment/submit":
+            # 按 2026-12-04 会员账号实测建模：处理器读 @SerializedName
+            # 方言键——缺 starttime 回 8888「请设置首期消费时间」；
+            # 成功响应 {install, bills}，首期账单即时生成进默认账本；
+            # 单期计划 count 满额、status=-1、不进 list。
+            self.last_installment_submit_v = form["v"][0]
+            entity = json.loads(form["v"][0])
+            if entity.get("starttime") is None:
+                return json.dumps({"ec": 8888, "em": "请设置首期消费时间"})
+            idata = entity.get("data") or {}
+            if idata.get("feetype") not in ("ave", "first", "last"):
+                return json.dumps({"ec": 8888, "em": "参数错误：费率类型不正确"})
+            from decimal import Decimal, ROUND_HALF_UP
+            total = Decimal(str(entity["totalmoney"])) \
+                + Decimal(str(entity.get("totalfee", 0)))
+            count = int(entity["totalcount"])
+            per = (total / count).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP)
+            install_id = str(17963625074325552 + len(self.store)
+                             + len(self.installments))
+            bill_id = str(int(install_id) + 77)
+            bill = {"id": bill_id, "userid": "u-test", "bookid": "-1",
+                    "cateid": str(idata.get("cateid")), "type": "0",
+                    "money": str(per), "time": str(entity["starttime"]),
+                    "remark": entity.get("name", ""), "status": "2",
+                    "assetid": str(entity["assetid"]), "fromid": "-1",
+                    "targetid": "-1", "createtime": str(entity["starttime"]),
+                    "updatetime": str(entity["starttime"]), "platform": "0",
+                    "images": [],
+                    "extra": {"flag": 0, "tags": [], "transfee": 0}}
+            self.store[bill_id] = bill
+            done = count <= 1
+            install = {"id": install_id,
+                       "assetid": str(entity["assetid"]),
+                       "count": str(count if done else 1),
+                       "status": "-1" if done else "1",
+                       "packid": "1796362507",
+                       "money": str(entity["money"]),
+                       "totalmoney": str(entity["totalmoney"]),
+                       "totalcount": str(count),
+                       "starttime": str(entity["starttime"]),
+                       "name": entity.get("name", ""), "type": "1",
+                       "data": idata}
+            if not done:
+                self.installments.append(install)
+            return json.dumps({"ec": 200, "data": {
+                "install": install, "bills": [bill]}})
+        if path == "/budget/list":
+            key = (form["bookid"][0], form["flts"][0])
+            return json.dumps({"ec": 200, "data": {
+                "list": [dict(r) for r in self.budgets.get(key, [])],
+                "daystats": None}})
+        if path == "/budget/submitv2":
+            # 按 2026-12-04 会员账号实测建模：changelist 是 (bookid,
+            # flts) 范围的全量替换集；含 money=0 的行回 8888 参数错误。
+            key = (form["bookid"][0], form["flts"][0])
+            changelist = json.loads(form["changelist"][0])
+            self.last_budget_changelist = changelist
+            for row in changelist:
+                if str(row.get("money")) in ("0", "0.0", "0.00"):
+                    return json.dumps({"ec": 8888,
+                                       "em": "保存预算失败，参数错误"})
+            stored = []
+            for row in changelist:
+                row = dict(row)
+                if not row.get("budgetid"):
+                    row["budgetid"] = str(
+                        17963626513087600 + len(self.budgets) * 100
+                        + len(stored))
+                stored.append(row)
+            self.budgets[key] = stored
+            return json.dumps({"ec": 200, "data": {"list": stored}})
         if path == "/category/submitmultiple":
             self.last_submitmultiple_v = form["v"][0]
             items = json.loads(form["v"][0])
@@ -1220,6 +1339,280 @@ class RepeatCreateTest(unittest.TestCase):
         self.assertEqual(server.repeat_tasks, [])
 
 
+class SavingCreateTest(unittest.TestCase):
+    """存钱计划创建（2026-12-04 方言规格落地）：rule 方言、回拉核验、
+    本地参数校验；9002 真因是旧载荷残缺 rule，FakeServer 按实测建模。"""
+
+    def test_create_custom_success_full_cycle(self):
+        client, server = server_client([])
+        out = client.create_saving_plan(
+            "旅行基金", mode="custom", total="3000", start=1798761600)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["name"], "旅行基金")
+        form = server.last_saving_submit
+        self.assertEqual(form["mode"][0], "custom")
+        self.assertNotIn("did", form)
+        rule = json.loads(form["rule"][0])
+        self.assertEqual(rule, {"mode": "custom", "total": 3000.0,
+                                "start": 1798761600})
+        dep = client.saving_deposit(out["id"], "10.00")
+        self.assertTrue(dep["verified"])
+        self.assertIn("trans_id", dep)
+        out_del = client.delete_saving_plan(out["id"])
+        self.assertTrue(out_del["deleted"])
+        # delete 回执带删除计数（实测口径 {"trans": n, "bills": "0"}）
+        self.assertEqual(out_del["result"]["result"]["trans"], "1")
+        self.assertEqual(out_del["result"]["result"]["bills"], "0")
+        self.assertEqual(client.list_saving_plans(), [])
+
+    def test_create_fixed_amount_dialect(self):
+        client, server = server_client([])
+        out = client.create_saving_plan(
+            "月存", mode="fixedAmount", amount="100", frequency="month",
+            period=12, start=1798761600)
+        self.assertTrue(out["verified"])
+        rule = json.loads(server.last_saving_submit["rule"][0])
+        self.assertEqual(rule["mode"], "fixedAmount")
+        self.assertEqual(rule["start"], 1798761600)
+        self.assertNotIn("startInSec", rule)
+        self.assertEqual(rule["frequency"], "month")
+        self.assertEqual(rule["period"], 12)
+        self.assertEqual(rule["amount"], 100.0)
+
+    def test_create_with_raw_rule_escape_hatch(self):
+        client, server = server_client([])
+        out = client.create_saving_plan(
+            "递增计划", mode="daily365",
+            rule={"mode": "daily365", "initialAmount": 1, "increment": 1,
+                  "start": 1798761600, "period": 365})
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["name"], "递增计划")
+
+    def test_create_param_validation_zero_submit(self):
+        client, server = server_client([])
+        bad_calls = [
+            lambda: client.create_saving_plan("", mode="custom", total="1"),
+            lambda: client.create_saving_plan("x", mode="nope", total="1"),
+            lambda: client.create_saving_plan("x", mode="custom"),
+            lambda: client.create_saving_plan("x", mode="custom", total="0"),
+            lambda: client.create_saving_plan("x", mode="custom",
+                                              total="1.005"),
+            lambda: client.create_saving_plan("x", mode="custom", total="1",
+                                              start="abc"),
+            lambda: client.create_saving_plan("x", mode="fixedAmount",
+                                              amount="100"),
+            lambda: client.create_saving_plan("x", mode="fixedAmount",
+                                              amount="100",
+                                              frequency="daily", period=3),
+            lambda: client.create_saving_plan("x", mode="fixedAmount",
+                                              amount="100",
+                                              frequency="month", period=0),
+            lambda: client.create_saving_plan("x", mode="weekly52"),
+            lambda: client.create_saving_plan(
+                "x", mode="custom", total="1",
+                rule={"mode": "fixedAmount"}),
+        ]
+        for call in bad_calls:
+            with self.assertRaises(QianjiError):
+                call()
+        self.assertNotIn("/saving/submit", server.calls)
+        self.assertEqual(server.saving_plans, [])
+
+
+def _seed_credit_asset(server, asset_id="1711207576673", asset_type="2"):
+    server.assets[asset_id] = {
+        "id": asset_id, "name": "民生银行信用卡", "type": asset_type,
+        "money": "-0.15", "status": "0"}
+    return server
+
+
+class InstallmentCreateTest(unittest.TestCase):
+    """分期创建（2026-12-04 方言规格落地）：starttime/feetype 方言、
+    响应 {install, bills} 核验、单期不进 list 的删除口径。"""
+
+    def test_create_single_period_success_and_cleanup(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        out = client.create_installment(
+            "1711207576673", "10", "0.01", 1, 1796400000, name="探针分期")
+        self.assertTrue(out["verified"])
+        # 单期计划创建即完结、不进活跃列表（如实标注）
+        self.assertFalse(out["listed"])
+        self.assertEqual(client.list_installments(), [])
+        self.assertEqual(len(out["bill_ids"]), 1)
+        bill = server.store[out["bill_ids"][0]]
+        self.assertEqual(bill["assetid"], "1711207576673")
+        self.assertEqual(bill["cateid"], "10")
+        self.assertEqual(bill["money"], "0.01")
+        entity = json.loads(server.last_installment_submit_v)
+        self.assertEqual(entity["starttime"], 1796400000)
+        self.assertNotIn("startTimeInSec", entity)
+        self.assertEqual(entity["totalcount"], 1)
+        self.assertEqual(entity["type"], 1)
+        self.assertEqual(entity["data"]["feetype"], "ave")
+        self.assertNotIn("feeType", entity["data"])
+        self.assertEqual(entity["data"]["cateid"], 10)
+        # 已完结计划不在 list：delete 不再误判不存在，返回未核验口径
+        out_del = client.delete_installment(out["id"])
+        self.assertTrue(out_del["deleted"])
+        self.assertFalse(out_del["verified"])
+        self.assertIn("不在活跃列表", out_del["note"])
+        out_bill = client.delete_bill(out["bill_ids"][0])
+        self.assertTrue(out_bill["deleted"])
+
+    def test_create_multi_period_listed_then_delete_verified(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        out = client.create_installment(
+            "1711207576673", "10", "120.00", 12, 1796400000,
+            fee="12", name="一年分期")
+        self.assertTrue(out["verified"])
+        self.assertTrue(out["listed"])
+        # 首期账单金额 = (总额 + 总手续费) / 期数 = 132 / 12 = 11.00
+        bill = server.store[out["bill_ids"][0]]
+        self.assertEqual(bill["money"], "11.00")
+        out_del = client.delete_installment(out["id"])
+        self.assertTrue(out_del["deleted"])
+        self.assertTrue(out_del["verified"])
+        self.assertEqual(client.list_installments(), [])
+
+    def test_create_param_validation_zero_submit(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        _seed_credit_asset(server, asset_id="2001", asset_type="1")
+        bad_calls = [
+            lambda: client.create_installment(
+                "1711207576673", "10", "0", 1, 1796400000),
+            lambda: client.create_installment(
+                "1711207576673", "10", "10.00", 0, 1796400000),
+            lambda: client.create_installment(
+                "1711207576673", "10", "10.00", 3, 1796400000, fee="-1"),
+            lambda: client.create_installment(
+                "1711207576673", "10", "10.00", 3, 1796400000,
+                fee_type="average"),
+            lambda: client.create_installment(
+                "1711207576673", "10", "10.00", 3, "abc"),
+            lambda: client.create_installment(
+                "999999", "10", "10.00", 3, 1796400000),
+            lambda: client.create_installment(
+                "2001", "10", "10.00", 3, 1796400000),
+            lambda: client.create_installment(
+                "1711207576673", "99999", "10.00", 3, 1796400000),
+        ]
+        for call in bad_calls:
+            with self.assertRaises(QianjiError):
+                call()
+        self.assertNotIn("/installment/submit", server.calls)
+        self.assertEqual(server.installments, [])
+
+
+class BudgetWriteTest(unittest.TestCase):
+    """预算写入（2026-12-04 实测口径）：changelist 全量替换——设置/
+    删除都必须先拉全量集合、合并后整集提交，提交集合含未改项。"""
+
+    FLTS = json.dumps({"month": "2027,1"})
+
+    def _seed(self, server):
+        server.budgets[("-1", self.FLTS)] = [
+            {"budgetid": "b1", "bookid": "-1", "cateid": "-1", "flag": "1",
+             "type": "1", "typeinfo": "2027,1", "money": "2740",
+             "used": "100", "count": "0", "userid": "u-test",
+             "notbudget": "0"},
+            {"budgetid": "b2", "bookid": "-1", "cateid": "10", "flag": "2",
+             "type": "1", "typeinfo": "2027,1", "money": "1000",
+             "used": "50", "count": "0", "userid": "u-test",
+             "notbudget": "0", "category": {"id": "10", "name": "三餐"},
+             "createtime": "1700000000"},
+        ]
+        return server
+
+    def test_set_existing_category_merges_full_set(self):
+        client, server = server_client([])
+        self._seed(server)
+        out = client.budget_set(bookid="-1", money="1200", cateid="10",
+                                kind="month", year=2027, month=1)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["budgetid"], "b2")
+        # 提交的 changelist 必须含未改的总预算行（全量替换防误清）
+        submitted = {str(r.get("budgetid")): r
+                     for r in server.last_budget_changelist}
+        self.assertEqual(set(submitted), {"b1", "b2"})
+        self.assertEqual(str(submitted["b1"]["money"]), "2740")
+        self.assertEqual(float(submitted["b2"]["money"]), 1200.0)
+        # toAPIJson 口径：category / createtime 两键被去掉
+        self.assertNotIn("category", submitted["b2"])
+        self.assertNotIn("createtime", submitted["b2"])
+        rows = client.budget_list(bookid="-1", kind="month",
+                                  year=2027, month=1)["list"]
+        self.assertEqual(len(rows), 2)
+
+    def test_set_new_category_and_total(self):
+        client, server = server_client([])
+        self._seed(server)
+        out = client.budget_set(bookid="-1", money="300", cateid="20",
+                                kind="month", year=2027, month=1)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["rows"], 3)
+        out = client.budget_set(bookid="-1", money="3000",
+                                kind="month", year=2027, month=1)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["budgetid"], "b1")
+        self.assertEqual(out["rows"], 3)
+
+    def test_set_into_empty_scope_creates_total(self):
+        client, server = server_client([])
+        out = client.budget_set(bookid="-1", money="500",
+                                kind="month", year=2027, month=3)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["rows"], 1)
+
+    def test_delete_removes_only_target(self):
+        client, server = server_client([])
+        self._seed(server)
+        out = client.budget_delete(bookid="-1", cateid="10",
+                                   kind="month", year=2027, month=1)
+        self.assertTrue(out["deleted"])
+        self.assertEqual(out["remaining"], 1)
+        submitted = server.last_budget_changelist
+        self.assertEqual([str(r.get("budgetid")) for r in submitted],
+                         ["b1"])
+        out = client.budget_delete(bookid="-1",
+                                   kind="month", year=2027, month=1)
+        self.assertTrue(out["deleted"])
+        self.assertEqual(out["remaining"], 0)
+        # 集合清空时 changelist 为 []
+        self.assertEqual(server.last_budget_changelist, [])
+
+    def test_delete_missing_raises(self):
+        client, server = server_client([])
+        self._seed(server)
+        with self.assertRaises(QianjiError) as ctx:
+            client.budget_delete(bookid="-1", cateid="999",
+                                 kind="month", year=2027, month=1)
+        self.assertEqual(ctx.exception.code, "BUDGET_NOT_FOUND")
+        self.assertNotIn("/budget/submitv2", server.calls)
+
+    def test_set_param_validation_zero_submit(self):
+        client, server = server_client([])
+        self._seed(server)
+        for call in (
+                lambda: client.budget_set(bookid="-1", money="0",
+                                          kind="month", year=2027, month=1),
+                lambda: client.budget_set(bookid="-1", money="-5",
+                                          kind="month", year=2027, month=1),
+                lambda: client.budget_set(bookid="-1", money="1.005",
+                                          kind="month", year=2027, month=1),
+                lambda: client.budget_set(bookid="-1", money="100",
+                                          kind="quarter", year=2027),
+        ):
+            with self.assertRaises(QianjiError):
+                call()
+        self.assertNotIn("/budget/submitv2", server.calls)
+
+
 class ReadonlyResearchTest(unittest.TestCase):
     def test_user_cards_and_import_and_account(self):
         client, server = server_client([])
@@ -1737,6 +2130,12 @@ class EntitlementGateTest(unittest.TestCase):
     def test_member_gated_ops_blocked_with_zero_requests(self):
         ops = [
             ("预算", lambda c: c.budget_list("-1", "month", 2026, 1)),
+            ("预算", lambda c: c.budget_set("-1", "100.00", None,
+                                            "month", 2026, 1)),
+            ("预算", lambda c: c.budget_delete("-1", None,
+                                               "month", 2026, 1)),
+            ("存钱计划", lambda c: c.create_saving_plan(
+                "新计划", mode="custom", total="100")),
             ("存钱计划", lambda c: c.saving_deposit("sp1", "1.00")),
             ("存钱计划", lambda c: c.saving_cancel_deposit("d1")),
             ("存钱计划", lambda c: c.delete_saving_plan("sp1")),
@@ -1745,6 +2144,8 @@ class EntitlementGateTest(unittest.TestCase):
             ("周期记账", lambda c: c.toggle_repeat_task("rt1")),
             ("周期记账", lambda c: c.delete_repeat_task("rt1")),
             ("周期记账", lambda c: c.reset_repeat_count("rt1")),
+            ("分期管理", lambda c: c.create_installment(
+                "1711207576673", "10", "100.00", 3, 1796400000)),
             ("分期管理", lambda c: c.delete_installment("in1")),
             ("分期管理", lambda c: c.prepay_installment({"id": "in1"})),
             ("多账本", lambda c: c.set_book_hidden("100", True)),

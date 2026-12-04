@@ -933,6 +933,26 @@ def cmd_saving_delete(client, args):
     return 0
 
 
+def _epoch_arg(value):
+    """epoch 秒参数：纯数字按 epoch 秒用，否则按 YYYY-MM-DD（当天中午 +08）转。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.isdigit():
+        return int(text)
+    return _date_when(text)
+
+
+def cmd_saving_create(client, args):
+    out = client.create_saving_plan(
+        args.name, mode=args.mode, total=args.total, amount=args.amount,
+        frequency=args.frequency, period=args.period,
+        start=_epoch_arg(args.start), end=_epoch_arg(args.end),
+        currency=args.currency, remark=args.remark)
+    emit(args, out, f"已新建存钱计划并核验通过：{out['name']}（id={out['id']}）")
+    return 0
+
+
 def cmd_repeat_create(client, args):
     bill_type = 1 if args.income else 0
     _pull_id, filter_id = resolve_book(client, args.book)
@@ -988,6 +1008,86 @@ def cmd_installment_prepay(client, args):
         raise QianjiError("PARAM", "--payload 必须是 JSON 对象字符串")
     out = client.prepay_installment(payload)
     emit(args, out, "已提交分期提前还款")
+    return 0
+
+
+def _resolve_asset_id(client, ref):
+    """资产按 ID 或精确名称解析（分期创建用）。"""
+    assets = client.list_assets(include_hidden=True)
+    for a in assets:
+        if str(a.get("id")) == str(ref):
+            return str(a.get("id"))
+    for a in assets:
+        if a.get("name") == ref:
+            return str(a.get("id"))
+    raise QianjiError("ASSET", f"找不到资产「{ref}」")
+
+
+def cmd_installment_create(client, args):
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    bookid = filter_id if filter_id is not None else "-1"
+    cate = client.resolve_category(bookid, args.category, 0)
+    asset_id = _resolve_asset_id(client, args.asset)
+    out = client.create_installment(
+        asset_id=asset_id, cateid=str(cate["id"]), total_money=args.money,
+        total_count=args.count, start_time=_epoch_arg(args.start),
+        name=args.name, fee=args.fee, fee_type=args.fee_type,
+        remark=args.remark)
+    emit(args, out,
+         f"已新建分期计划并核验通过：{out['id']}｜共 {args.count} 期"
+         f"｜总额 {args.money}｜分类 {cate.get('name')}"
+         f"｜自动生成账单 {len(out['bill_ids'])} 笔")
+    return 0
+
+
+def _budget_period_args(args):
+    """与 budget 命令同口径：只给 --year 为年预算，否则按月（缺省本月）。"""
+    if args.year and not args.month:
+        return "year", args.year, None
+    if args.month:
+        y, m = (int(x) for x in args.month.split("-"))
+    else:
+        import datetime
+        now = datetime.datetime.now()
+        y, m = now.year, now.month
+    return "month", y, m
+
+
+def _resolve_budget_cateid(client, bookid, category):
+    """预算分类按 ID 或精确名称解析（不限收支类型，查全量目录）。"""
+    if category is None:
+        return None
+    cats = client.list_categories(bookid=bookid)
+    for c in cats:
+        if str(c.get("id")) == str(category):
+            return str(c["id"])
+    named = [c for c in cats if c.get("name") == category]
+    if len(named) == 1:
+        return str(named[0]["id"])
+    raise QianjiError("CATEGORY", f"找不到分类「{category}」")
+
+
+def cmd_budget_set(client, args):
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    bookid = filter_id if filter_id is not None else "-1"
+    cateid = _resolve_budget_cateid(client, bookid, args.category)
+    kind, y, m = _budget_period_args(args)
+    out = client.budget_set(bookid=bookid, money=args.money, cateid=cateid,
+                            kind=kind, year=y, month=m)
+    target = args.category or "总预算"
+    emit(args, out, f"已设置预算并核验通过：{target}｜{out['money']}")
+    return 0
+
+
+def cmd_budget_delete(client, args):
+    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
+    bookid = filter_id if filter_id is not None else "-1"
+    cateid = _resolve_budget_cateid(client, bookid, args.category)
+    kind, y, m = _budget_period_args(args)
+    out = client.budget_delete(bookid=bookid, cateid=cateid,
+                               kind=kind, year=y, month=m)
+    target = args.category or "总预算"
+    emit(args, out, f"已删除预算并核验通过：{target}")
     return 0
 
 
@@ -1250,6 +1350,21 @@ def build_parser():
     sp.add_argument("--month", help="YYYY-MM（缺省 = 本月）")
     sp.add_argument("--year", type=int, help="YYYY（只给年 = 年预算）")
     sp.set_defaults(fn=cmd_budget)
+
+    sp = sub.add_parser("budget-set", help="设置预算（会员功能；不带 --category 为总预算；全量替换语义、自动合并现有集合）")
+    common(sp)
+    sp.add_argument("--money", required=True, help="预算金额，最多两位小数（须大于 0，删除用 budget-delete）")
+    sp.add_argument("--category", help="分类名或 ID（缺省 = 总预算）")
+    sp.add_argument("--month", help="YYYY-MM（缺省 = 本月）")
+    sp.add_argument("--year", type=int, help="YYYY（只给年 = 年预算）")
+    sp.set_defaults(fn=cmd_budget_set)
+
+    sp = sub.add_parser("budget-delete", help="删除一条预算（会员功能；不带 --category 为总预算）")
+    common(sp)
+    sp.add_argument("--category", help="分类名或 ID（缺省 = 总预算）")
+    sp.add_argument("--month", help="YYYY-MM（缺省 = 本月）")
+    sp.add_argument("--year", type=int, help="YYYY（只给年 = 年预算）")
+    sp.set_defaults(fn=cmd_budget_delete)
 
     sp = sub.add_parser("add", help="记一笔账（支出/收入，写入后自动核验）")
     common(sp)
@@ -1634,6 +1749,22 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_saving_delete)
 
+    sp = sub.add_parser("saving-create", help="新建存钱计划（会员功能，写入后自动核验）")
+    sp.add_argument("--name", required=True, help="计划名称")
+    sp.add_argument("--mode", default="custom",
+                    choices=["custom", "fixedAmount"],
+                    help="规则类型：custom 目标金额型（缺省）/ fixedAmount 定额周期型；其余 mode 的 rule 字段集未实测、未开放")
+    sp.add_argument("--total", help="custom：目标总金额")
+    sp.add_argument("--amount", help="fixedAmount：每期金额")
+    sp.add_argument("--frequency", help="fixedAmount：周期 day/week/month/quarter/year")
+    sp.add_argument("--period", help="fixedAmount：期数（正整数）")
+    sp.add_argument("--start", help="开始时间：epoch 秒或 YYYY-MM-DD（缺省现在）")
+    sp.add_argument("--end", help="custom：结束时间：epoch 秒或 YYYY-MM-DD（可选）")
+    sp.add_argument("--currency", help="币种（可选，缺省服务端默认）")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_saving_create)
+
     sp = sub.add_parser("repeat-create", help="新建周期记账任务（会员功能，写入后自动核验）")
     common(sp)
     sp.add_argument("--money", required=True, help="每期金额，最多两位小数")
@@ -1676,6 +1807,20 @@ def build_parser():
     sp.add_argument("--payload", required=True, help="提前还款参数 JSON 对象字符串")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_installment_prepay)
+
+    sp = sub.add_parser("installment-create", help="新建分期计划（会员功能，须挂信用卡资产，写入后自动核验）")
+    common(sp)
+    sp.add_argument("--asset", required=True, help="信用卡资产 ID 或名称")
+    sp.add_argument("--money", required=True, help="分期总金额，最多两位小数")
+    sp.add_argument("--category", required=True, help="分类名或 ID")
+    sp.add_argument("--count", required=True, type=int, help="总期数（正整数）")
+    sp.add_argument("--start", required=True, help="首期消费时间：YYYY-MM-DD 或 epoch 秒")
+    sp.add_argument("--fee", default="0", help="总手续费（缺省 0）")
+    sp.add_argument("--fee-type", default="ave", choices=["ave", "first", "last"],
+                    help="手续费分摊：ave 平均（缺省）/ first 首期 / last 末期")
+    sp.add_argument("--name", help="计划名称（缺省取备注或「分期」）")
+    sp.add_argument("--remark", help="备注")
+    sp.set_defaults(fn=cmd_installment_create)
 
     sp = sub.add_parser("cards", help="卡包卡片列表（银行卡/存折/债券/信用卡卡号整理器）")
     sp.add_argument("--json", action="store_true")

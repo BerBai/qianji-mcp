@@ -248,8 +248,8 @@ def _env_em(ec, em):
 
 
 class MembershipTranslationTest(unittest.TestCase):
-    """服务端码翻译（兜底层）：会员门槛的 8888/9002 翻成 MEMBERSHIP，
-    其余情形（版本门槛、通用 9002、登录失败）保持原有报错口径。"""
+    """服务端码翻译（兜底层）：会员门槛的 8888 翻成 MEMBERSHIP，
+    其余情形（版本门槛、9002、登录失败）保持原有报错口径。"""
 
     def _client(self, path, ec, em):
         fake = FakeTransport()
@@ -290,14 +290,15 @@ class MembershipTranslationTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "QIANJI_8888")
             self.assertIn(em, ctx.exception.message)
 
-    def test_9002_saving_family_translated(self):
+    def test_9002_saving_family_not_translated(self):
+        # 2026-12-04 结案：存钱写家族当年的 9002 真因是旧载荷方言
+        # 错误（rule 缺 mode 键、startInSec 应为 start），修正载荷后
+        # 会员账号全链路通过；9002 不再按「疑似会员门槛」翻译，
+        # 与通用路径一样原样抛出 QIANJI_9002。
         client = self._client("/saving/deposit", 9002, "")
         with self.assertRaises(QianjiError) as ctx:
             client.call("/saving/deposit", {})
-        self.assertEqual(ctx.exception.code, "MEMBERSHIP")
-        self.assertIn("存钱计划", ctx.exception.message)
-        # 2026-12-04 终身会员账号仍回 9002，「会员门槛」猜测已被推翻。
-        self.assertIn("推翻", ctx.exception.message)
+        self.assertEqual(ctx.exception.code, "QIANJI_9002")
 
     def test_9002_generic_path_not_translated(self):
         client = self._client("/asset/statend", 9002, "参数错误")

@@ -135,6 +135,38 @@ def tool_budget(args):
     return result
 
 
+def _budget_cateid_arg(client, bookid, args):
+    """预算目标分类：cateid 直传优先；category 传名/ID 时按支出分类解析。"""
+    if args.get("cateid") not in (None, ""):
+        return str(args["cateid"])
+    if args.get("category") not in (None, ""):
+        cate = client.resolve_category(bookid, str(args["category"]), 0)
+        return str(cate["id"])
+    return None
+
+
+def tool_budget_set(args):
+    client = get_client()
+    if args.get("money") in (None, ""):
+        raise QianjiError("PARAM", "设置预算需要 money（金额，须大于 0）")
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    cateid = _budget_cateid_arg(client, bookid, args)
+    return client.budget_set(
+        bookid=bookid, money=str(args["money"]), cateid=cateid,
+        kind=str(args.get("kind", "month")),
+        year=args.get("year"), month=args.get("month"))
+
+
+def tool_budget_delete(args):
+    client = get_client()
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    cateid = _budget_cateid_arg(client, bookid, args)
+    return client.budget_delete(
+        bookid=bookid, cateid=cateid,
+        kind=str(args.get("kind", "month")),
+        year=args.get("year"), month=args.get("month"))
+
+
 def _resolve_book_id(client, book_arg):
     if not book_arg:
         return "-1"
@@ -631,6 +663,22 @@ def tool_book_members(args):
     return {"members": client.book_members(bookid)}
 
 
+def tool_create_saving_plan(args):
+    if not args.get("name"):
+        raise QianjiError("PARAM", "新建存钱计划需要 name（计划名称）")
+    mode = str(args.get("mode", "custom"))
+    rule = args.get("rule")
+    if rule is not None and not isinstance(rule, dict):
+        raise QianjiError("PARAM", "rule 须为对象（整表自备时）")
+    return get_client().create_saving_plan(
+        str(args["name"]), mode=mode,
+        total=args.get("total"), amount=args.get("amount"),
+        frequency=args.get("frequency"), period=args.get("period"),
+        start=args.get("start"), end=args.get("end"),
+        currency=args.get("currency"), remark=args.get("remark"),
+        icon=args.get("icon"), color=args.get("color"), rule=rule)
+
+
 def tool_saving_deposit(args):
     if not args.get("id") or args.get("money") in (None, ""):
         raise QianjiError("PARAM", "存入需要计划 id 与 money")
@@ -699,6 +747,27 @@ def tool_reset_repeat_count(args):
     if not args.get("id"):
         raise QianjiError("PARAM", "需要周期任务 id")
     return get_client().reset_repeat_count(str(args["id"]))
+
+
+def tool_create_installment(args):
+    client = get_client()
+    if not args.get("asset_id") or args.get("money") in (None, ""):
+        raise QianjiError("PARAM", "新建分期需要 asset_id（信用卡资产 ID）与 money（总金额）")
+    if not args.get("category"):
+        raise QianjiError("PARAM", "新建分期需要 category（分类名或 ID）")
+    if not args.get("count") or not args.get("start_date"):
+        raise QianjiError("PARAM", "新建分期需要 count（总期数）与 start_date（首期消费日期）")
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    cate = client.resolve_category(bookid, str(args["category"]), 0)
+    created = client.create_installment(
+        asset_id=str(args["asset_id"]), cateid=str(cate["id"]),
+        total_money=str(args["money"]), total_count=args["count"],
+        start_time=_when_from_date(str(args["start_date"])),
+        name=args.get("name"), fee=args.get("fee", 0),
+        fee_type=str(args.get("fee_type", "ave")),
+        remark=args.get("remark"))
+    created["category_name"] = cate.get("name")
+    return created
 
 
 def tool_delete_installment(args):
@@ -912,6 +981,42 @@ TOOLS = [
             },
         },
         "handler": tool_budget,
+    },
+    {
+        "name": "qianji_budget_set",
+        "description": "设置一条预算（写入，会员功能）。money 金额（须大于 0）必填；不带 category/cateid 为总预算，给出则为该分类的分类预算（category 为支出分类名或 ID，cateid 为直传分类 ID）；book/bookid 账本（缺省默认账本）；kind=month 需 year+month、kind=year 需 year。服务端 changelist 为 (账本, 周期) 范围全量替换集，工具会先拉全量集合合并后整集提交、不会误清其它预算，写入后回拉核验目标金额与其余行无损",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "money": {"type": "string"},
+                "category": {"type": "string"},
+                "cateid": {"type": "string"},
+                "book": {"type": "string"},
+                "bookid": {"type": "string"},
+                "kind": {"type": "string", "enum": ["month", "year"]},
+                "year": {"type": "integer"},
+                "month": {"type": "integer"},
+            },
+            "required": ["money"],
+        },
+        "handler": tool_budget_set,
+    },
+    {
+        "name": "qianji_budget_delete",
+        "description": "删除一条预算（写入，会员功能）。不带 category/cateid 删总预算，给出则删该分类的预算；book/bookid 账本（缺省默认账本）；kind=month 需 year+month、kind=year 需 year。删除经全量替换集剔除该行实现，工具会回拉核验其余预算无损",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string"},
+                "cateid": {"type": "string"},
+                "book": {"type": "string"},
+                "bookid": {"type": "string"},
+                "kind": {"type": "string", "enum": ["month", "year"]},
+                "year": {"type": "integer"},
+                "month": {"type": "integer"},
+            },
+        },
+        "handler": tool_budget_delete,
     },
     {
         "name": "qianji_add_bill",
@@ -1540,8 +1645,37 @@ TOOLS = [
         "handler": tool_book_members,
     },
     {
+        "name": "qianji_create_saving_plan",
+        "description": "新建存钱计划（写入，会员功能）。name 计划名必填；mode 缺省 custom（目标金额型，需 total 目标总金额，start/end 为 epoch 秒、start 缺省现在）；mode=fixedAmount 为定额周期型（需 amount 每期金额、frequency 周期 day/week/month/quarter/year、period 期数）；其余 mode（fixedAmount12/36、daily365、weekly52、reverseWeekly52、random）的 rule 字段集未实测，可经 rule 参数自备整表 rule 对象（rule.mode 须与 mode 一致）。载荷为 App 实体 @SerializedName 方言（2026-12-04 会员账号实测打通），写入后回拉列表核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "mode": {"type": "string",
+                         "enum": ["fixedAmount", "fixedAmount12",
+                                  "fixedAmount36", "daily365", "weekly52",
+                                  "reverseWeekly52", "random", "custom"]},
+                "total": {"type": "string"},
+                "amount": {"type": "string"},
+                "frequency": {"type": "string",
+                              "enum": ["day", "week", "month", "quarter",
+                                       "year"]},
+                "period": {"type": "integer"},
+                "start": {"type": "integer"},
+                "end": {"type": "integer"},
+                "currency": {"type": "string"},
+                "remark": {"type": "string"},
+                "icon": {"type": "string"},
+                "color": {"type": "string"},
+                "rule": {"type": "object"},
+            },
+            "required": ["name"],
+        },
+        "handler": tool_create_saving_plan,
+    },
+    {
         "name": "qianji_saving_deposit",
-        "description": "向存钱计划存入一笔（写入；计划须先在 App 里创建）。id 计划 ID，money 金额，remark/date 可选",
+        "description": "向存钱计划存入一笔（写入）。id 计划 ID，money 金额，remark/date 可选。存入不生成账本账单，写入后回拉计划 transactions 核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1632,8 +1766,31 @@ TOOLS = [
         "handler": tool_reset_repeat_count,
     },
     {
+        "name": "qianji_create_installment",
+        "description": "新建分期计划（写入，会员功能；须挂信用卡资产）。asset_id 信用卡资产 ID、money 分期总金额、category 分类名或 ID、count 总期数、start_date 首期消费日期 yyyy-MM-dd 必填；fee 总手续费（缺省 0）、fee_type 分摊方式 ave 平均（缺省）/first/last、name 计划名、remark 备注、book 账本名或 ID 可选。载荷为 App 实体 @SerializedName 方言（starttime/feetype，2026-12-04 会员账号实测打通）；创建会立即生成首期账单（返回 bill_ids），核验以提交响应 {install, bills} 为准（单期计划创建即完结、不进分期列表，listed 字段如实标注）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "string"},
+                "money": {"type": "string"},
+                "category": {"type": "string"},
+                "count": {"type": "integer"},
+                "start_date": {"type": "string"},
+                "fee": {"type": "string"},
+                "fee_type": {"type": "string",
+                             "enum": ["ave", "first", "last"]},
+                "name": {"type": "string"},
+                "remark": {"type": "string"},
+                "book": {"type": "string"},
+            },
+            "required": ["asset_id", "money", "category", "count",
+                         "start_date"],
+        },
+        "handler": tool_create_installment,
+    },
+    {
         "name": "qianji_delete_installment",
-        "description": "删除分期计划（写入）。回拉核验消失",
+        "description": "删除分期计划（写入）。活跃列表中的计划回拉核验消失；单期/已满额计划不在列表中，删除请求照常提交但无法回拉核验（返回 verified=false 并注明）。删除计划不删已生成的账单",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string"}},
