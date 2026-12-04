@@ -2,20 +2,17 @@
 # -*- coding: utf-8 -*-
 """
 钱迹 MCP：纯 Python 标准库实现 MCP stdio（JSON-RPC），零第三方依赖。
-工具：
-  qianji_status     登录态 + 账本列表 + 主币种（/client/init）
-  qianji_books      账本列表与成员（/book/list）
-  qianji_bills      按账本+日期范围拉账单（/syncv2/pull 全量分页后本地过滤）
-  qianji_categories 分类层级（/category/listv2 全量目录）
-  qianji_budget     月/年预算与剩余（/budget/list）
-  qianji_stats      本地统计（不对上游发统计请求，上游无此 API）
-  qianji_add_bill   记一笔普通账单（唯一写工具；写入后回拉核验才算成功）
+工具清单见本文件末尾的 TOOLS：包含查询工具与写工具，具体读写权限由
+QIANJI_MCP_READ_ONLY 控制。默认只读；显式设置 QIANJI_MCP_READ_ONLY=0
+才允许写操作。破坏性工具在写模式下还要求 confirm=true。
 
-会话来自同目录 session.json（由 login.py 生成，0600）。未登录时工具返回明确错误，
-不会假装空数据。
+会话来自 session_store.py 管理的 session.json（0600）。未登录时工具返回明确
+错误，不会假装空数据。
 """
 import json
+import os
 import sys
+from copy import deepcopy
 
 from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
 from .session_store import load_session
@@ -25,6 +22,76 @@ PROTOCOL_VERSION = "2024-11-05"
 from . import __version__  # noqa: E402
 
 SERVER_INFO = {"name": "qianji", "version": __version__}
+
+
+# 默认只读；只有显式设置为 0/false/no/off 才允许写操作。
+_WRITE_ENABLED_VALUES = {"0", "false", "no", "off"}
+
+
+def _read_only_mode():
+    value = os.environ.get("QIANJI_MCP_READ_ONLY")
+    return str(value).strip().lower() not in _WRITE_ENABLED_VALUES
+
+
+READ_ONLY_TOOLS = {
+    "qianji_status",
+    "qianji_books",
+    "qianji_bills",
+    "qianji_categories",
+    "qianji_budget",
+    "qianji_currencies",
+    "qianji_assets",
+    "qianji_debts",
+    "qianji_saving_plans",
+    "qianji_repeat_tasks",
+    "qianji_installments",
+    "qianji_tags",
+    "qianji_search_bills",
+    "qianji_export_bills_csv",
+    "qianji_find_duplicates",
+    "qianji_category_delete_check",
+    "qianji_category_icons",
+    "qianji_asset_delete_check",
+    "qianji_asset_info",
+    "qianji_asset_types",
+    "qianji_banks",
+    "qianji_book_members",
+    "qianji_book_invite_code",
+    "qianji_book_info_by_code",
+    "qianji_book_types",
+    "qianji_user_cards",
+    "qianji_import_template",
+    "qianji_import_platforms",
+    "qianji_import_packs",
+    "qianji_import_pack_bills",
+    "qianji_login_records",
+    "qianji_user_profile",
+    "qianji_stats",
+}
+
+
+DESTRUCTIVE_TOOLS = {
+    "qianji_budget_delete",
+    "qianji_delete_bill",
+    "qianji_finish_loan",
+    "qianji_delete_category",
+    "qianji_delete_asset",
+    "qianji_batch_modify_bills",
+    "qianji_batch_delete_bills",
+    "qianji_delete_tag_group",
+    "qianji_delete_tag",
+    "qianji_archive_tag",
+    "qianji_upgrade_reimbursement",
+    "qianji_cancel_reimbursement",
+    "qianji_delete_saving_plan",
+    "qianji_saving_cancel_deposit",
+    "qianji_delete_repeat_task",
+    "qianji_reset_repeat_count",
+    "qianji_delete_installment",
+    "qianji_prepay_installment",
+    "qianji_delete_user_card",
+    "qianji_import_delete_pack",
+}
 
 
 def get_client():
@@ -171,12 +238,20 @@ def _resolve_book_id(client, book_arg):
     if not book_arg:
         return "-1"
     books = client.book_list(include_hidden=True)
+    ref = str(book_arg)
     for b in books:
-        if str(b.get("bookid")) == str(book_arg):
-            return str(book_arg)
-    for b in books:
-        if b.get("name") == book_arg:
-            return str(b.get("bookid"))
+        if str(b.get("bookid")) == ref:
+            return ref
+    matches = [b for b in books
+               if b.get("name") is not None and str(b.get("name")) == ref]
+    if len(matches) > 1:
+        candidates = [str(b.get("bookid")) for b in matches]
+        raise QianjiError(
+            "BOOK_AMBIGUOUS",
+            f"账本名称「{book_arg}」匹配到多个账本：{', '.join(candidates)}；请改用 bookid",
+        )
+    if matches:
+        return str(matches[0].get("bookid"))
     raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」")
 
 
@@ -361,9 +436,21 @@ def tool_delete_category(args):
 
 
 def _asset_by_ref(client, ref):
-    for a in client.list_assets(include_hidden=True):
-        if a["id"] == str(ref) or a.get("name") == ref:
+    target = str(ref)
+    assets = client.list_assets(include_hidden=True)
+    for a in assets:
+        if str(a.get("id")) == target:
             return a
+    matches = [a for a in assets
+               if a.get("name") is not None and str(a.get("name")) == target]
+    if len(matches) > 1:
+        candidates = [str(a.get("id")) for a in matches]
+        raise QianjiError(
+            "ASSET_AMBIGUOUS",
+            f"资产名称「{ref}」匹配到多个资产：{', '.join(candidates)}；请改用资产 ID",
+        )
+    if matches:
+        return matches[0]
     raise QianjiError("ASSET_NOT_FOUND", f"找不到资产「{ref}」")
 
 
@@ -394,15 +481,27 @@ def tool_delete_asset(args):
     ref = str(args["asset"])
     try:
         asset_id = _asset_by_ref(client, ref)["id"]
-    except QianjiError:
-        # 已结清的借贷不在普通资产列表里，回退到借贷列表解析
-        asset_id = None
-        for row in client.list_debts():
-            if row["id"] == ref or row.get("name") == ref:
-                asset_id = row["id"]
-                break
-        if asset_id is None:
+    except QianjiError as e:
+        if e.code != "ASSET_NOT_FOUND":
             raise
+        # 已结清的借贷不在普通资产列表里，回退到借贷列表解析
+        debts = client.list_debts()
+        id_matches = [row for row in debts if str(row.get("id")) == ref]
+        if id_matches:
+            asset_id = id_matches[0]["id"]
+        else:
+            name_matches = [row for row in debts
+                            if row.get("name") is not None
+                            and str(row.get("name")) == ref]
+            if len(name_matches) > 1:
+                candidates = [str(row.get("id")) for row in name_matches]
+                raise QianjiError(
+                    "ASSET_AMBIGUOUS",
+                    f"借贷名称「{ref}」匹配到多个资产：{', '.join(candidates)}；请改用资产 ID",
+                )
+            if not name_matches:
+                raise
+            asset_id = name_matches[0]["id"]
     return client.delete_asset(asset_id)
 
 
@@ -797,7 +896,8 @@ def tool_book_types(args):
 
 
 def tool_user_cards(args):
-    return {"cards": get_client().list_user_cards()}
+    return {"cards": get_client().list_user_cards(
+        include_sensitive=bool(args.get("include_sensitive", False)))}
 
 
 def tool_create_user_card(args):
@@ -806,7 +906,8 @@ def tool_create_user_card(args):
     return {"card": get_client().create_user_card(
         cardno=str(args["cardno"]), card_type=args.get("type", 0),
         bank=str(args.get("bank", "")), owner=str(args.get("owner", "")),
-        remark=str(args.get("remark", "")))}
+        remark=str(args.get("remark", "")),
+        include_sensitive=bool(args.get("include_sensitive", False)))}
 
 
 def tool_update_user_card(args):
@@ -814,7 +915,8 @@ def tool_update_user_card(args):
         raise QianjiError("PARAM", "改卡片需要卡片 id")
     return {"card": get_client().update_user_card(
         str(args["id"]), cardno=args.get("cardno"), card_type=args.get("type"),
-        bank=args.get("bank"), owner=args.get("owner"), remark=args.get("remark"))}
+        bank=args.get("bank"), owner=args.get("owner"), remark=args.get("remark"),
+        include_sensitive=bool(args.get("include_sensitive", False)))}
 
 
 def tool_delete_user_card(args):
@@ -1835,13 +1937,18 @@ TOOLS = [
     },
     {
         "name": "qianji_user_cards",
-        "description": "卡包卡片列表（只读；usercard：银行卡/存折/债券/信用卡的卡号整理器，非资产）",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "卡包卡片列表（只读；usercard：银行卡/存折/债券/信用卡的卡号整理器，非资产）。卡号默认脱敏，include_sensitive=true 才返回完整卡号",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_sensitive": {"type": "boolean"},
+            },
+        },
         "handler": tool_user_cards,
     },
     {
         "name": "qianji_create_user_card",
-        "description": "新建卡包卡片（写入）。cardno 卡号必填；type 0=普通（默认）/1=信用卡/2=存折/3=债券/4=其他；bank/owner/remark 可选。服务端会给卡号加空格分段。写入后回拉核验",
+        "description": "新建卡包卡片（写入）。cardno 卡号必填；type 0=普通（默认）/1=信用卡/2=存折/3=债券/4=其他；bank/owner/remark 可选。卡号默认脱敏，include_sensitive=true 才在返回中显示完整卡号。服务端会给卡号加空格分段。写入后回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1850,6 +1957,7 @@ TOOLS = [
                 "bank": {"type": "string"},
                 "owner": {"type": "string"},
                 "remark": {"type": "string"},
+                "include_sensitive": {"type": "boolean"},
             },
             "required": ["cardno"],
         },
@@ -1857,7 +1965,7 @@ TOOLS = [
     },
     {
         "name": "qianji_update_user_card",
-        "description": "修改卡包卡片（写入）。id 必填；cardno/type/bank/owner/remark 只改给出的项。写入后回拉核验",
+        "description": "修改卡包卡片（写入）。id 必填；cardno/type/bank/owner/remark 只改给出的项。卡号默认脱敏，include_sensitive=true 才在返回中显示完整卡号。写入后回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1867,6 +1975,7 @@ TOOLS = [
                 "bank": {"type": "string"},
                 "owner": {"type": "string"},
                 "remark": {"type": "string"},
+                "include_sensitive": {"type": "boolean"},
             },
             "required": ["id"],
         },
@@ -2025,6 +2134,29 @@ TOOLS = [
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 
 
+def _tool_annotations(name):
+    return {
+        "readOnlyHint": name in READ_ONLY_TOOLS,
+        "destructiveHint": name in DESTRUCTIVE_TOOLS,
+    }
+
+
+def _listed_tool(tool):
+    item = {
+        "name": tool["name"],
+        "description": tool["description"],
+        "inputSchema": deepcopy(tool["inputSchema"]),
+        "annotations": _tool_annotations(tool["name"]),
+    }
+    if tool["name"] in DESTRUCTIVE_TOOLS:
+        properties = item["inputSchema"].setdefault("properties", {})
+        properties["confirm"] = {
+            "type": "boolean",
+            "description": "破坏性操作必须显式传 true 才会执行",
+        }
+    return item
+
+
 def make_result(payload):
     return {
         "content": [
@@ -2059,13 +2191,15 @@ def handle(request):
     if method == "ping":
         return {"jsonrpc": "2.0", "id": rid, "result": {}}
     if method == "tools/list":
+        read_only = _read_only_mode()
         return {
             "jsonrpc": "2.0",
             "id": rid,
             "result": {
                 "tools": [
-                    {k: t[k] for k in ("name", "description", "inputSchema")}
+                    _listed_tool(t)
                     for t in TOOLS
+                    if not read_only or t["name"] in READ_ONLY_TOOLS
                 ]
             },
         }
@@ -2079,6 +2213,30 @@ def handle(request):
                 "jsonrpc": "2.0",
                 "id": rid,
                 "result": make_error(f"未知工具：{name}"),
+            }
+        if not isinstance(args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": make_error("[PARAM] arguments 必须是对象"),
+            }
+        if _read_only_mode() and name not in READ_ONLY_TOOLS:
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": make_error(
+                    "[READ_ONLY] MCP 当前为只读模式；如需启用写工具，"
+                    "请显式设置 QIANJI_MCP_READ_ONLY=0 后重启服务"
+                ),
+            }
+        if name in DESTRUCTIVE_TOOLS and args.get("confirm") is not True:
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": make_error(
+                    f"[CONFIRM_REQUIRED] {name} 是破坏性操作；"
+                    "请确认目标后以 confirm=true 重新调用"
+                ),
             }
         try:
             payload = tool["handler"](args)

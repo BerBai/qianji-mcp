@@ -902,6 +902,28 @@ class SubmitCreateTest(unittest.TestCase):
         found = client.resolve_category("-1", "目录分类", 0)
         self.assertEqual(str(found["id"]), str(created["id"]))
 
+    def test_resolve_category_prefers_id_over_same_name(self):
+        client, server = server_client([])
+        server.categories = [
+            {"id": "101", "name": "目标分类", "type": "0", "bookid": "-1"},
+            {"id": "202", "name": "101", "type": "0", "bookid": "-1"},
+        ]
+        found = client.resolve_category("-1", "101", 0)
+        self.assertEqual(found["id"], "101")
+
+    def test_resolve_category_rejects_ambiguous_name(self):
+        client, server = server_client([])
+        server.categories = [
+            {"id": "301", "name": "重名分类", "type": "0", "bookid": "-1"},
+            {"id": "302", "name": "重名分类", "type": "0", "bookid": "-1"},
+        ]
+        with self.assertRaises(QianjiError) as ctx:
+            client.resolve_category("-1", "重名分类", 0)
+        self.assertEqual(ctx.exception.code, "CATEGORY_AMBIGUOUS")
+        self.assertIn("id=301", ctx.exception.message)
+        self.assertIn("id=302", ctx.exception.message)
+        self.assertIn("name=重名分类", ctx.exception.message)
+
 
 class LoanTest(unittest.TestCase):
     def test_create_borrow_and_lend(self):
@@ -1073,6 +1095,26 @@ class CurrencyBatchTest(unittest.TestCase):
         client, _ = server_client([bill])
         with self.assertRaises(QianjiError):
             client.batch_modify_bills([bill["id"]], remark="x")
+
+    def test_batch_modify_refuses_other_users_bill_locally(self):
+        bill = dict(PLAIN_BILL, userid="other-user")
+        client, server = server_client([bill])
+        with self.assertRaises(QianjiError) as ctx:
+            client.batch_modify_bills([bill["id"]], remark="越权修改")
+        self.assertEqual(ctx.exception.code, "OWNERSHIP")
+        self.assertEqual(server.calls, ["/syncv2/pull"])
+        self.assertNotIn("/billbatch/modify", server.calls)
+        self.assertEqual(server.store[bill["id"]]["remark"], "原备注")
+
+    def test_batch_delete_refuses_other_users_bill_locally(self):
+        bill = dict(PLAIN_BILL, userid="other-user")
+        client, server = server_client([bill])
+        with self.assertRaises(QianjiError) as ctx:
+            client.batch_delete_bills([bill["id"]])
+        self.assertEqual(ctx.exception.code, "OWNERSHIP")
+        self.assertEqual(server.calls, ["/syncv2/pull"])
+        self.assertNotIn("/billbatch/deletev2", server.calls)
+        self.assertIn(bill["id"], server.store)
 
     def test_asset_hide_show(self):
         client, _ = server_client([])
@@ -1818,17 +1860,45 @@ class V080Test(unittest.TestCase):
         client, server = server_client([])
         c1 = client.create_user_card("6222020200112233", card_type=0, bank="测试银行")
         self.assertTrue(c1["verified"])
-        self.assertEqual(c1["cardno"], "6222 0202 0011 2233")
+        self.assertEqual(c1["cardno"], "**** **** **** 2233")
         c2 = client.create_user_card("6222020200112244", card_type=1, bank="测试银行")
         out = client.reorder_user_cards([c2["id"], c1["id"]])
         self.assertTrue(out["verified"])
         self.assertEqual([c["id"] for c in server.cards], [c2["id"], c1["id"]])
         edited = client.update_user_card(c1["id"], remark="改备注")
         self.assertTrue(edited["verified"])
+        self.assertEqual(edited["cardno"], "**** **** **** 2233")
         self.assertEqual(edited["remark"], "改备注")
+        # 修改只传备注时，内部回填必须使用完整卡号而不是掩码。
+        self.assertEqual(server.cards[1]["cardno"], "6222 0202 0011 2233")
         out = client.delete_user_card(c1["id"])
         self.assertTrue(out["deleted"])
         self.assertEqual([c["id"] for c in client.list_user_cards()], [c2["id"]])
+
+    def test_usercard_masking_handles_dict_envelope(self):
+        client, _server = server_client([])
+        client._list_user_cards_raw = lambda: {
+            "list": [{"id": "c1", "cardno": "6222 0202 0011 2299"}],
+            "count": "1",
+        }
+        out = client.list_user_cards()
+        self.assertEqual(out["count"], "1")
+        self.assertEqual(out["list"][0]["cardno"], "**** **** **** 2299")
+
+    def test_usercard_masking_is_opt_out(self):
+        client, server = server_client([])
+        created = client.create_user_card(
+            "6222020200112255", include_sensitive=True)
+        self.assertEqual(created["cardno"], "6222 0202 0011 2255")
+        self.assertEqual(
+            client.list_user_cards()[0]["cardno"], "**** **** **** 2255")
+        self.assertEqual(
+            client.list_user_cards(include_sensitive=True)[0]["cardno"],
+            "6222 0202 0011 2255")
+        edited = client.update_user_card(
+            created["id"], remark="保留完整卡号", include_sensitive=True)
+        self.assertEqual(edited["cardno"], "6222 0202 0011 2255")
+        self.assertEqual(server.cards[0]["cardno"], "6222 0202 0011 2255")
 
     def test_asset_statend_hidden_only(self):
         client, server = server_client([])

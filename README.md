@@ -9,12 +9,15 @@
 
 ## 特性
 
-- **查询 + 常用写操作**：记账（含外币与批量导入）、改账、删账、退款、报销/取消报销、转账、信用卡还款、资产增删改、分类增删改（含子分类）、标签全套。每次写入后自动回拉核验，核验通过才算成功。使用标签功能时工具会自动开启账号标签开关（tagon），无需手动开启。
+- **查询 + 常用写操作**：记账（含外币与批量导入）、改账、删账、退款、报销/取消报销、转账、信用卡还款、资产增删改、分类增删改（含子分类）、标签全套。多数写入后自动回拉核验；无法回拉的少数场景会明确返回 `verified=false` 或“未确认”。使用标签功能时工具会自动开启账号标签开关（tagon），无需手动开启。
+- **MCP 默认只读**：MCP 服务器默认只允许只读工具调用；只有设置 `QIANJI_MCP_READ_ONLY=0` 后才允许写。写模式下，删除、批量改账/删账、账号迁移、删包等危险工具还要求显式传入 `confirm=true`。
 - **零依赖**：只用 Python 3 标准库，系统自带 `python3` 即可运行，不需要 venv / pip install。
 - **金额无损**：ID 与金额全程按字符串 + Decimal 处理，不用 float。
 - **诚实报错**：上游返回未知结构时直接报错，绝不把异常说成「没有数据」；写入结果不明确时报「未确认」，绝不谎报成功。
 
 ## 工具一览
+
+> 下表包含读写工具。MCP 默认只读，写工具需设置 `QIANJI_MCP_READ_ONLY=0`；危险工具还需 `confirm=true`。
 
 | 工具 | 作用 |
 |---|---|
@@ -41,8 +44,8 @@
 | `qianji_tags` | 标签组与标签列表 |
 | `qianji_create_tag_group` / `qianji_update_tag_group` / `qianji_delete_tag_group` | **标签组增删改** |
 | `qianji_create_tag` / `qianji_update_tag` / `qianji_delete_tag` / `qianji_archive_tag` | **标签增删改与归档** |
-| `qianji_batch_modify_bills` | **批量改账**（统一改分类/备注/日期/账本/标签/flag，逐笔核验） |
-| `qianji_batch_delete_bills` | **批量删账** |
+| `qianji_batch_modify_bills` | **批量改账**（仅本人创建的账单；统一改分类/备注/日期/账本/标签/flag，逐笔核验） |
+| `qianji_batch_delete_bills` | **批量删账**（仅本人创建的账单） |
 | `qianji_set_asset_hidden` | **隐藏/显示资产** |
 | `qianji_saving_plans` / `qianji_repeat_tasks` / `qianji_installments` | 存钱计划 / 周期记账 / 分期计划列表（只读） |
 | `qianji_debts` | 借入/借出记录 |
@@ -71,7 +74,7 @@
 | `qianji_delete_installment` / `qianji_prepay_installment` | **分期删除/提前还款** |
 | `qianji_budget_set` / `qianji_budget_delete` | **设置/删除预算**（会员功能；总预算或分类预算，全量替换语义、先拉全量合并后整集提交） |
 | `qianji_book_invite_code` / `qianji_book_info_by_code` | 共享账本邀请码生成 / 按邀请码查账本（只读） |
-| `qianji_user_cards` | 卡包卡片列表（银行卡/存折/债券/信用卡卡号整理器，非资产） |
+| `qianji_user_cards` | 卡包卡片列表（银行卡/存折/债券/信用卡卡号整理器，非资产；卡号默认脱敏） |
 | `qianji_create_user_card` / `qianji_update_user_card` / `qianji_delete_user_card` / `qianji_reorder_user_cards` | **卡包卡片增删改与排序** |
 | `qianji_reorder_categories` | **分类排序**（数字嵌套数组，第一组为顶层分类） |
 | `qianji_create_credit_asset` | **新建信用卡资产**（账单日/还款日/出账日归属开关/额度） |
@@ -147,6 +150,13 @@ command = "qianji-mcp"
 
 会话过期时重跑 `qianji login` 再重启客户端会话即可。
 
+### 4. MCP 安全默认值
+
+- **默认只读**：MCP 服务器默认以只读模式运行。需要写操作时，在 MCP 客户端为该 server 设置 `QIANJI_MCP_READ_ONLY=0`（通常写入客户端的 `env` 配置）；未设置或其他值均为只读。
+- **危险操作确认**：写模式下，删除、批量改账/删账、账号迁移、删包等危险工具还要求 MCP 调用参数 `confirm=true`；未提供或为 `false` 时会被拒绝。CLI 危险命令需要 `--yes`，或在交互终端中确认。
+- **敏感字段**：银行卡号默认脱敏。CLI 的卡包查询使用 `--show-sensitive`，MCP 的卡包查询使用 `include_sensitive=true`，才会返回完整卡号。
+- **上下文边界**：MCP 工具返回的账单、资产、共享账本成员、卡包、个人资料和登录记录等数据会发送给 MCP 客户端，并可能进入模型上下文、客户端日志或会话历史。请只在可信客户端中使用，避免把输出粘贴到公开渠道。
+
 ## 命令行（CLI）
 
 终端里直接查（与 MCP 工具同一口径）：
@@ -175,13 +185,13 @@ qianji asset-add --name 现金钱包 --money 100    # 新建资产（写入后�
 qianji asset-edit --id <资产ID> --money 250     # 改资产余额/名称等
 qianji asset-delete --id <资产ID>               # 删资产
 qianji asset-hide --id <资产ID>                 # 隐藏资产（asset-show 恢复）
-qianji batch-modify --ids <ID1,ID2> --category 餐饮   # 批量改账
-qianji batch-delete --ids <ID1,ID2>             # 批量删账
+qianji batch-modify --ids <ID1,ID2> --category <分类ID>   # 批量改账（仅本人账单）
+qianji batch-delete --ids <ID1,ID2>             # 批量删账（仅本人账单）
 qianji savings                                  # 存钱计划（只读）
 qianji repeats                                  # 周期记账任务（只读）
 qianji installments                             # 分期计划（只读）
-qianji transfer --from 现金钱包 --to 银行卡 --money 100   # 转账（--fee/--discount 可选）
-qianji repay --from 银行卡 --to 信用卡 --money 500        # 信用卡还款
+qianji transfer --from <转出资产ID> --to <转入资产ID> --money 100   # 转账（--fee/--discount 可选）
+qianji repay --from <还款资产ID> --to <信用卡资产ID> --money 500        # 信用卡还款
 qianji category-add --name 宠物                 # 新建支出一级分类
 qianji category-add --name 猫粮 --parent 宠物   # 新建子分类
 qianji category-edit --id <分类ID> --name 宠物用品        # 改分类
@@ -200,8 +210,8 @@ qianji category-move --id <子分类ID> --parent <父分类ID>  # 子分类迁�
 qianji category-level --id <分类ID>             # 子分类升为一级（--parent 则降级）
 qianji category-delete-check --id <分类ID>      # 删分类前检查
 qianji asset-info --id <资产ID>                 # 资产详情
-qianji asset-reorder --ids 银行卡,现金钱包      # 资产排序
-qianji book-hide --book 第二账本                # 隐藏账本（book-show 恢复）
+qianji asset-reorder --ids <资产ID1>,<资产ID2>  # 资产排序
+qianji book-hide --book <账本ID>                # 隐藏账本（book-show 恢复）
 qianji book-members --book 日常收支             # 共享账本成员
 qianji saving-create --name 旅行基金 --total 3000   # 新建存钱计划（--mode fixedAmount 为定额周期型）
 qianji saving-deposit --id <计划ID> --money 100 # 存钱计划存入
@@ -210,8 +220,9 @@ qianji repeat-toggle --id <任务ID>              # 周期任务开关
 qianji installment-create --asset <信用卡资产ID> --money 1200 --category 餐饮 --count 12 --start 2027-01-01  # 新建分期计划
 qianji installment-delete --id <分期ID>         # 删除分期计划
 qianji budget-set --money 3000 --month 2026-11  # 设置总预算（会员功能；--category 分类名 = 分类预算）
-qianji budget-delete --category 餐饮 --month 2026-11  # 删除一条分类预算
-qianji cards                                    # 用户卡片（只读）
+qianji budget-delete --category <分类ID> --month 2026-11  # 删除一条分类预算
+qianji cards                                    # 用户卡片（只读；卡号默认脱敏）
+qianji cards --show-sensitive                   # 显示完整卡号（仅限可信终端）
 qianji import-platforms                         # 第三方导入平台全表（只读，服务端下发）
 qianji import-template --out tpl.csv            # 获取官方 13 列导入模板（缺省打印到 stdout）
 qianji import-file --file tpl.csv --pt 模板导入  # 第三方导入（--pt 可传平台码或平台名）
@@ -240,7 +251,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-190 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
+218 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户前端拦截的零请求断言、会员放行、8888 会员翻译兜底）。
 
 ## 版本规范
 
@@ -294,7 +305,10 @@ python3 -m unittest discover -s tests -v
 ## 写操作提示
 
 - 删除账单、资产、分类、批量删除和删除导入包均可能不可恢复；首次使用建议在测试账本验证，或先导出备份。
+- 批量改账和批量删账只允许操作当前账号本人创建的账单；共享账本中其他成员创建的账单会被本地拒绝。
+- 写/删除目标优先使用 ID。按名称解析时，如果命中多个账本、资产或分类，工具会拒绝执行并要求改用 ID。
 - 写入后工具会回拉核验，但网络中断或上游异常仍可能导致结果不确定；遇到“未确认”不要盲目重试，先查询实际状态。
+- CLI 危险命令默认要求交互确认；非交互环境请显式加 `--yes`。
 
 ## 使用边界与免责声明
 
