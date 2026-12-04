@@ -2109,7 +2109,7 @@ def _seed_tags(server, count, group_id="g1"):
 
 
 class EntitlementGateTest(unittest.TestCase):
-    """权限边界（Pai 2026-12-04）：普通用户的越权操作在前端拦截、
+    """权限边界（2026-12-04）：普通用户的越权操作在前端拦截、
     被拦操作自身零业务请求；会员档位放行（上限按未验处理、保留核验）。"""
 
     def _warmed_free_client(self, bills=()):

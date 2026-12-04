@@ -10,7 +10,7 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 
 ### Fixed
 
-- **存钱/分期的会员前端拦截摘除（实测无门槛、原拦截是拦错）**：v0.11.0 给存钱写入与分期管理加了普通用户前端拦截，但免费账号的结论一直被旧载荷的方言错误污染、从未用修正载荷验过。2026-12-04 在免费测试账号用现 client 原样载荷复核（详档 FREE-TIER-PROBE-20261204）：存钱 submit/deposit/delete 全链路通过、列表归零；分期 submit 成功、首期账单自动生成、删账单后信用卡余额还原——**两项均无会员门槛**。现摘除 `create_saving_plan` / `saving_deposit` / `saving_cancel_deposit` / `delete_saving_plan` 与 `create_installment` / `delete_installment` / `prepay_installment` 的 `_require_member` 拦截，ENTITLEMENTS 两项 free 改「可用」并写入实测证据，`MEMBER_GATED_PATHS` 同步摘除存钱/分期路径（兜底翻译不再把这两族的空文案 8888 误翻成会员门槛）；CLI/MCP/README/接口文档的「会员功能」措辞同步改准。
+- **存钱/分期的会员前端拦截摘除（实测无门槛、原拦截是拦错）**：v0.11.0 给存钱写入与分期管理加了普通用户前端拦截，但免费账号的结论一直被旧载荷的方言错误污染、从未用修正载荷验过。2026-12-04 在免费测试账号用现 client 原样载荷复核（免费账号实测）：存钱 submit/deposit/delete 全链路通过、列表归零；分期 submit 成功、首期账单自动生成、删账单后信用卡余额还原——**两项均无会员门槛**。现摘除 `create_saving_plan` / `saving_deposit` / `saving_cancel_deposit` / `delete_saving_plan` 与 `create_installment` / `delete_installment` / `prepay_installment` 的 `_require_member` 拦截，ENTITLEMENTS 两项 free 改「可用」并写入实测证据，`MEMBER_GATED_PATHS` 同步摘除存钱/分期路径（兜底翻译不再把这两族的空文案 8888 误翻成会员门槛）；CLI/MCP/README/接口文档的「会员功能」措辞同步改准。
 - **预算门槛口径坐实（拦截保留）**：同批复核中，免费账号 /budget/list 回 8888「请升级会员后再使用此功能」，`budget_set` 写流程第一步拉全量集合即被拒——预算读+写门槛坐实，ENTITLEMENTS「预算」evidence 改为免费账号实测被拒的坐实口径，拦截不变。
 - **分期回执核验误报 WRITE_UNCONFIRMED（回执 money 口径）**：免费账号实测发现 submit 回执 `install.money` 恒为 0（服务端回执字段口径、不回带提交金额；计划实际已建成、首期账单生成与卡余额变动均可证），旧核验拿它与提交金额比对必误报，且异常在返回前抛出、计划 id 未能捕获（已完结的单期计划不进 list，无从按 id 删除）。现核验判据改为：install 的 assetid/totalcount/totalmoney 逐项一致、starttime 与 data.cateid 在回执回带时一致、生成账单的资产/分类/每期分摊额（(总额+总手续费)/期数）一致，`money` 不再参与比对；并先捕获 install.id 再做核验，核验不过时错误信息带 id 供调用方核查/删除、勿直接重试。FakeServer 回执同步建模 money=0，新增会员/免费两档回归测试各一例。
 
@@ -78,7 +78,7 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 ### Fixed
 
 - **重复文件导入的报错不再误导**：同一份文件已确认落账后再次提交，服务端按**文件内容**判重、回 ec=8888 + 「此文件已经导入过，请勿重复导入」——8888 的缺省翻译是「登录失败」，会把用户带偏。现 `call()` 层先于缺省翻译拦截该组合，抛 `IMPORT_REPEAT_FILE` 并给出处理指引（删原包或改文件内容）。2026-12-04 实测坐实：同 key、同内容换 key、确认后重提四种形态均验证；APK 里的客户端常量 `ERROR_REPEAT_FILE=8001` 全程未出现，服务端现行口径以 8888+文案为准。
-- **packbills 已知限制依据修正**：定性由「网页通道未开放」改为研究结论——该 action 在官方 App 4.5.6 里是零调用的死代码、生产服务端未注册，工具的请求构造与 App 等价、并非调错（RESEARCH-import-apk.md）。行为不变（仍客户端侧 UNSUPPORTED、不发请求），client/CLI/MCP/README/接口文档五处文案已统一。
+- **packbills 已知限制依据修正**：定性由「网页通道未开放」改为研究结论——该 action 在官方 App 4.5.6 里是零调用的死代码、生产服务端未注册，工具的请求构造与 App 等价、并非调错（APK 调用链研究）。行为不变（仍客户端侧 UNSUPPORTED、不发请求），client/CLI/MCP/README/接口文档五处文案已统一。
 
 ### Notes
 
@@ -120,7 +120,7 @@ Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘�
 
 ### Notes
 
-- 实测证据：离线测试 126 个全过（含权限边界新增 19 个：档位判定、普通用户前端拦截的零请求断言——预热档位缓存后被拦操作在 FakeServer 侧请求计数为 0、会员放行、8888/9002 翻译兜底）。真实账号实测（`qj_verify_v080.py`）11/13 PASS：标签组与单标签新建、批量改 tags+flag、分类 reorder3、信用卡资产、usercard 全周期、导入全链路、statend、改名往返、清理与终态回基线均 PASS；仅 B2/B3 两项 FAIL——脚本预期「一笔账单挂 2 个标签」，与服务端多标签丢弃 extra 的实测行为冲突（详见 Fixed 第三条）；后经 Pai 在 App 实证，单标签为普通用户权限口径（每笔限 1 个标签），口径已定，按此发布。权限边界专项实测（2026-12-04，零写脏）：测试账号档位识别为 free（vip 三字段 -1）、标签计数 4 与账号实际一致、2 标签建账被提交前拦截且账单数前后不变、预算读取被前端拦截（MEMBERSHIP，未发请求）。
+- 实测证据：离线测试 126 个全过（含权限边界新增 19 个：档位判定、普通用户前端拦截的零请求断言——预热档位缓存后被拦操作在 FakeServer 侧请求计数为 0、会员放行、8888/9002 翻译兜底）。真实账号实测（`qj_verify_v080.py`）11/13 PASS：标签组与单标签新建、批量改 tags+flag、分类 reorder3、信用卡资产、usercard 全周期、导入全链路、statend、改名往返、清理与终态回基线均 PASS；仅 B2/B3 两项 FAIL——脚本预期「一笔账单挂 2 个标签」，与服务端多标签丢弃 extra 的实测行为冲突（详见 Fixed 第三条）；后经 App 实证，单标签为普通用户权限口径（每笔限 1 个标签），口径已定，按此发布。权限边界专项实测（2026-12-04，零写脏）：测试账号档位识别为 free（vip 三字段 -1）、标签计数 4 与账号实际一致、2 标签建账被提交前拦截且账单数前后不变、预算读取被前端拦截（MEMBERSHIP，未发请求）。
 - MCP 工具 76 → 86（新增 10 个）。
 
 ## [0.7.0] - 2026-12-03

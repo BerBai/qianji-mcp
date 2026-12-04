@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-钱迹只读 CLI（命令名 qianji）：与 MCP 工具同一套口径，终端里直接查。
+钱迹 CLI（命令名 qianji）：与 MCP 工具同一套口径，终端里直接查询与写入。
 
   qianji login          # 首次登录（密码无回显，只发 MD5）
   qianji status         # 登录态与账本
@@ -15,7 +15,7 @@
 约定：
 - 不带 --book = 全部账本合计；--book 可填账本名（精确匹配）或 bookid。
 - 查询命令都支持 --json 输出机器可读结果。
-- 只读：与客户端一样，代码里没有任何写接口。
+- 查询与写入共用同一套客户端口径；写入结果以回拉核验为准。
 """
 import argparse
 import getpass
@@ -1309,7 +1309,7 @@ def cmd_logout(_client, _args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="qianji", description="钱迹只读 CLI（与 MCP 同口径）")
+    p = argparse.ArgumentParser(prog="qianji", description="钱迹 CLI（与 MCP 同口径）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp, month=False, book=True):
