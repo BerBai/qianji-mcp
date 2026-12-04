@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""钱迹只读 CLI / MCP：纯 Python 标准库，零第三方依赖。"""
+"""钱迹 CLI / MCP：纯 Python 标准库，零第三方依赖。"""
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _dist_version
 

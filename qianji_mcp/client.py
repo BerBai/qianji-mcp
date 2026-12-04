@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-钱迹私有后端只读客户端（网页登录画像）。
+钱迹私有后端客户端（网页登录画像）。
 
 协议研究参考：cloverstd/qianji-bridge 的公开文档与接口笔记，
 以及 fangzhengjin/qianji-mcp 的客户端画像（交叉核对于 2026-12-03）。
@@ -36,8 +36,7 @@ import urllib.parse
 
 BASE_URL = "https://api.qianjiapp.com"
 
-# 分类在 App 侧的出现时延（2026-12-03 研究确证，
-# goals/qianji-bookkeeping-integration/hidden_files/RESEARCH-category-sync.md）：
+# 分类在 App 侧的出现时延（2026-12-03 研究确证）：
 # App 分类只存本地库，全量拉 /category/listv2 更新，但非强制刷新有本地
 # 30 分钟节流；账单页下拉刷新不碰分类。建分类后已登录设备最迟约 30 分钟
 # 后打开记账页时才自动出现，立即看需去分类管理页下拉刷新或重新登录。
@@ -58,7 +57,7 @@ PROFILE = {
     "devname": "MCP",
 }
 
-# 需要 htoken: 1 的路径（只读版实际使用 /syncv2/pull 与 /tag/list）
+# 需要 htoken: 1 的路径（读路径使用 /syncv2/pull 与 /tag/list，写路径使用 /bill/syncall）
 HTOKEN_PATHS = {"/syncv2/pull", "/bill/syncall", "/tag/list"}
 
 EC_MESSAGES = {
@@ -69,24 +68,24 @@ EC_MESSAGES = {
 }
 
 # ---------- 普通用户 vs 会员：权限边界（单一事实源） ----------
-# Pai 2026-12-04 指示：把权限边界落到工具里——普通用户的越权操作在
+# 权限边界：把普通用户可执行的操作落到工具层——越权操作在
 # 前端（client 层）发出任何业务请求之前就拦掉；服务端 8888/9002 的
 # 翻译只作兜底（档位识别不了或服务端规则变化时）。README 与接口文档
 # 的同名表格与本表保持一致，改口径先改这里。
-# 证据分级：实证 = Pai 在 App 亲验或本工具在测试账号实测；官方清单 =
-# Pai 提供的官方会员页截图所列会员功能；未验 = 无会员账号、未实测。
+# 证据分级：实证 = App 亲验或本工具在测试账号实测；官方清单 =
+# 官方会员页所列会员功能；未验 = 无会员账号、未实测。
 FREE_TAG_LIMIT = 6  # 普通用户标签总数上限（实证）
 
 ENTITLEMENTS = [
     {"feature": "标签总数", "free": f"上限 {FREE_TAG_LIMIT} 个",
      "member": "未验",
-     "evidence": "实证：Pai App 亲验 + 2026-12-03 探针堆到 7 个后 App 标签页空白",
+     "evidence": "实证：App 亲验 + 2026-12-03 探针堆到 7 个后 App 标签页空白",
      "enforcement": "create_tag 提交前计数拦截（普通用户口径）"},
     {"feature": "每笔账单标签数", "free": "限 1 个", "member": "可用",
-     "evidence": "实证：Pai App 亲验 + 服务端行为吻合（免费 2 个以上整段 extra 被丢弃）；2026-12-04 会员账号双标签账单回拉两 ID 齐全",
+     "evidence": "实证：App 亲验 + 服务端行为吻合（免费 2 个以上整段 extra 被丢弃）；2026-12-04 会员账号双标签账单回拉两 ID 齐全",
      "enforcement": "新建/改账/批量改账提交前拦截（普通用户口径）"},
     {"feature": "预算", "free": "不可用（服务端回 8888）", "member": "可用",
-     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）；2026-12-04 会员账号 /budget/list 正常返回；同日测试账本内 /budget/submitv2 建/删分类预算实测成功（changelist 为 (bookid, flts) 范围全量替换集，删除=整集剔除、空集传 \"[]\"）；2026-12-04 免费账号用现 client 复核坐实：/budget/list 回 8888「请升级会员后再使用此功能」，budget_set 写流程第一步拉全量集合即被拒——读+写门槛坐实（FREE-TIER-PROBE-20261204）",
+     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）；2026-12-04 会员账号 /budget/list 正常返回；同日测试账本内 /budget/submitv2 建/删分类预算实测成功（changelist 为 (bookid, flts) 范围全量替换集，删除=整集剔除、空集传 \"[]\"）；2026-12-04 免费账号用现 client 复核坐实：/budget/list 回 8888「请升级会员后再使用此功能」，budget_set 写流程第一步拉全量集合即被拒——读+写门槛坐实（免费账号实测）",
      "enforcement": "budget_list / budget_set / budget_delete 前端拦截；服务端 8888 翻译兜底"},
     {"feature": "多账本（创建/隐藏/排序）", "free": "不可用（创建回 8888）",
      "member": "可用",
@@ -99,7 +98,7 @@ ENTITLEMENTS = [
      "evidence": "官方清单 + 实测坐实：2026-12-04 会员账号按实体 @SerializedName 方言载荷（data.start / repeat.value / fromid / targetid）提交成功、回拉一致、删除干净；免费账号未实测创建、维持保守拦截",
      "enforcement": "create/toggle/delete/reset_repeat 前端拦截（普通用户口径）"},
     {"feature": "分期管理", "free": "可用", "member": "可用",
-     "evidence": "官方清单曾列会员功能，但实测无门槛：2026-12-04 会员账号按实体 @SerializedName 方言载荷（starttime / feetype=\"ave\"）/installment/submit 实测成功：首期账单自动生成、可定位可删、信用卡余额还原；单期计划创建即完结、不进 list（status=-1）；同日免费测试账号同载荷实测提交成功、生成账单可删、余额还原——无会员门槛（FREE-TIER-PROBE-20261204）",
+     "evidence": "官方清单曾列会员功能，但实测无门槛：2026-12-04 会员账号按实体 @SerializedName 方言载荷（starttime / feetype=\"ave\"）/installment/submit 实测成功：首期账单自动生成、可定位可删、信用卡余额还原；单期计划创建即完结、不进 list（status=-1）；同日免费测试账号同载荷实测提交成功、生成账单可删、余额还原——无会员门槛（免费账号实测）",
      "enforcement": "无前端拦截（免费/会员均可写，2026-12-04 免费账号实测坐实）"},
     {"feature": "存钱计划（写入）", "free": "可用",
      "member": "可用",
@@ -898,7 +897,7 @@ class QianjiClient:
         return created
 
     def _check_tag_count(self, tag_ids):
-        """权限边界：普通用户每笔账单只能挂 1 个标签（Pai App 实证，
+        """权限边界：普通用户每笔账单只能挂 1 个标签（App 实证，
         与服务端行为吻合）：extra.tags 传 2 个以上时服务端会丢弃整段
         extra——新建账单丢标签、改账还会连带清掉账单原有的标签与
         flag（2026-12-03 实测，25+ 种编码变体一致）。这是免费档的
@@ -1538,7 +1537,7 @@ class QianjiClient:
             if key == "paydate":
                 # 2026-12-04 实测：提交 "5d"（次月 5 号）后，服务端在提交
                 # 回执与 /asset/info 里都只回 "5"（d 后缀不经 API 回显），
-                # 但 App 端显示的还款日口径正确（Pai 当日亲验）。故 paydate
+                # 但 App 端显示的还款日口径正确（App 当日亲验）。故 paydate
                 # 核验按去掉 d 后缀的日号比对，不再把 "5d" vs "5" 误报为
                 # 回拉不一致（此前真卡建成却报 WRITE_UNCONFIRMED）。
                 same = str(got.get(key)).rstrip("d") == str(value).rstrip("d")
@@ -3046,7 +3045,7 @@ class QianjiClient:
     def import_pack_bills(self, pack_id, page=1):
         """某个导入包内的账单列表——已知限制，不发请求直接报错。
 
-        定性（2026-12-04 APK 深挖，RESEARCH-import-apk.md）：端点
+        定性（2026-12-04 APK 深挖）：端点
         /import/packbills {did, page} 在官方 App 4.5.6 里是**零调用的
         死代码**（全仓交叉引用扫描无任何调用方，签名还停留在 did 用
         int 的老形态），生产服务端根本没有注册这个 action——工具的
@@ -3327,7 +3326,7 @@ class QianjiClient:
     def _require_member(self, feature, suspected=False):
         """前端拦截：会员功能在普通用户口径下不发任何业务请求、直接拦下。
 
-        这是主防线（Pai 2026-12-04 口径）；服务端 8888/9002 的翻译
+        这是主防线（2026-12-04 口径）；服务端 8888/9002 的翻译
         （call 层）只作兜底。档位为 member 才放行；free 与 unknown
         一律按普通用户保守口径拦截。
         """
@@ -3517,7 +3516,7 @@ class QianjiClient:
 
         开关在账号配置 userconfigs.tagon（经 /client/init 回拉）。与报销
         的一次性迁移 upgradev2 不同，tagon 只是普通用户开关、可开可关、
-        无不可逆风险；Pai 2026-12-03 拍板：写标签 / 给账单挂标签时自动
+        无不可逆风险；2026-12-03 决策：写标签 / 给账单挂标签时自动
         开启、不再加确认门槛。已开启直接返回；未开启调
         /user/updateconfig 置 1 并回拉确认，回拉仍不是 1 报
         WRITE_UNCONFIRMED。结果在实例内缓存，避免每次都拉 init。
@@ -3584,7 +3583,7 @@ class QianjiClient:
 
     def tag_count(self):
         """当前账号标签总数（/tag/list 全组计数，含已归档——归档标签
-        仍在列表中占位；上限口径与 Pai 实测的超限事故一致）。"""
+        仍在列表中占位；上限口径与实测的超限事故一致）。"""
         return sum(len(g.get("tags") or []) for g in self.list_tags())
 
     def _check_tag_total_limit(self):
