@@ -45,6 +45,7 @@ def make_client(fake):
         session={"uid": "", "utoken": "", "devid": "mac-0123456789abcdef"},
         fetcher=fake,
         now_ms=lambda: 1700000000000,
+        sleeper=lambda s: None,  # 离线测试不真睡（9002 退避/限速）
     )
 
 
@@ -181,6 +182,28 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(json.loads(seen["flts"]), {"month": "2026,1"})
         self.assertEqual(out["list"][0]["remaining"], "874.50")
 
+    def test_budget_row_without_used_defaults_to_zero(self):
+        # 2026-12-04 会员账号实测：个别预算行不带 used 字段，此前缺 used
+        # 即报 BUDGET_STRUCTURE 是客户端校验过严；缺失按 0 计。
+        fake = FakeTransport()
+
+        def budget(headers, body):
+            return envelope({"list": [
+                {"budgetid": "1", "money": "1000", "used": "125.50", "flag": 1},
+                {"budgetid": "2", "money": "500", "flag": 1},
+            ]})
+
+        fake.add("/budget/list", budget)
+        fake.add("/client/init", lambda h, b: envelope({
+            "userinfo": {"id": "1", "name": "t", "viptype": "1",
+                         "vipstart": "1700000000", "vipend": "4999999999"},
+            "userconfigs": {}, "books": []}))
+        client = make_client(fake)
+        client.session = {"uid": "1", "utoken": "t", "devid": "mac-0"}
+        out = client.budget_list(bookid="-1", kind="month", year=2026, month=12)
+        self.assertEqual(out["list"][1]["used"], "0")
+        self.assertEqual(out["list"][1]["remaining"], "500")
+
     def test_empty_structure_is_error_not_empty(self):
         fake = FakeTransport()
         fake.add("/book/list", lambda h, b: envelope({"unexpected": []}))
@@ -255,19 +278,107 @@ class MembershipTranslationTest(unittest.TestCase):
             client.call("/budget/list", {})
         self.assertEqual(ctx.exception.code, "QIANJI_8888")
 
+    def test_8888_validation_wording_on_gated_path_not_translated(self):
+        # 2026-12-04 会员账号实测：门控路径上的 8888 也可能是纯参数校验
+        # （请选择账本 / 此分类不存在 / 请设置开始执行日期），仅凭路径
+        # 翻成「会员未开通」是误标；上游文案应原样抛出。
+        for em in ("请选择账本", "参数错误：此分类不存在3- 308125",
+                   "请设置开始执行日期"):
+            client = self._client("/repeat_task/submit", 8888, em)
+            with self.assertRaises(QianjiError) as ctx:
+                client.call("/repeat_task/submit", {})
+            self.assertEqual(ctx.exception.code, "QIANJI_8888")
+            self.assertIn(em, ctx.exception.message)
+
     def test_9002_saving_family_translated(self):
         client = self._client("/saving/deposit", 9002, "")
         with self.assertRaises(QianjiError) as ctx:
             client.call("/saving/deposit", {})
         self.assertEqual(ctx.exception.code, "MEMBERSHIP")
         self.assertIn("存钱计划", ctx.exception.message)
-        self.assertIn("未坐实", ctx.exception.message)
+        # 2026-12-04 终身会员账号仍回 9002，「会员门槛」猜测已被推翻。
+        self.assertIn("推翻", ctx.exception.message)
 
     def test_9002_generic_path_not_translated(self):
         client = self._client("/asset/statend", 9002, "参数错误")
         with self.assertRaises(QianjiError) as ctx:
             client.call("/asset/statend", {})
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
+
+
+class PacingAndThrottleRetryTest(unittest.TestCase):
+    """请求频率优化（2026-12-04）：相邻请求最小间隔 + 纯读路径在
+    ec=9002 时退避重试、写路径绝不自动重试。"""
+
+    def _client(self, fake, **kw):
+        kw.setdefault("now_ms", lambda: 1700000000000)
+        return QianjiClient(
+            session={"uid": "", "utoken": "", "devid": "mac-0123456789abcdef"},
+            fetcher=fake, **kw)
+
+    def test_pacing_sleeps_deficit_between_calls(self):
+        fake = FakeTransport()
+        fake.add("/asset/list", lambda h, b: envelope({"list": [], "groups": []}))
+        sleeps = []
+        ticks = iter([100.0, 100.25, 100.25, 101.5, 101.5])
+        client = self._client(fake, min_interval=1.0,
+                              sleeper=sleeps.append,
+                              clock=lambda: next(ticks))
+        client.call("/asset/list")
+        client.call("/asset/list")
+        client.call("/asset/list")
+        # 第 2 次调用时只过了 0.25s，须补 0.75s；第 3 次已过 1.25s，不睡。
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.75)
+
+    def test_pacing_disabled_with_zero_interval(self):
+        fake = FakeTransport()
+        fake.add("/asset/list", lambda h, b: envelope({"list": [], "groups": []}))
+        sleeps = []
+        client = self._client(fake, min_interval=0, sleeper=sleeps.append,
+                              clock=lambda: 0.0)
+        client.call("/asset/list")
+        client.call("/asset/list")
+        self.assertEqual(sleeps, [])
+
+    def test_read_path_retries_on_9002_with_backoff(self):
+        fake = FakeTransport()
+        state = {"n": 0}
+
+        def flaky(h, b):
+            state["n"] += 1
+            if state["n"] < 3:
+                return envelope(None, ec=9002)
+            return envelope({"list": [], "groups": []})
+
+        fake.add("/asset/list", flaky)
+        sleeps = []
+        client = self._client(fake, min_interval=0, sleeper=sleeps.append,
+                              clock=lambda: 0.0)
+        out = client.call("/asset/list")
+        self.assertEqual(out, {"list": [], "groups": []})
+        self.assertEqual(state["n"], 3)
+        self.assertEqual(sleeps, [8, 20])
+
+    def test_read_path_gives_up_after_two_retries(self):
+        fake = FakeTransport()
+        fake.add("/asset/list", lambda h, b: envelope(None, ec=9002))
+        client = self._client(fake, min_interval=0, sleeper=lambda s: None,
+                              clock=lambda: 0.0)
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/asset/list")
+        self.assertEqual(ctx.exception.code, "QIANJI_9002")
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_write_path_never_retries_on_9002(self):
+        fake = FakeTransport()
+        fake.add("/asset/submit", lambda h, b: envelope(None, ec=9002))
+        client = self._client(fake, min_interval=0, sleeper=lambda s: None,
+                              clock=lambda: 0.0)
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/asset/submit", {"v": "{}"})
+        self.assertEqual(ctx.exception.code, "QIANJI_9002")
+        self.assertEqual(len(fake.calls), 1)
 
 
 class NormalizeBillTest(unittest.TestCase):

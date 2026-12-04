@@ -62,6 +62,20 @@ class StubClient:
         return {"id": "L2", "name": kwargs.get("name"), "money": "-100",
                 "direction": "借入", "verified": True}
 
+    def resolve_category(self, bookid, category, bill_type):
+        want_type = 1 if bill_type == 1 else 0
+        for c in self.sync_pull_all()["categories"]:
+            if str(c["bookid"]) in (str(bookid), "-1") \
+                    and int(c["type"]) == want_type \
+                    and (str(c["id"]) == str(category)
+                         or c["name"] == category):
+                return c
+        raise QianjiError("CATEGORY", f"找不到分类「{category}」")
+
+    def create_repeat_task(self, **kwargs):
+        return {"id": "rt9", "verified": True,
+                "data": {"start": kwargs.get("start_date")}}
+
     def finish_loan(self, loan_id):
         return {"id": str(loan_id), "name": "已结清借贷", "money": "-80",
                 "direction": "借入", "loan_status": "1",
@@ -142,6 +156,23 @@ class CliTest(unittest.TestCase):
         code, _out, err = run_cli(["stats", "--book", "不存在"])
         self.assertEqual(code, 1)
         self.assertIn("BOOK_NOT_FOUND", err)
+
+    def test_repeat_create(self):
+        code, out, _ = run_cli(["repeat-create", "--money", "9.99",
+                                "--category", "餐饮", "--type", "month",
+                                "--values", "1", "--start", "2027-01-01",
+                                "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["id"], "rt9")
+        self.assertTrue(payload["verified"])
+
+    def test_repeat_create_bad_values(self):
+        code, _out, err = run_cli(["repeat-create", "--money", "9.99",
+                                   "--category", "餐饮", "--type", "month",
+                                   "--values", "a,b", "--start", "2027-01-01"])
+        self.assertEqual(code, 1)
+        self.assertIn("PARAM", err)
 
     def test_loan_add(self):
         code, out, _ = run_cli(["loan-add", "--name", "张三", "--money", "100",

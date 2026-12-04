@@ -26,7 +26,8 @@ def make_client(behavior):
         raise AssertionError(f"unexpected path {path}")
 
     client = QianjiClient(
-        session={"uid": "u-test", "utoken": "t", "devid": "d"}, fetcher=fetcher
+        session={"uid": "u-test", "utoken": "t", "devid": "d"}, fetcher=fetcher,
+        sleeper=lambda s: None,  # 离线测试不真睡（9002 退避/限速）
     )
     return client, captured
 
@@ -276,6 +277,43 @@ class FakeServer:
             for t in self.repeat_tasks:
                 if str(t["id"]) == form["did"][0]:
                     t["count"] = "0"
+            return json.dumps({"ec": 200, "data": {}})
+        if path == "/repeat_task/submit":
+            # 按 2026-12-04 会员账号实测的服务端校验顺序与文案建模：
+            # 处理器读 @SerializedName 方言键（data.start / repeat.value /
+            # fromid / targetid），校验顺序为账本 → 分类（须与账本同
+            # bookid 范围）→ 开始日期 → 周期；缺失回对应 8888 文案。
+            self.last_repeat_submit_v = form["v"][0]
+            task = json.loads(form["v"][0])
+            data = task.get("data") or {}
+            if data.get("bookid") is None:
+                return json.dumps({"ec": 8888, "em": "请选择账本"})
+            cat = next((c for c in self.categories
+                        if str(c.get("id")) == str(data.get("cateid"))), None)
+            if cat is None or str(cat.get("bookid")) != str(data.get("bookid")):
+                return json.dumps({"ec": 8888, "em":
+                                   f"参数错误：此分类不存在3- {data.get('cateid')}"})
+            if not data.get("start"):
+                return json.dumps({"ec": 8888, "em": "请设置开始执行日期"})
+            rep = data.get("repeat") or {}
+            if not rep.get("type") or not rep.get("value"):
+                return json.dumps({"ec": 8888, "em": "参数错误：请设置周期"})
+            new_id = str(17963610312844264 + len(self.repeat_tasks))
+            row_data = dict(data)
+            for key in ("bookid", "cateid", "money", "fee", "fromid",
+                        "targetid", "billflag"):
+                if key in row_data:
+                    row_data[key] = str(row_data[key])
+            row_data["repeat"] = {
+                "type": str(rep.get("type")),
+                "value": [str(v) for v in rep.get("value") or []]}
+            row_data.setdefault("time", "12:0")
+            self.repeat_tasks.append({
+                "id": new_id, "status": "1", "count": "0",
+                "type": str(task.get("type", 0)),
+                "createtime": str(task.get("createtime", 0)),
+                "updatetime": str(task.get("updatetime", 0)),
+                "packid": "1796361031", "data": row_data})
             return json.dumps({"ec": 200, "data": {}})
         if path == "/installment/list":
             page = form.get("page", ["1"])[0]
@@ -554,8 +592,12 @@ class FakeServer:
                         t["status"] = "1" if t.get("status") == "2" else "2"
             return json.dumps({"ec": 200, "data": {}})
         if path == "/category/listv2":
+            # 2026-12-04 会员账号实测：listv2 恒只回全局（bookid=-1）分类，
+            # 账本专属分类落库后也查不到（create_category 因此改以提交
+            # 响应行核验）。假服务按真实口径只回全局分类。
             return json.dumps({"ec": 200, "data": {
-                "list": [dict(c) for c in self.categories]}})
+                "list": [dict(c) for c in self.categories
+                         if str(c.get("bookid")) == "-1"]}})
         if path == "/asset/listloan":
             t = form.get("t", ["51"])[0]
             status = form.get("status", ["0"])[0]
@@ -597,7 +639,8 @@ PLAIN_BILL = {
 def server_client(bills=()):
     server = FakeServer(bills)
     client = QianjiClient(
-        session={"uid": "u-test", "utoken": "t", "devid": "d"}, fetcher=server
+        session={"uid": "u-test", "utoken": "t", "devid": "d"}, fetcher=server,
+        sleeper=lambda s: None,  # 离线测试不真睡（9002 退避/限速）
     )
     return client, server
 
@@ -716,6 +759,17 @@ class SubmitCreateTest(unittest.TestCase):
         self.assertEqual(out["type"], "0")
         inc = client.create_category("工资外", cate_type=1)
         self.assertEqual(inc["type"], "1")
+
+    def test_create_book_scoped_category_verifies_from_response(self):
+        # 2026-12-04 会员账号实测：账本专属分类落库成功但 listv2 查不到，
+        # 核验须以提交响应行（服务端回显的创建行）为准，不能报
+        # WRITE_UNCONFIRMED。
+        client, _ = server_client([])
+        out = client.create_category("周期探针分类B", cate_type=0,
+                                     bookid="17963578477635380")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["bookid"], "17963578477635380")
+        self.assertEqual(out["name"], "周期探针分类B")
 
     def test_resolve_category_falls_back_to_listv2(self):
         # 同步拉取的分类快照为空时，仍能从全量目录解析到刚建的分类
@@ -1069,6 +1123,101 @@ class PlanOpsTest(unittest.TestCase):
         self.assertTrue(out["verified"])
         out = client.delete_installment("in1")
         self.assertTrue(out["deleted"])
+
+
+def _seed_global_category(server, cid="10", bookid="-1"):
+    server.categories = [{
+        "id": cid, "name": "三餐", "type": "0", "bookid": bookid,
+        "parentid": "-1", "level": "1", "icon": None, "sort": "500",
+        "userid": "u-test", "editable": "1"}]
+    return server
+
+
+class RepeatCreateTest(unittest.TestCase):
+    """周期记账创建（2026-12-04 方言规格落地）：载荷键名、回拉核验、
+    本地参数校验、服务端校验文案透传。"""
+
+    def test_create_success_and_dialect_payload(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        out = client.create_repeat_task(
+            "-1", "10", "0.01", "month", [1], "2027-01-01",
+            remark="周期探针")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["data"]["start"], "2027-01-01")
+        self.assertEqual(out["data"]["repeat"],
+                         {"type": "month", "value": ["1"]})
+        self.assertEqual(len(server.repeat_tasks), 1)
+        # 提交载荷必须是 @SerializedName 方言，不是 Java 字段名/猜测键
+        task = json.loads(server.last_repeat_submit_v)
+        self.assertEqual(task["createtime"], 0)
+        self.assertEqual(task["updatetime"], 0)
+        self.assertNotIn("createtimeInSec", task)
+        data = task["data"]
+        self.assertEqual(data["start"], "2027-01-01")
+        self.assertNotIn("startDate", data)
+        self.assertNotIn("startdate", data)
+        self.assertEqual(data["repeat"], {"type": "month", "value": [1]})
+        self.assertNotIn("values", data["repeat"])
+        self.assertEqual(data["fromid"], -1)
+        self.assertEqual(data["targetid"], -1)
+        self.assertNotIn("fromAssetId", data)
+        self.assertEqual(data["bookid"], -1)
+        self.assertEqual(data["cateid"], 10)
+        self.assertEqual(data["money"], 0.01)
+        self.assertEqual(data["category"]["id"], 10)
+        self.assertEqual(data["category"]["bookid"], -1)
+        self.assertEqual(data["category"]["sublist"], [])
+
+    def test_create_param_validation_zero_submit(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        bad_calls = [
+            lambda: client.create_repeat_task(
+                "-1", "10", "0", "month", [1], "2027-01-01"),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.005", "month", [1], "2027-01-01"),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.00", "daily", [1], "2027-01-01"),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.00", "month", [], "2027-01-01"),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.00", "month", [1.5], "2027-01-01"),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.00", "month", [1], "2027/01/01"),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.00", "month", [1], "2027-1-1"),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.00", "month", [1], "2027-01-01", bill_type=2),
+            lambda: client.create_repeat_task(
+                "-1", "10", "1.00", "month", [1], "2027-01-01", fee="-1"),
+        ]
+        for call in bad_calls:
+            with self.assertRaises(QianjiError):
+                call()
+        self.assertNotIn("/repeat_task/submit", server.calls)
+        self.assertEqual(server.repeat_tasks, [])
+
+    def test_create_unknown_category_zero_submit(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_repeat_task(
+                "-1", "99999", "1.00", "month", [1], "2027-01-01")
+        self.assertEqual(ctx.exception.code, "CATEGORY")
+        self.assertNotIn("/repeat_task/submit", server.calls)
+
+    def test_create_category_scope_mismatch_surfaces_upstream(self):
+        # 分类是全局（bookid=-1）却提交到账本 100：服务端按账本范围查
+        # 分类未命中，回 8888「此分类不存在」，客户端原样透传不误标。
+        client, server = server_client([])
+        _seed_global_category(server)
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_repeat_task(
+                "100", "10", "1.00", "month", [1], "2027-01-01")
+        self.assertEqual(ctx.exception.code, "QIANJI_8888")
+        self.assertIn("此分类不存在", ctx.exception.message)
+        self.assertEqual(server.repeat_tasks, [])
 
 
 class ReadonlyResearchTest(unittest.TestCase):
@@ -1506,10 +1655,12 @@ class CategoryDirectoryTest(unittest.TestCase):
         client, _server = _directory_server()
         default_names = {c["name"] for c in client.list_categories()}
         self.assertNotIn("他账本分类", default_names)
+        # 2026-12-04 会员账号实测：listv2 恒只回全局分类，账本专属分类
+        # 即使用 bookid=None 也查不到（只能靠提交响应行核验）。
         all_names = {c["name"] for c in client.list_categories(bookid=None)}
-        self.assertIn("他账本分类", all_names)
+        self.assertNotIn("他账本分类", all_names)
         other = {c["name"] for c in client.list_categories(bookid="999")}
-        self.assertIn("他账本分类", other)
+        self.assertNotIn("他账本分类", other)
         self.assertIn("三餐", other)  # 全局分类对所有账本可见
 
     def test_bill_on_subcategory_resolves_name_in_search(self):
@@ -1589,6 +1740,8 @@ class EntitlementGateTest(unittest.TestCase):
             ("存钱计划", lambda c: c.saving_deposit("sp1", "1.00")),
             ("存钱计划", lambda c: c.saving_cancel_deposit("d1")),
             ("存钱计划", lambda c: c.delete_saving_plan("sp1")),
+            ("周期记账", lambda c: c.create_repeat_task(
+                "-1", "10", "1.00", "month", [1], "2027-01-01")),
             ("周期记账", lambda c: c.toggle_repeat_task("rt1")),
             ("周期记账", lambda c: c.delete_repeat_task("rt1")),
             ("周期记账", lambda c: c.reset_repeat_count("rt1")),

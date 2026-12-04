@@ -933,6 +933,30 @@ def cmd_saving_delete(client, args):
     return 0
 
 
+def cmd_repeat_create(client, args):
+    bill_type = 1 if args.income else 0
+    _pull_id, filter_id = resolve_book(client, args.book)
+    bookid = filter_id if filter_id is not None else "-1"
+    cate = client.resolve_category(bookid, args.category, bill_type)
+    try:
+        values = [int(x) for x in str(args.values).split(",") if x.strip()]
+    except ValueError:
+        raise QianjiError("PARAM", "--values 须为逗号分隔的整数（如 1 或 1,3）")
+    if not values:
+        raise QianjiError("PARAM", "--values 须为逗号分隔的整数（如 1 或 1,3）")
+    out = client.create_repeat_task(
+        bookid=bookid, cateid=str(cate["id"]), money=args.money,
+        repeat_type=args.type, repeat_values=values,
+        start_date=args.start, bill_type=bill_type,
+        remark=args.remark, from_asset_id=args.from_asset,
+        target_asset_id=args.target_asset, end_date=args.end_date,
+        end_count=args.end_count)
+    emit(args, out,
+         f"已新建周期记账任务并核验通过：{out.get('id')}｜{args.type} {values}"
+         f"｜{args.money} 元｜分类 {cate.get('name')}｜自 {args.start} 起")
+    return 0
+
+
 def cmd_repeat_toggle(client, args):
     out = client.toggle_repeat_task(args.id)
     emit(args, out, f"已切换周期任务开关并核验通过：{out['task_id']}")
@@ -1609,6 +1633,24 @@ def build_parser():
     sp.add_argument("--delete-bills", action="store_true", help="同时删除关联账单")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_saving_delete)
+
+    sp = sub.add_parser("repeat-create", help="新建周期记账任务（会员功能，写入后自动核验）")
+    common(sp)
+    sp.add_argument("--money", required=True, help="每期金额，最多两位小数")
+    sp.add_argument("--category", required=True, help="分类名或 ID")
+    sp.add_argument("--income", action="store_true", help="收入任务（缺省为支出）")
+    sp.add_argument("--type", required=True,
+                    choices=["day", "week", "month", "year", "workday", "bystep"],
+                    help="周期类型")
+    sp.add_argument("--values", required=True,
+                    help="周期值，逗号分隔整数（如每月 1 号填 1、每周一和周三填 1,3）")
+    sp.add_argument("--start", required=True, help="开始执行日期 YYYY-MM-DD")
+    sp.add_argument("--remark", help="备注")
+    sp.add_argument("--from-asset", help="付款资产 ID（可选）")
+    sp.add_argument("--target-asset", help="收款资产 ID（可选）")
+    sp.add_argument("--end-date", help="结束日期 YYYY-MM-DD（可选）")
+    sp.add_argument("--end-count", type=int, help="执行次数上限（可选）")
+    sp.set_defaults(fn=cmd_repeat_create)
 
     sp = sub.add_parser("repeat-toggle", help="开关周期记账任务")
     sp.add_argument("--id", required=True, help="周期任务 ID")

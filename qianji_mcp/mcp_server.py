@@ -659,6 +659,36 @@ def tool_toggle_repeat_task(args):
     return get_client().toggle_repeat_task(str(args["id"]))
 
 
+def tool_create_repeat_task(args):
+    client = get_client()
+    money = args.get("money")
+    category = args.get("category")
+    if money in (None, "") or category in (None, ""):
+        raise QianjiError("PARAM", "新建周期任务需要 money（金额）与 category（分类名或 ID）")
+    if not args.get("repeat_type") or not args.get("start_date"):
+        raise QianjiError("PARAM", "新建周期任务需要 repeat_type（周期类型）与 start_date（开始执行日期）")
+    values = args.get("repeat_values")
+    if not isinstance(values, list) or not values:
+        raise QianjiError("PARAM", "repeat_values 须为非空整数数组（如每月 1 号为 [1]）")
+    try:
+        values = [int(v) for v in values]
+    except (TypeError, ValueError):
+        raise QianjiError("PARAM", "repeat_values 须为整数数组")
+    bill_type = int(args.get("type", 0))
+    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    cate = client.resolve_category(bookid, str(category), bill_type)
+    created = client.create_repeat_task(
+        bookid=bookid, cateid=str(cate["id"]), money=str(money),
+        repeat_type=str(args["repeat_type"]), repeat_values=values,
+        start_date=str(args["start_date"]), bill_type=bill_type,
+        remark=args.get("remark"),
+        from_asset_id=args.get("from_asset_id"),
+        target_asset_id=args.get("target_asset_id"),
+        end_date=args.get("end_date"), end_count=args.get("end_count"))
+    created["category_name"] = cate.get("name")
+    return created
+
+
 def tool_delete_repeat_task(args):
     if not args.get("id"):
         raise QianjiError("PARAM", "需要周期任务 id")
@@ -1553,6 +1583,33 @@ TOOLS = [
             "required": ["id"],
         },
         "handler": tool_toggle_repeat_task,
+    },
+    {
+        "name": "qianji_create_repeat_task",
+        "description": "新建周期记账任务（写入，会员功能）。money 金额、category 分类名或 ID、repeat_type 周期类型（day/week/month/year/workday/bystep）、repeat_values 周期值整数数组（如每月 1 号为 [1]、每周一和周三为 [1, 3]）、start_date 开始执行日期 yyyy-MM-dd 必填；type 为 0 支出（缺省）/1 收入；book 账本名或 ID（缺省默认账本）；remark 备注、from_asset_id 付款资产 ID、target_asset_id 收款资产 ID、end_date 结束日期、end_count 执行次数上限可选。载荷为 App 实体 @SerializedName 方言（2026-12-04 会员账号实测打通），写入后回拉任务列表核验",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "money": {"type": "string"},
+                "category": {"type": "string"},
+                "repeat_type": {"type": "string",
+                                "enum": ["day", "week", "month", "year",
+                                         "workday", "bystep"]},
+                "repeat_values": {"type": "array",
+                                  "items": {"type": "integer"}},
+                "start_date": {"type": "string"},
+                "type": {"type": "integer", "enum": [0, 1]},
+                "book": {"type": "string"},
+                "remark": {"type": "string"},
+                "from_asset_id": {"type": "string"},
+                "target_asset_id": {"type": "string"},
+                "end_date": {"type": "string"},
+                "end_count": {"type": "integer"},
+            },
+            "required": ["money", "category", "repeat_type",
+                         "repeat_values", "start_date"],
+        },
+        "handler": tool_create_repeat_task,
     },
     {
         "name": "qianji_delete_repeat_task",

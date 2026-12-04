@@ -82,29 +82,29 @@ ENTITLEMENTS = [
      "member": "未验",
      "evidence": "实证：Pai App 亲验 + 2026-12-03 探针堆到 7 个后 App 标签页空白",
      "enforcement": "create_tag 提交前计数拦截（普通用户口径）"},
-    {"feature": "每笔账单标签数", "free": "限 1 个", "member": "未验",
-     "evidence": "实证：Pai App 亲验 + 服务端行为吻合（2 个以上整段 extra 被丢弃、改账清原标签）",
+    {"feature": "每笔账单标签数", "free": "限 1 个", "member": "可用",
+     "evidence": "实证：Pai App 亲验 + 服务端行为吻合（免费 2 个以上整段 extra 被丢弃）；2026-12-04 会员账号双标签账单回拉两 ID 齐全",
      "enforcement": "新建/改账/批量改账提交前拦截（普通用户口径）"},
     {"feature": "预算", "free": "不可用（服务端回 8888）", "member": "可用",
-     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）",
+     "evidence": "官方清单 + 服务端实测（创建/列表均回 8888 明示升级会员）；2026-12-04 会员账号 /budget/list 正常返回",
      "enforcement": "budget_list 前端拦截；服务端 8888 翻译兜底"},
     {"feature": "多账本（创建/隐藏/排序）", "free": "不可用（创建回 8888）",
      "member": "可用",
-     "evidence": "官方清单 + 服务端实测（book/submit 回 8888「请升级会员」）",
+     "evidence": "官方清单 + 服务端实测（book/submit 回 8888「请升级会员」）；2026-12-04 会员账号 /book/submit 建测试账本成功",
      "enforcement": "set_book_hidden / reorder_books 前端拦截（创建账本工具未提供）"},
     {"feature": "共享账本（成员/邀请码）", "free": "不可用", "member": "可用",
-     "evidence": "官方清单",
+     "evidence": "官方清单；2026-12-04 会员账号 members/invitecode 实测通过（个人账本取不到邀请码是账本类型限制）",
      "enforcement": "book_members / book_invite_code 前端拦截"},
     {"feature": "周期记账", "free": "不可用", "member": "可用",
-     "evidence": "官方清单",
-     "enforcement": "toggle/delete/reset_repeat 前端拦截（创建工具未提供）"},
+     "evidence": "官方清单 + 实测坐实：2026-12-04 会员账号按实体 @SerializedName 方言载荷（data.start / repeat.value / fromid / targetid）提交成功、回拉一致、删除干净；免费账号未实测创建、维持保守拦截",
+     "enforcement": "create/toggle/delete/reset_repeat 前端拦截（普通用户口径）"},
     {"feature": "分期管理", "free": "不可用", "member": "可用",
      "evidence": "官方清单",
      "enforcement": "delete/prepay_installment 前端拦截（创建工具未提供）"},
     {"feature": "存钱计划（写入）", "free": "写端点整族回 9002（校验前拦截）",
-     "member": "未验（疑会员，官方清单未列）",
-     "evidence": "服务端实测 9002；是否会员门槛未坐实",
-     "enforcement": "saving_deposit / cancel_deposit / delete 前端拦截（疑似口径）"},
+     "member": "写仍回 9002（会员门槛说已推翻）",
+     "evidence": "2026-12-04 终身会员账号 /saving/submit 仍回 9002；门槛不是会员档位，真因未定",
+     "enforcement": "saving_deposit / cancel_deposit / delete 前端拦截（会员账号同样被拒，拦截保留待查）"},
     {"feature": "资产负债表 & 资产趋势", "free": "不可用", "member": "可用",
      "evidence": "官方清单", "enforcement": "工具未提供该功能"},
     {"feature": "账单图片", "free": "不可用", "member": "可用",
@@ -195,23 +195,31 @@ def _membership_error_message(path, ec, upstream_msg):
 
     不属于会员门槛时返回 None、保持原有报错。8888 三义（登录失败 /
     版本过低 / 会员门槛）靠 em 文案与路径区分：文案含版本字样时绝不
-    翻译；9002 是通用参数/状态拒绝码，只对存钱写家族（账号级、校验前
-    拦截）按疑似会员门槛翻译，其余 9002（如资产 statend 的状态要求）
-    保持原样。前端拦截（_require_member 等）才是主防线，本翻译只在
-    档位识别不了、或服务端规则变化、或工具未设前端拦截的端点上兜底。
+    翻译；**只有文案本身提到会员/升级/开通、或文案为空且路径在门控
+    表里，才按会员门槛翻译**——2026-12-04 会员账号实测：门控路径
+    上的 8888 也可能是纯参数校验（「请选择账本」「此分类不存在」
+    「请设置开始执行日期」），此前仅凭路径就翻成「会员未开通」是误
+    标；返回 None 时 call() 会原样抛出上游文案。9002 是通用参数/状
+    态拒绝码，只对存钱写家族（账号级、校验前拦截）按疑似会员门槛翻
+    译，其余 9002（如资产 statend 的状态要求）保持原样。前端拦截
+    （_require_member 等）才是主防线，本翻译只在档位识别不了、或服
+    务端规则变化、或工具未设前端拦截的端点上兜底。
     """
     if "版本" in upstream_msg or "太旧" in upstream_msg:
         return None
     feature = MEMBER_GATED_PATHS.get(path)
-    if ec == 8888 and (feature or "会员" in upstream_msg or "升级" in upstream_msg):
+    mentions_member = any(
+        w in upstream_msg for w in ("会员", "升级", "开通"))
+    if ec == 8888 and (mentions_member or (not upstream_msg and feature)):
         name = feature or "该功能"
         detail = upstream_msg or "服务端要求升级会员"
         return (f"「{name}」是会员功能，当前账号未开通会员，服务端已拒绝："
                 f"{detail}（ec=8888）")
     if ec == 9002 and path in _SAVING_WRITE_PATHS:
         return ("「存钱计划」写入被服务端拒绝（ec=9002）：该拦截发生在参数"
-                "校验之前、存钱写家族整族一致，疑为会员门槛（官方会员清单"
-                "未列存钱计划、未坐实）；当前账号无法写入存钱计划")
+                "校验之前、存钱写家族整族一致；2026-12-04 在终身会员账号"
+                "上仍被同样拒绝，「会员门槛」的猜测已被推翻，真因未定；"
+                "当前账号无法写入存钱计划")
     return None
 
 
@@ -376,8 +384,38 @@ def detect_import_csv_format(csv_text):
     return "unknown"
 
 
+# 纯读接口（无状态变更）：只有这些路径在 ec=9002 时才允许自动退避重试；
+# 写路径结果未知时绝不自动重提（防重复落账/重复建资产）。
+_READ_PATHS = frozenset({
+    "/account/loginrecords2", "/asset/banklist", "/asset/deletecheck",
+    "/asset/info", "/asset/list", "/asset/listloan", "/asset/statend",
+    "/asset/typelist", "/book/infobycode", "/book/list", "/book/members",
+    "/book/typelist", "/budget/list", "/category/deletecheckv2",
+    "/category/iconlist", "/category/listv2", "/client/init",
+    "/currency/listv2", "/import/packs", "/import/platforms",
+    "/saving/list", "/tag/list", "/usercard/listv2",
+})
+
+# ec=9002（疑似服务端按频率限流）时纯读接口的退避秒数：最多重试 2 次。
+_9002_BACKOFF = (8, 20)
+
+
+def _default_min_interval():
+    """请求最小间隔（秒）：环境变量 QIANJI_MIN_INTERVAL_MS（毫秒）可调，
+    缺省 1.0 秒；设 0 关闭。2026-12-04 实测密集请求会触发服务端
+    ec=9002 间歇拦截，客户端侧先把频率压下来。"""
+    raw = os.environ.get("QIANJI_MIN_INTERVAL_MS")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw) / 1000.0)
+        except ValueError:
+            pass
+    return 1.0
+
+
 class QianjiClient:
-    def __init__(self, session=None, fetcher=None, now_ms=None):
+    def __init__(self, session=None, fetcher=None, now_ms=None,
+                 min_interval=None, sleeper=None, clock=None):
         # session: {"uid": str, "utoken": str, "devid": str}
         self.session = session or {"uid": "", "utoken": "", "devid": ""}
         self._fetcher = fetcher  # 可注入的假传输层（测试用）：fn(url, headers, body_str) -> text
@@ -386,6 +424,15 @@ class QianjiClient:
         self._tagon_on = False  # 标签开关已确认开启后缓存，避免反复拉 init
         self._membership = None  # 账号档位判定结果缓存（见 account_membership）
         self._platform_rows = None  # 导入平台表缓存（见 _import_platform_rows）
+        # 请求频率控制（2026-12-04）：同一实例内相邻请求至少间隔
+        # min_interval 秒（_pace 补足差额）；sleeper/clock 可注入便于测试。
+        # 注入了假传输层（离线测试）时缺省不限速，显式传参仍生效。
+        if min_interval is None:
+            min_interval = 0.0 if fetcher is not None else _default_min_interval()
+        self._min_interval = max(0.0, float(min_interval))
+        self._sleeper = sleeper or time.sleep
+        self._clock = clock or time.monotonic
+        self._last_request_at = None
 
     # ---------- 传输层 ----------
     def _http_post(self, url, headers, body_str):
@@ -393,7 +440,39 @@ class QianjiClient:
             return self._fetcher(url, headers, body_str)
         return _raw_post(url, headers, body_str)
 
+    def _pace(self):
+        """相邻请求之间补足最小间隔（频率优化，防触发服务端 9002 限流）。"""
+        if self._min_interval <= 0:
+            return
+        now = self._clock()
+        if self._last_request_at is not None:
+            deficit = self._min_interval - (now - self._last_request_at)
+            if deficit > 0:
+                self._sleeper(deficit)
+                now = self._clock()
+        self._last_request_at = now
+
     def call(self, path, body=None):
+        """统一请求入口：先限速，再发请求。
+
+        ec=9002（疑似按频率限流）时，纯读路径（_READ_PATHS）按
+        _9002_BACKOFF 退避重试至多 2 次；写路径不自动重试——结果
+        未知时重提可能造成重复落账，宁可把错误抛给调用方核查。
+        """
+        retries = _9002_BACKOFF if path in _READ_PATHS else ()
+        attempt = 0
+        while True:
+            self._pace()
+            try:
+                return self._call_once(path, body)
+            except QianjiError as e:
+                if getattr(e, "code", "") != "QIANJI_9002" or \
+                        attempt >= len(retries):
+                    raise
+                self._sleeper(retries[attempt])
+                attempt += 1
+
+    def _call_once(self, path, body=None):
         body = dict(body or {})
         ms = max(self._now_ms(), self._last_ms.get(path, 0) + 1)
         self._last_ms[path] = ms
@@ -443,6 +522,9 @@ class QianjiClient:
             session={"uid": "", "utoken": "", "devid": devid},
             fetcher=self._fetcher,
             now_ms=self._now_ms,
+            min_interval=self._min_interval,
+            sleeper=self._sleeper,
+            clock=self._clock,
         )
         result = anon.call(
             "/account/login", {"v": email, "pwd": md5(password_plain)}
@@ -1672,10 +1754,22 @@ class QianjiClient:
         if not isinstance(data, dict) or data.get("id") is None:
             raise QianjiError("WRITE_UNCONFIRMED", "上游未返回分类对象，写入未确认")
         cid = str(data["id"])
+        want_parent = str(parent_id) if parent_id is not None else "-1"
         cat = self._find_category(cid)
         if cat is None:
-            raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该分类")
-        want_parent = str(parent_id) if parent_id is not None else "-1"
+            # 2026-12-04 会员账号实测：账本专属分类（bookid 为某账本）
+            # 落库成功，但 /category/listv2 恒只回全局（bookid=-1）分类，
+            # 回拉查不到；此前一律报 WRITE_UNCONFIRMED 是误报。此时改
+            # 以提交响应行本身核验（服务端回显的创建行）：字段一致即接受。
+            resp = data
+            if resp.get("name") != name or str(resp.get("type")) != str(int(cate_type)) \
+                    or str(resp.get("bookid")) != str(bookid) \
+                    or str(resp.get("parentid")) != want_parent:
+                raise QianjiError("WRITE_UNCONFIRMED",
+                                  "上游接受了提交，但回拉未查到该分类、且响应行与提交不一致")
+            row = dict(resp)
+            row["verified"] = True
+            return row
         if cat.get("name") != name or str(cat.get("type")) != str(int(cate_type)) \
                 or str(cat.get("bookid")) != str(bookid) \
                 or str(cat.get("parentid")) != want_parent:
@@ -2122,7 +2216,191 @@ class QianjiClient:
             raise QianjiError("WRITE_UNCONFIRMED", "删除后回拉仍能查到该存钱计划")
         return {"plan_id": str(plan_id), "deleted": True, "verified": True}
 
-    # ---------- 周期记账写操作（需 App 已建实例） ----------
+    # ---------- 周期记账写操作 ----------
+    # 周期类型（RepeatConfig.type，官方 4.5.6 APK 模型确证）
+    _REPEAT_TYPES = ("day", "week", "month", "year", "workday", "bystep")
+
+    @staticmethod
+    def _category_dialect(raw):
+        """listv2 原始分类行 → repeat_task 提交载荷内嵌的 Category 对象。
+
+        键名以实体 @SerializedName 方言为准（bookid/parentid/sublist/
+        userid 等与 listv2 原始键同名）；id/bookid/parentid/level/type/
+        sort 按实体类型数值化，None 值按 Gson 缺省口径省略不带。
+        """
+        def num(v):
+            try:
+                return int(str(v))
+            except (TypeError, ValueError):
+                return v
+
+        out = {}
+        for key in ("bookid", "editable", "icon", "id", "level", "name",
+                    "parentid", "sort", "type", "userid"):
+            if raw.get(key) is not None:
+                out[key] = (num(raw[key]) if key in
+                            ("bookid", "id", "level", "parentid", "sort",
+                             "type") else raw[key])
+        subs = raw.get("sublist")
+        out["sublist"] = [QianjiClient._category_dialect(s)
+                          for s in subs] if subs else []
+        return out
+
+    def create_repeat_task(self, bookid, cateid, money, repeat_type,
+                           repeat_values, start_date, bill_type=0,
+                           remark=None, from_asset_id=None,
+                           target_asset_id=None, fee=0, end_date=None,
+                           end_count=None, time=None, tag_ids=None):
+        """新建周期记账任务（/repeat_task/submit，会员功能）。
+
+        载荷口径（2026-12-04 官方 4.5.6 APK 实体 @SerializedName 注解
+        逆向 + 会员真实账号实测打通）：v = RepeatTask 实体的注解方言
+        JSON——键名不是 Java 字段名：任务层为 createtime/updatetime/
+        packid（回拉行 id 键为 id）；data 层日期是 start（String
+        yyyy-MM-dd，不是 startDate）、资产是 fromid/targetid（不是
+        fromAssetId/targetAssetId）、标签是 tags；repeat 的取值数组键
+        是 value（单数，不是 values）。此前按裸字段名或全小写猜测键
+        提交均被服务端 8888 拒绝（「请选择账本」「请设置开始执行
+        日期」等误导文案），方言键带齐后一次通过、回拉一致。
+        category 对象按 Category 方言全字段内嵌（由 listv2 原始行
+        转换）；账本专属分类在 listv2 不可见、取不到原始行时直接
+        报错，不降级提交。
+        成功标准：提交后回拉任务列表，按提交前快照的差集定位新任务，
+        且 bookid/cateid/money/start/repeat/remark/type 逐项一致。
+        bill_type 只开放 0 支出 / 1 收入：转账类任务的 type 编码未
+        实测、不臆造；from/target 资产参数对支出/收入任务即付款/
+        收款账户（缺省 -1 不指定）。
+        """
+        import datetime
+        from decimal import Decimal, InvalidOperation
+
+        self._require_member("周期记账")
+        if str(repeat_type) not in self._REPEAT_TYPES:
+            raise QianjiError(
+                "PARAM", "repeat_type 须为 day/week/month/year/workday/bystep 之一")
+        amount = self._validate_money(money)
+        try:
+            start = datetime.datetime.strptime(str(start_date), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            raise QianjiError("PARAM", "start_date 须为 yyyy-MM-dd 格式")
+        if start.isoformat() != str(start_date):
+            raise QianjiError("PARAM", "start_date 须为 yyyy-MM-dd 格式")
+        if bill_type not in (0, 1):
+            raise QianjiError(
+                "PARAM", "bill_type 只支持 0 支出 / 1 收入（转账类任务的 type 编码未实测）")
+        if not isinstance(repeat_values, (list, tuple)) or not repeat_values:
+            raise QianjiError(
+                "PARAM", "repeat_values 须为非空整数列表（如每月 1 号为 [1]）")
+        values = []
+        for v in repeat_values:
+            if isinstance(v, bool) or (isinstance(v, float)
+                                       and not float(v).is_integer()):
+                raise QianjiError("PARAM", "repeat_values 须为整数列表")
+            try:
+                values.append(int(v))
+            except (TypeError, ValueError):
+                raise QianjiError("PARAM", "repeat_values 须为整数列表")
+        try:
+            fee_amount = Decimal(str(fee))
+        except InvalidOperation:
+            raise QianjiError("PARAM", "fee 须为金额")
+        if fee_amount < 0 or fee_amount != fee_amount.quantize(Decimal("0.01")):
+            raise QianjiError("PARAM", "fee 须为不小于 0、最多两位小数的金额")
+        end = None
+        if end_date is not None or end_count is not None:
+            end = {}
+            if end_date is not None:
+                try:
+                    end_day = datetime.datetime.strptime(
+                        str(end_date), "%Y-%m-%d").date()
+                except (TypeError, ValueError):
+                    raise QianjiError("PARAM", "end_date 须为 yyyy-MM-dd 格式")
+                if end_day.isoformat() != str(end_date):
+                    raise QianjiError("PARAM", "end_date 须为 yyyy-MM-dd 格式")
+                end["date"] = end_day.isoformat()
+            if end_count is not None:
+                try:
+                    count = int(end_count)
+                except (TypeError, ValueError):
+                    raise QianjiError("PARAM", "end_count 须为正整数")
+                if count <= 0 or str(end_count).strip() != str(count):
+                    raise QianjiError("PARAM", "end_count 须为正整数")
+                end["count"] = count
+            else:
+                end["count"] = -1
+        if time is not None and not re.match(r"^\d{1,2}:\d{2}$", str(time)):
+            raise QianjiError("PARAM", "time 须为 HH:mm 格式")
+        raw_cat = self._find_category(cateid)
+        if raw_cat is None:
+            raise QianjiError(
+                "CATEGORY",
+                f"分类不存在或在全量目录中不可见：{cateid}（账本专属分类在 "
+                "/category/listv2 不可见、无法内嵌 category 对象，请改用全局分类）")
+        data = {
+            "billflag": 0,
+            "bookid": int(str(bookid)),
+            "cateid": int(str(cateid)),
+            "category": self._category_dialect(raw_cat),
+            "fee": float(fee_amount),
+            "fromid": int(str(from_asset_id)) if from_asset_id is not None else -1,
+            "images": [],
+            "money": float(amount),
+            "repeat": {"type": str(repeat_type), "value": values},
+            "start": start.isoformat(),
+            "targetid": int(str(target_asset_id)) if target_asset_id is not None else -1,
+        }
+        if remark is not None:
+            data["remark"] = str(remark)
+        if end is not None:
+            data["end"] = end
+        if time is not None:
+            data["time"] = str(time)
+        if tag_ids is not None:
+            data["tags"] = [str(t) for t in tag_ids]
+        task = {"count": 0, "createtime": 0, "data": data, "packid": 0,
+                "status": 0, "type": int(bill_type), "updatetime": 0}
+        before_ids = {str(t.get("id")) for t in self.list_repeat_tasks()}
+        self.call("/repeat_task/submit", {"v": json.dumps(task, ensure_ascii=False)})
+        new_rows = [t for t in self.list_repeat_tasks()
+                    if str(t.get("id")) not in before_ids]
+        if len(new_rows) != 1:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                f"提交后回拉未能唯一定位新任务（新增 {len(new_rows)} 条）")
+        row = new_rows[0]
+        got = row.get("data") or {}
+        rep = got.get("repeat") or {}
+        problems = []
+        if str(got.get("bookid")) != str(bookid):
+            problems.append(f"bookid 回拉 {got.get('bookid')} ≠ 提交 {bookid}")
+        if str(got.get("cateid")) != str(cateid):
+            problems.append(f"cateid 回拉 {got.get('cateid')} ≠ 提交 {cateid}")
+        try:
+            if Decimal(str(got.get("money"))) != amount:
+                problems.append(f"money 回拉 {got.get('money')} ≠ 提交 {amount}")
+        except InvalidOperation:
+            problems.append(f"money 回拉值无效：{got.get('money')}")
+        if got.get("start") != start.isoformat():
+            problems.append(f"start 回拉 {got.get('start')} ≠ 提交 {start.isoformat()}")
+        if str(rep.get("type")) != str(repeat_type):
+            problems.append(f"repeat.type 回拉 {rep.get('type')} ≠ 提交 {repeat_type}")
+        try:
+            got_values = [int(v) for v in rep.get("value") or []]
+        except (TypeError, ValueError):
+            got_values = None
+        if got_values != values:
+            problems.append(f"repeat.value 回拉 {rep.get('value')} ≠ 提交 {values}")
+        if str(row.get("type")) != str(bill_type):
+            problems.append(f"type 回拉 {row.get('type')} ≠ 提交 {bill_type}")
+        if (got.get("remark") or "") != (remark or ""):
+            problems.append(f"remark 回拉 {got.get('remark')} ≠ 提交 {remark}")
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "新任务回拉字段不一致：" + "；".join(problems))
+        out = dict(row)
+        out["verified"] = True
+        return out
+
     def _find_repeat_task(self, task_id):
         for t in self.list_repeat_tasks():
             if str(t.get("id")) == str(task_id):
@@ -3183,15 +3461,21 @@ class QianjiClient:
         data = self.call("/budget/list", {"bookid": str(bookid), "flts": flts})
         out = []
         for b in require_list(data, "list"):
-            if b.get("money") is None or b.get("used") is None:
+            if b.get("money") is None:
                 raise QianjiError("BUDGET_STRUCTURE", "预算金额结构尚未确认")
+            # 2026-12-04 会员账号实测：个别预算行不带 used 字段（如总计行
+            # 之外的分类行），此前缺 used 即报 BUDGET_STRUCTURE 是客户端
+            # 校验过严；缺失按 0 计。
             from decimal import Decimal
 
+            used = b.get("used")
+            if used is None:
+                used = 0
             item = dict(b)
             item["money"] = str(b["money"])
-            item["used"] = str(b["used"])
+            item["used"] = str(used)
             item["remaining"] = str(
-                Decimal(str(b["money"])) - Decimal(str(b["used"]))
+                Decimal(str(b["money"])) - Decimal(str(used))
             )
             out.append(item)
         return {"list": out, "daystats": data.get("daystats") if isinstance(data, dict) else None}

@@ -102,6 +102,53 @@ class ImportStubClient:
                 "columns": ["时间", "分类", "二级分类"]}
 
 
+class RepeatStubClient:
+    def __init__(self):
+        self.last_create = None
+
+    def resolve_category(self, bookid, category, bill_type):
+        return {"id": "10", "name": "餐饮", "type": bill_type}
+
+    def create_repeat_task(self, **kwargs):
+        self.last_create = kwargs
+        return {"id": "rt9", "verified": True}
+
+
+class McpRepeatCreateTest(unittest.TestCase):
+    def setUp(self):
+        self.stub = RepeatStubClient()
+        self._orig = mcp_server.get_client
+        mcp_server.get_client = lambda: self.stub
+
+    def tearDown(self):
+        mcp_server.get_client = self._orig
+
+    def test_create_repeat_task_registered(self):
+        tool = next(t for t in mcp_server.TOOLS
+                    if t["name"] == "qianji_create_repeat_task")
+        self.assertEqual(
+            set(tool["inputSchema"]["required"]),
+            {"money", "category", "repeat_type", "repeat_values",
+             "start_date"})
+
+    def test_create_repeat_task_handler_passes_args(self):
+        out = mcp_server.tool_create_repeat_task({
+            "money": "9.99", "category": "餐饮", "repeat_type": "week",
+            "repeat_values": [1, 3], "start_date": "2027-01-01",
+            "remark": "健身房"})
+        self.assertEqual(out["id"], "rt9")
+        self.assertEqual(out["category_name"], "餐饮")
+        kw = self.stub.last_create
+        self.assertEqual(kw["cateid"], "10")
+        self.assertEqual(kw["repeat_values"], [1, 3])
+        self.assertEqual(kw["start_date"], "2027-01-01")
+        self.assertEqual(kw["bill_type"], 0)
+
+    def test_create_repeat_task_missing_args(self):
+        with self.assertRaises(Exception):
+            mcp_server.tool_create_repeat_task({"money": "1.00"})
+
+
 class McpImportUpgradeTest(unittest.TestCase):
     def setUp(self):
         self.stub = ImportStubClient()
