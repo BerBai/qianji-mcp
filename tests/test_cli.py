@@ -5,15 +5,20 @@ import json
 import sys
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
 from qianji_mcp import cli  # noqa: E402
 from qianji_mcp.client import QianjiError  # noqa: E402
 
 TS_NOV = 1793462400  # 2026-11-01 00:00 +08 附近（仅用于落入 2026-11）
+CARDNO = "6222021234567890"
+MASKED_CARDNO = "**** **** **** 7890"
 
 
 class StubClient:
+    last_include_sensitive = None
+
     def client_init(self):
         return {
             "userinfo": {"id": "u1", "name": "tester"},
@@ -110,10 +115,24 @@ class StubClient:
         return [self.create_category(n, cate_type=cate_type, bookid=bookid,
                                      parent_id=parent_id) for n in names]
 
-    def create_user_card(self, **kwargs):
+    def list_user_cards(self, include_sensitive=False):
+        type(self).last_include_sensitive = include_sensitive
+        return [{"id": "c1", "cardno": CARDNO, "type": 0,
+                 "bank": "测试银行"}]
+
+    def create_user_card(self, include_sensitive=False, **kwargs):
+        type(self).last_include_sensitive = include_sensitive
         return {"id": "c1", "cardno": kwargs.get("cardno"),
                 "type": kwargs.get("card_type", 0),
                 "bank": kwargs.get("bank", ""), "verified": True}
+
+    def update_user_card(self, card_id, include_sensitive=False, **kwargs):
+        type(self).last_include_sensitive = include_sensitive
+        return {"id": str(card_id),
+                "cardno": kwargs.get("cardno") or CARDNO,
+                "type": kwargs.get("card_type") or 0,
+                "bank": kwargs.get("bank") or "测试银行",
+                "verified": True}
 
     DELETE_PACK_WARNING = "警告：删除导入包会连带删除该包全部已落账账单，不可恢复"
 
@@ -143,6 +162,13 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("主账本", out)
 
+    def test_dangerous_command_requires_confirmation_without_yes(self):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+            code, out, err = run_cli(["asset-delete", "--id", "L1", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("CONFIRM_REQUIRED", err)
+
     def test_stats_all_books_default(self):
         code, out, _ = run_cli(["stats", "--month", "2026-11", "--json"])
         self.assertEqual(code, 0)
@@ -170,6 +196,67 @@ class CliTest(unittest.TestCase):
         code, _out, err = run_cli(["stats", "--book", "不存在"])
         self.assertEqual(code, 1)
         self.assertIn("BOOK_NOT_FOUND", err)
+
+    def test_book_name_ambiguous(self):
+        class AmbiguousBooks(StubClient):
+            def book_list(self, include_hidden=False):
+                return [{"bookid": "1", "name": "重名账本"},
+                        {"bookid": "2", "name": "重名账本"}]
+
+        with self.assertRaises(QianjiError) as ctx:
+            cli.resolve_book(AmbiguousBooks(), "重名账本")
+        self.assertEqual(ctx.exception.code, "BOOK_AMBIGUOUS")
+        self.assertIn("id=1", ctx.exception.message)
+        self.assertIn("id=2", ctx.exception.message)
+
+    def test_asset_name_ambiguous(self):
+        class AmbiguousAssets(StubClient):
+            def list_assets(self, include_hidden=False):
+                return [{"id": "a1", "name": "重名资产"},
+                        {"id": "a2", "name": "重名资产"}]
+
+        client = AmbiguousAssets()
+        with self.assertRaises(QianjiError) as ctx:
+            cli._resolve_asset(client, "重名资产")
+        self.assertEqual(ctx.exception.code, "ASSET_AMBIGUOUS")
+        self.assertIn("id=a1", ctx.exception.message)
+        self.assertIn("id=a2", ctx.exception.message)
+
+        with self.assertRaises(QianjiError) as ctx:
+            cli._resolve_asset_id(client, "重名资产")
+        self.assertEqual(ctx.exception.code, "ASSET_AMBIGUOUS")
+
+    def test_loan_name_ambiguous(self):
+        class AmbiguousLoans(StubClient):
+            def list_debts(self):
+                return [{"id": "L1", "name": "重名借贷", "loan_status": "0"},
+                        {"id": "L2", "name": "重名借贷", "loan_status": "0"}]
+
+        with self.assertRaises(QianjiError) as ctx:
+            cli._resolve_loan(AmbiguousLoans(), "重名借贷")
+        self.assertEqual(ctx.exception.code, "LOAN_AMBIGUOUS")
+        self.assertIn("id=L1", ctx.exception.message)
+        self.assertIn("id=L2", ctx.exception.message)
+
+    def test_id_match_wins_over_duplicate_name(self):
+        class IdNameCollision(StubClient):
+            def book_list(self, include_hidden=False):
+                return [{"bookid": "cash", "name": "现金"},
+                        {"bookid": "b2", "name": "cash"}]
+
+            def list_assets(self, include_hidden=False):
+                return [{"id": "cash", "name": "现金"},
+                        {"id": "a2", "name": "cash"}]
+
+            def list_debts(self):
+                return [{"id": "cash", "name": "现金", "loan_status": "0"},
+                        {"id": "L2", "name": "cash", "loan_status": "0"}]
+
+        client = IdNameCollision()
+        self.assertEqual(cli.resolve_book(client, "cash"), ("cash", "cash"))
+        self.assertEqual(cli._resolve_asset(client, "cash")["id"], "cash")
+        self.assertEqual(cli._resolve_asset_id(client, "cash"), "cash")
+        self.assertEqual(cli._resolve_loan(client, "cash")["id"], "cash")
 
     def test_repeat_create(self):
         code, out, _ = run_cli(["repeat-create", "--money", "9.99",
@@ -213,7 +300,7 @@ class CliTest(unittest.TestCase):
                                 "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["budgetid"], "b9")
-        code, out, _ = run_cli(["budget-delete", "--month", "2026-11",
+        code, out, _ = run_cli(["--yes", "budget-delete", "--month", "2026-11",
                                 "--json"])
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out)["deleted"])
@@ -240,7 +327,7 @@ class CliTest(unittest.TestCase):
 
     def test_asset_delete_finished_loan_fallback(self):
         # 已结清借贷不在资产列表里，asset-delete 应回退借贷列表解析
-        code, out, _ = run_cli(["asset-delete", "--id", "L1", "--json"])
+        code, out, _ = run_cli(["--yes", "asset-delete", "--id", "L1", "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["id"], "L1")
 
@@ -277,6 +364,55 @@ class CliTest(unittest.TestCase):
                                 "--type", "credit", "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["type"], "credit")
+
+    def test_cards_mask_cardno_by_default(self):
+        code, out, _ = run_cli(["cards", "--json"])
+        self.assertEqual(code, 0)
+        card = json.loads(out)["cards"][0]
+        self.assertEqual(card["cardno"], MASKED_CARDNO)
+        self.assertNotIn(CARDNO, out)
+        self.assertFalse(StubClient.last_include_sensitive)
+
+    def test_cards_show_sensitive(self):
+        code, out, _ = run_cli(["cards", "--json", "--show-sensitive"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["cards"][0]["cardno"], CARDNO)
+        self.assertTrue(StubClient.last_include_sensitive)
+
+    def test_cards_mask_dict_response_shape(self):
+        rows = {"list": [{"id": "c1", "cardno": CARDNO}]}
+        masked = cli._cards_for_output(rows, False)
+        self.assertEqual(masked["list"][0]["cardno"], MASKED_CARDNO)
+        self.assertNotIn(CARDNO, json.dumps(masked))
+
+    def test_card_add_masks_cardno_by_default(self):
+        code, out, _ = run_cli(["card-add", "--cardno", CARDNO, "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["cardno"], MASKED_CARDNO)
+        self.assertNotIn(CARDNO, out)
+        self.assertFalse(StubClient.last_include_sensitive)
+
+    def test_card_add_show_sensitive(self):
+        code, out, _ = run_cli(["card-add", "--cardno", CARDNO, "--json",
+                                "--show-sensitive"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["cardno"], CARDNO)
+        self.assertTrue(StubClient.last_include_sensitive)
+
+    def test_card_edit_masks_cardno_by_default(self):
+        code, out, _ = run_cli(["card-edit", "--id", "c1", "--cardno", CARDNO,
+                                "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["cardno"], MASKED_CARDNO)
+        self.assertNotIn(CARDNO, out)
+        self.assertFalse(StubClient.last_include_sensitive)
+
+    def test_card_edit_show_sensitive(self):
+        code, out, _ = run_cli(["card-edit", "--id", "c1", "--cardno", CARDNO,
+                                "--json", "--show-sensitive"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["cardno"], CARDNO)
+        self.assertTrue(StubClient.last_include_sensitive)
 
     def test_category_add_multiple_mentions_app_sync_delay(self):
         code, out, _ = run_cli(["category-add-multiple",
@@ -362,7 +498,7 @@ class CliImportUpgradeTest(unittest.TestCase):
         self.assertTrue(out.startswith("时间,分类,二级分类"))
 
     def test_import_delete_pack_warns(self):
-        code, out, err = run_cli(["import-delete-pack", "--id", "p9", "--json"])
+        code, out, err = run_cli(["--yes", "import-delete-pack", "--id", "p9", "--json"])
         self.assertEqual(code, 0)
         # 执行前警告走 stderr，不污染 --json 的 stdout
         self.assertIn("连带删除", err)

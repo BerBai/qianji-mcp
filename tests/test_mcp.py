@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """MCP 工具离线测试：桩客户端替换 get_client，不连真实账号。"""
+import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
 from qianji_mcp import mcp_server  # noqa: E402
@@ -273,6 +275,194 @@ class McpImportUpgradeTest(unittest.TestCase):
                     if t["name"] == "qianji_import_delete_pack")
         self.assertIn("连带删除", tool["description"])
         self.assertIn("不可恢复", tool["description"])
+
+
+class McpAccessControlTest(unittest.TestCase):
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ.pop("QIANJI_MCP_READ_ONLY", None)
+
+    def tearDown(self):
+        self.env.stop()
+
+    @staticmethod
+    def _call(name, arguments=None):
+        return mcp_server.handle({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments or {}},
+        })
+
+    @staticmethod
+    def _error_text(response):
+        return response["result"]["content"][0]["text"]
+
+    def test_default_is_read_only_and_hides_write_tools(self):
+        response = mcp_server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tools = response["result"]["tools"]
+        names = {tool["name"] for tool in tools}
+        self.assertEqual(names, mcp_server.READ_ONLY_TOOLS)
+        self.assertIn("qianji_bills", names)
+        self.assertNotIn("qianji_add_bill", names)
+        for tool in tools:
+            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            self.assertFalse(tool["annotations"]["destructiveHint"])
+
+    def test_write_tools_visible_when_explicitly_enabled(self):
+        with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
+            response = mcp_server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+        self.assertEqual(len(tools), len(mcp_server.TOOLS))
+        self.assertIn("qianji_add_bill", tools)
+        self.assertFalse(tools["qianji_add_bill"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["qianji_add_bill"]["annotations"]["destructiveHint"])
+        self.assertTrue(tools["qianji_delete_bill"]["annotations"]["destructiveHint"])
+        self.assertIn(
+            "confirm",
+            tools["qianji_delete_bill"]["inputSchema"]["properties"],
+        )
+
+    def test_write_tool_rejected_in_read_only_mode(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=AssertionError("read-only gate must run first")):
+            response = self._call("qianji_add_bill", {
+                "money": "1.00", "category": "餐饮"})
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("[READ_ONLY]", self._error_text(response))
+
+    def test_destructive_tool_requires_confirm(self):
+        with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
+            with mock.patch.object(
+                    mcp_server, "get_client",
+                    side_effect=AssertionError("confirm gate must run first")):
+                response = self._call("qianji_delete_bill", {"id": "b1"})
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("[CONFIRM_REQUIRED]", self._error_text(response))
+
+    def test_destructive_tool_runs_with_confirm(self):
+        class Stub:
+            def delete_bill(self, bill_id):
+                return {"id": bill_id, "deleted": True}
+
+        with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
+            with mock.patch.object(mcp_server, "get_client", lambda: Stub()):
+                response = self._call(
+                    "qianji_delete_bill", {"id": "b1", "confirm": True})
+        self.assertFalse(response["result"]["isError"])
+        self.assertIn('"deleted": true', self._error_text(response))
+
+
+class AmbiguousBookAssetStub:
+    def book_list(self, include_hidden=False):
+        return [
+            {"bookid": "b1", "name": "同名账本"},
+            {"bookid": "b2", "name": "同名账本"},
+            {"bookid": "42", "name": "另一个账本"},
+            {"bookid": "99", "name": "42"},
+        ]
+
+    def list_assets(self, include_hidden=False):
+        return [
+            {"id": "a1", "name": "同名资产"},
+            {"id": "a2", "name": "同名资产"},
+            {"id": "42", "name": "另一个资产"},
+            {"id": "99", "name": "42"},
+        ]
+
+
+class DuplicateDebtStub:
+    def list_assets(self, include_hidden=False):
+        return []
+
+    def list_debts(self):
+        return [
+            {"id": "d1", "name": "同名借贷"},
+            {"id": "d2", "name": "同名借贷"},
+        ]
+
+    def delete_asset(self, asset_id):
+        raise AssertionError("ambiguous debt must not be deleted")
+
+
+class McpTargetResolutionTest(unittest.TestCase):
+    def test_book_name_ambiguity_rejected_and_id_wins(self):
+        client = AmbiguousBookAssetStub()
+        self.assertEqual(mcp_server._resolve_book_id(client, "42"), "42")
+        with self.assertRaises(mcp_server.QianjiError) as ctx:
+            mcp_server._resolve_book_id(client, "同名账本")
+        self.assertEqual(ctx.exception.code, "BOOK_AMBIGUOUS")
+
+    def test_asset_name_ambiguity_rejected_and_id_wins(self):
+        client = AmbiguousBookAssetStub()
+        self.assertEqual(mcp_server._asset_by_ref(client, "42")["id"], "42")
+        with self.assertRaises(mcp_server.QianjiError) as ctx:
+            mcp_server._asset_by_ref(client, "同名资产")
+        self.assertEqual(ctx.exception.code, "ASSET_AMBIGUOUS")
+
+    def test_delete_asset_debt_fallback_rejects_ambiguity(self):
+        with mock.patch.object(
+                mcp_server, "get_client", lambda: DuplicateDebtStub()):
+            with self.assertRaises(mcp_server.QianjiError) as ctx:
+                mcp_server.tool_delete_asset({"asset": "同名借贷"})
+        self.assertEqual(ctx.exception.code, "ASSET_AMBIGUOUS")
+
+
+class CardSensitiveStub:
+    def __init__(self):
+        self.calls = []
+
+    def list_user_cards(self, include_sensitive=False):
+        self.calls.append(("list", include_sensitive))
+        return [{"id": "c1", "cardno": "**** 1234"}]
+
+    def create_user_card(self, cardno, card_type=0, bank="", owner="",
+                         remark="", include_sensitive=False):
+        self.calls.append(("create", include_sensitive))
+        return {"id": "c1", "cardno": cardno}
+
+    def update_user_card(self, card_id, cardno=None, card_type=None,
+                         bank=None, owner=None, remark=None,
+                         include_sensitive=False):
+        self.calls.append(("update", include_sensitive))
+        return {"id": card_id, "cardno": cardno or "**** 1234"}
+
+
+class McpCardSensitiveTest(unittest.TestCase):
+    def setUp(self):
+        self.stub = CardSensitiveStub()
+        self._orig = mcp_server.get_client
+        mcp_server.get_client = lambda: self.stub
+
+    def tearDown(self):
+        mcp_server.get_client = self._orig
+
+    def test_include_sensitive_passed_to_all_card_methods(self):
+        mcp_server.tool_user_cards({"include_sensitive": True})
+        mcp_server.tool_create_user_card({
+            "cardno": "6222000011112222", "include_sensitive": True})
+        mcp_server.tool_update_user_card({
+            "id": "c1", "remark": "测试", "include_sensitive": True})
+        self.assertEqual(self.stub.calls, [
+            ("list", True),
+            ("create", True),
+            ("update", True),
+        ])
+
+    def test_include_sensitive_defaults_to_false_and_schema_exposes_it(self):
+        mcp_server.tool_user_cards({})
+        self.assertEqual(self.stub.calls, [("list", False)])
+        for name in ("qianji_user_cards", "qianji_create_user_card",
+                     "qianji_update_user_card"):
+            tool = next(t for t in mcp_server.TOOLS if t["name"] == name)
+            self.assertIn(
+                "include_sensitive",
+                tool["inputSchema"]["properties"],
+            )
 
 
 if __name__ == "__main__":

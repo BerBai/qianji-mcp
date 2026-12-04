@@ -31,6 +31,42 @@ from .session_store import (
 )
 from .stats import compute_stats, bill_date, TYPE_LABELS
 
+_DANGEROUS_COMMANDS = frozenset({
+    "delete", "batch-modify", "batch-delete", "budget-delete",
+    "category-delete", "asset-delete", "tag-group-delete", "tag-delete",
+    "tag-archive", "upgrade-reimbursement", "cancel-reimburse",
+    "saving-cancel-deposit", "saving-delete", "repeat-delete",
+    "repeat-reset", "installment-delete", "installment-prepay",
+    "card-delete", "import-delete-pack", "finish-loan",
+})
+
+
+def _confirm_dangerous(args):
+    if getattr(args, "cmd", None) not in _DANGEROUS_COMMANDS:
+        return True
+    if getattr(args, "yes", False):
+        return True
+    if not sys.stdin.isatty():
+        print(
+            f"[CONFIRM_REQUIRED] {args.cmd} 是危险操作；"
+            "非交互环境请显式加 --yes",
+            file=sys.stderr,
+        )
+        return False
+    targets = {
+        key: getattr(args, key)
+        for key in ("id", "ids", "book", "category", "month", "year")
+        if getattr(args, key, None) not in (None, "")
+    }
+    suffix = f" {json.dumps(targets, ensure_ascii=False)}" if targets else ""
+    print(f"即将执行危险操作：{args.cmd}{suffix}。输入 y 继续：",
+          end="", file=sys.stderr, flush=True)
+    try:
+        answer = input()
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
 
 def get_client():
     session = load_session()
@@ -65,13 +101,20 @@ def resolve_book(client, book_arg):
     if not book_arg:
         return "-1", None
     books = client.book_list(include_hidden=True)
-    for b in books:
-        if str(b.get("bookid")) == str(book_arg):
-            return str(book_arg), str(book_arg)
-    for b in books:
-        if b.get("name") == book_arg:
-            bid = str(b.get("bookid"))
-            return bid, bid
+    by_id = [b for b in books if str(b.get("bookid")) == str(book_arg)]
+    if by_id:
+        bid = str(by_id[0].get("bookid"))
+        return bid, bid
+    named = [b for b in books if b.get("name") == book_arg]
+    if len(named) == 1:
+        bid = str(named[0].get("bookid"))
+        return bid, bid
+    if len(named) > 1:
+        candidates = "；".join(
+            f"id={b.get('bookid')}，name={b.get('name')}" for b in named)
+        raise QianjiError(
+            "BOOK_AMBIGUOUS",
+            f"账本名称「{book_arg}」不唯一，请改用 bookid。候选：{candidates}")
     names = "、".join(str(b.get("name")) for b in books)
     raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」。现有账本：{names}")
 
@@ -411,12 +454,18 @@ def cmd_asset_edit(client, args):
 
 def _resolve_asset(client, arg):
     assets = client.list_assets(include_hidden=True)
-    for a in assets:
-        if a["id"] == str(arg):
-            return a
-    for a in assets:
-        if a.get("name") == arg:
-            return a
+    by_id = [a for a in assets if str(a.get("id")) == str(arg)]
+    if by_id:
+        return by_id[0]
+    named = [a for a in assets if a.get("name") == arg]
+    if len(named) == 1:
+        return named[0]
+    if len(named) > 1:
+        candidates = "；".join(
+            f"id={a.get('id')}，name={a.get('name')}" for a in named)
+        raise QianjiError(
+            "ASSET_AMBIGUOUS",
+            f"资产名称「{arg}」不唯一，请改用资产 ID。候选：{candidates}")
     names = "、".join(str(a.get("name")) for a in assets)
     raise QianjiError("ASSET_NOT_FOUND", f"找不到资产「{arg}」。现有资产：{names}")
 
@@ -665,12 +714,18 @@ def cmd_debts(client, args):
 
 def _resolve_loan(client, arg):
     rows = client.list_debts()
-    for r in rows:
-        if r["id"] == str(arg):
-            return r
-    for r in rows:
-        if r.get("name") == arg:
-            return r
+    by_id = [r for r in rows if str(r.get("id")) == str(arg)]
+    if by_id:
+        return by_id[0]
+    named = [r for r in rows if r.get("name") == arg]
+    if len(named) == 1:
+        return named[0]
+    if len(named) > 1:
+        candidates = "；".join(
+            f"id={r.get('id')}，name={r.get('name')}" for r in named)
+        raise QianjiError(
+            "LOAN_AMBIGUOUS",
+            f"借贷名称「{arg}」不唯一，请改用借贷 ID。候选：{candidates}")
     names = "、".join(str(r.get("name")) for r in rows)
     raise QianjiError("LOAN_NOT_FOUND", f"找不到借贷「{arg}」。现有借贷：{names or '（无）'}")
 
@@ -1014,12 +1069,18 @@ def cmd_installment_prepay(client, args):
 def _resolve_asset_id(client, ref):
     """资产按 ID 或精确名称解析（分期创建用）。"""
     assets = client.list_assets(include_hidden=True)
-    for a in assets:
-        if str(a.get("id")) == str(ref):
-            return str(a.get("id"))
-    for a in assets:
-        if a.get("name") == ref:
-            return str(a.get("id"))
+    by_id = [a for a in assets if str(a.get("id")) == str(ref)]
+    if by_id:
+        return str(by_id[0].get("id"))
+    named = [a for a in assets if a.get("name") == ref]
+    if len(named) == 1:
+        return str(named[0].get("id"))
+    if len(named) > 1:
+        candidates = "；".join(
+            f"id={a.get('id')}，name={a.get('name')}" for a in named)
+        raise QianjiError(
+            "ASSET_AMBIGUOUS",
+            f"资产名称「{ref}」不唯一，请改用资产 ID。候选：{candidates}")
     raise QianjiError("ASSET", f"找不到资产「{ref}」")
 
 
@@ -1091,30 +1152,75 @@ def cmd_budget_delete(client, args):
     return 0
 
 
+def _mask_cardno(cardno):
+    """默认输出只保留卡号末四位；已脱敏值原样保留，避免二次脱敏。"""
+    text = str(cardno or "")
+    if "*" in text:
+        return text
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) <= 4:
+        return "****"
+    return f"**** **** **** {digits[-4:]}"
+
+
+def _card_for_output(card, include_sensitive):
+    if include_sensitive or not isinstance(card, dict) or "cardno" not in card:
+        return card
+    masked = dict(card)
+    masked["cardno"] = _mask_cardno(masked.get("cardno"))
+    return masked
+
+
+def _cards_for_output(rows, include_sensitive):
+    if include_sensitive:
+        return rows
+    if isinstance(rows, list):
+        return [_card_for_output(row, False) for row in rows]
+    if isinstance(rows, dict):
+        wrapped = dict(rows)
+        if isinstance(wrapped.get("list"), list):
+            wrapped["list"] = [_card_for_output(row, False)
+                               for row in wrapped["list"]]
+            return wrapped
+        return _card_for_output(wrapped, False)
+    return rows
+
+
 def cmd_cards(client, args):
-    rows = client.list_user_cards()
-    emit(args, {"cards": rows}, json.dumps(rows, ensure_ascii=False)[:2000])
+    include_sensitive = bool(getattr(args, "show_sensitive", False))
+    rows = client.list_user_cards(include_sensitive=include_sensitive)
+    display_rows = _cards_for_output(rows, include_sensitive)
+    emit(args, {"cards": display_rows},
+         json.dumps(display_rows, ensure_ascii=False)[:2000])
     return 0
 
 
 def cmd_card_add(client, args):
+    include_sensitive = bool(getattr(args, "show_sensitive", False))
     created = client.create_user_card(
         cardno=args.cardno, card_type=args.type, bank=args.bank or "",
         owner=args.owner or "", remark=args.remark or "",
+        include_sensitive=include_sensitive,
     )
-    human = (f"已创建卡包卡片并核验通过：{created.get('bank') or '（无银行）'}｜"
-             f"卡号 {created.get('cardno')}｜卡片 ID {created['id']}")
-    emit(args, created, human)
+    display = _card_for_output(created, include_sensitive)
+    human = (f"已创建卡包卡片并核验通过：{display.get('bank') or '（无银行）'}｜"
+             f"卡号 {display.get('cardno')}｜卡片 ID {display['id']}")
+    emit(args, display, human)
     return 0
 
 
 def cmd_card_edit(client, args):
+    include_sensitive = bool(getattr(args, "show_sensitive", False))
     out = client.update_user_card(
         args.id, cardno=args.cardno,
         card_type=args.type, bank=args.bank, owner=args.owner,
         remark=args.remark,
+        include_sensitive=include_sensitive,
     )
-    emit(args, out, f"已修改卡包卡片并核验通过：卡片 ID {out['id']}")
+    display = _card_for_output(out, include_sensitive)
+    human = (f"已修改卡包卡片并核验通过：卡号 {display.get('cardno')}｜"
+             f"卡片 ID {display['id']}")
+    emit(args, display, human)
     return 0
 
 
@@ -1310,6 +1416,7 @@ def cmd_logout(_client, _args):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="qianji", description="钱迹 CLI（与 MCP 同口径）")
+    p.add_argument("--yes", action="store_true", help="危险操作跳过交互确认")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp, month=False, book=True):
@@ -1824,6 +1931,8 @@ def build_parser():
 
     sp = sub.add_parser("cards", help="卡包卡片列表（银行卡/存折/债券/信用卡卡号整理器）")
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--show-sensitive", action="store_true",
+                    help="显示完整卡号（会进入终端记录/模型上下文）")
     sp.set_defaults(fn=cmd_cards)
 
     sp = sub.add_parser("card-add", help="新建卡包卡片（写入后自动核验）")
@@ -1834,6 +1943,8 @@ def build_parser():
     sp.add_argument("--owner", help="持卡人")
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--show-sensitive", action="store_true",
+                    help="输出完整卡号（会进入终端记录/模型上下文）")
     sp.set_defaults(fn=cmd_card_add)
 
     sp = sub.add_parser("card-edit", help="修改卡包卡片")
@@ -1844,6 +1955,8 @@ def build_parser():
     sp.add_argument("--owner", help="新持卡人")
     sp.add_argument("--remark", help="新备注")
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--show-sensitive", action="store_true",
+                    help="输出完整卡号（会进入终端记录/模型上下文）")
     sp.set_defaults(fn=cmd_card_edit)
 
     sp = sub.add_parser("card-delete", help="删除卡包卡片")
@@ -1920,7 +2033,14 @@ def build_parser():
 
 
 def main(argv=None, client_factory=get_client):
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    assume_yes = "--yes" in raw_argv
+    if assume_yes:
+        raw_argv = [arg for arg in raw_argv if arg != "--yes"]
+    args = build_parser().parse_args(raw_argv)
+    args.yes = bool(assume_yes or getattr(args, "yes", False))
+    if not _confirm_dangerous(args):
+        return 1
     try:
         client = None if getattr(args, "no_client", False) else client_factory()
         return args.fn(client, args)

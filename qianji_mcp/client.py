@@ -2896,20 +2896,54 @@ class QianjiClient:
         return {"result": data, "verified": True}
 
     # ---------- 只读调研：usercard / 第三方导入 / 账号 ----------
-    def list_user_cards(self):
-        """用户卡片列表（/usercard/listv2）。卡包：银行卡/存折/债券/信用卡
-        的卡号整理器（非资产），2026-12-03 第七轮定性并实测。"""
+    def _list_user_cards_raw(self):
+        """用户卡片原始列表（内部使用，卡号为完整值）。"""
         data = self.call("/usercard/listv2", {})
         if isinstance(data, dict):
             rows = data.get("list")
             return rows if isinstance(rows, list) else data
         return data
 
+    @classmethod
+    def _mask_cardno(cls, cardno):
+        digits = cls._card_digits(cardno)
+        if len(digits) <= 4:
+            return "****"
+        return "**** **** **** " + digits[-4:]
+
+    @classmethod
+    def _public_user_card(cls, row, include_sensitive=False):
+        if not isinstance(row, dict):
+            return row
+        out = dict(row)
+        if not include_sensitive and "cardno" in out:
+            out["cardno"] = cls._mask_cardno(out.get("cardno"))
+        if not include_sensitive and isinstance(out.get("list"), list):
+            out["list"] = [
+                cls._public_user_card(item, include_sensitive=False)
+                for item in out["list"]
+            ]
+        return out
+
+    def list_user_cards(self, include_sensitive=False):
+        """用户卡片列表（/usercard/listv2）。卡包：银行卡/存折/债券/信用卡
+        的卡号整理器（非资产），2026-12-03 第七轮定性并实测。
+
+        默认对卡号脱敏，只保留后四位；确实需要完整卡号时显式传
+        include_sensitive=True。
+        """
+        data = self._list_user_cards_raw()
+        if include_sensitive:
+            return data
+        if isinstance(data, list):
+            return [self._public_user_card(row) for row in data]
+        return self._public_user_card(data)
+
     # 卡包类型（第七轮常量）：0 普通 / 1 信用卡 / 2 存折 / 3 债券 / 4 其他
     CARD_TYPES = {"normal": 0, "credit": 1, "bankbook": 2, "bond": 3, "other": 4}
 
     def _find_user_card(self, card_id):
-        for row in self.list_user_cards():
+        for row in self._list_user_cards_raw():
             if str(row.get("id")) == str(card_id):
                 return row
         return None
@@ -2919,7 +2953,8 @@ class QianjiClient:
         return "".join(ch for ch in str(cardno or "") if ch.isdigit())
 
     def create_user_card(self, cardno, card_type=0, bank="", owner="",
-                         remark="", images=None, bankicon=""):
+                         remark="", images=None, bankicon="",
+                         include_sensitive=False):
         """新建卡包卡片（/usercard/submit；第七轮实测确证）。
 
         v = toSubmitJson，键序 id/cardno/type/bank/bankicon/owner/remark/
@@ -2945,20 +2980,23 @@ class QianjiClient:
         sid = None
         if isinstance(data, dict):
             sid = data.get("id") or (data.get("card") or {}).get("id")
-        for row in self.list_user_cards():
+        for row in self._list_user_cards_raw():
             if sid is not None and str(row.get("id")) != str(sid):
                 continue
             if self._card_digits(row.get("cardno")) == self._card_digits(cardno) and \
                     str(row.get("type")) == str(int(card_type)):
-                out = dict(row)
+                out = self._public_user_card(row, include_sensitive)
                 out["verified"] = True
                 return out
         raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该卡片")
 
     def update_user_card(self, card_id, cardno=None, card_type=None,
                          bank=None, owner=None, remark=None, images=None,
-                         bankicon=None):
-        """修改卡包卡片（submit 带 id，未给字段保持原值）。"""
+                         bankicon=None, include_sensitive=False):
+        """修改卡包卡片（submit 带 id，未给字段保持原值）。
+
+        内部回填与核验使用完整卡号；返回值默认脱敏。
+        """
         current = self._find_user_card(card_id)
         if current is None:
             raise QianjiError("CARD_NOT_FOUND", "卡片不存在")
@@ -2991,7 +3029,7 @@ class QianjiClient:
         if self._card_digits(after.get("cardno")) != self._card_digits(obj["cardno"]) or \
                 str(after.get("type")) != str(obj["type"]):
             raise QianjiError("WRITE_UNCONFIRMED", "卡片修改后回拉不一致")
-        out = dict(after)
+        out = self._public_user_card(after, include_sensitive)
         out["verified"] = True
         return out
 
@@ -3391,6 +3429,7 @@ class QianjiClient:
             raw = by_id.get(str(bid))
             if raw is None:
                 raise QianjiError("BILL_NOT_FOUND", f"账单不存在：{bid}")
+            self._assert_own_bill(raw)
             if self._bill_has_relations(raw):
                 raise QianjiError("BILL_RELATION", f"账单 {bid} 带有退款/报销关联，拒绝批量操作")
             assetid = raw.get("assetid")
@@ -3863,9 +3902,17 @@ class QianjiClient:
         for c in cands:
             if str(c.get("id")) == str(category):
                 return c
-        for c in cands:
-            if c.get("name") == category:
-                return c
+        name_matches = [c for c in cands if c.get("name") == category]
+        if len(name_matches) == 1:
+            return name_matches[0]
+        if len(name_matches) > 1:
+            candidates = "；".join(
+                f"id={c.get('id')}, name={c.get('name')}"
+                for c in name_matches)
+            raise QianjiError(
+                "CATEGORY_AMBIGUOUS",
+                f"分类名称「{category}」存在多个候选：{candidates}；"
+                "请改用分类 ID")
         kind = "收入" if bill_type == 1 else "支出"
         raise QianjiError(
             "CATEGORY", f"在该账本找不到{kind}分类「{category}」，请先用 categories 查看可用分类"
