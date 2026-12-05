@@ -1030,6 +1030,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("CODE_INPUT_REQUIRED", err)
 
+    def test_short_invite_codes_are_fully_masked(self):
+        masked = cli._mask_secret("ABC123")
+        self.assertNotIn("A", masked)
+        self.assertNotIn("1", masked)
+        self.assertEqual(masked, "******")
+
     def test_book_info_code_stdin_redacts_echo(self):
         code, out, err = run_cli_stdin(
             ["--yes", "book-info-by-code", "--code-stdin", "--json"],

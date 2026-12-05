@@ -210,7 +210,7 @@ _INVITE_SENSITIVE_KEYS = frozenset({
 
 def _mask_secret(value):
     text = "" if value is None else str(value)
-    if len(text) <= 4:
+    if len(text) <= 8:
         return "*" * max(4, len(text))
     return text[:2] + "*" * max(4, len(text) - 4) + text[-2:]
 
