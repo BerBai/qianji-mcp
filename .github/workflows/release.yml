@@ -238,8 +238,10 @@ jobs:
         run: |
           set -euo pipefail
           SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --print-version setuptools)
-          python -m pip install --disable-pip-version-check --no-input             "setuptools==${SETUPTOOLS_VERSION}"
-          python -m pip install --disable-pip-version-check --no-input             --no-build-isolation ".[dev]"
+          python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==${SETUPTOOLS_VERSION}"
+          python -m pip install --disable-pip-version-check --no-input \
+            --no-build-isolation ".[dev]"
           python /tmp/qianji-release-tools/check_build_tools.py
           python -m pip check
 
@@ -329,7 +331,8 @@ jobs:
           set -euo pipefail
           SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --print-version setuptools)
           python -m venv .release-sdist-smoke
-          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input             "setuptools==${SETUPTOOLS_VERSION}"
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==${SETUPTOOLS_VERSION}"
           .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input --no-build-isolation --no-deps dist/*.tar.gz
           .release-sdist-smoke/bin/python -m pip check
           .release-sdist-smoke/bin/qianji --help >/dev/null
@@ -357,8 +360,14 @@ jobs:
           cp dist/* release-artifacts/dist/
           cp qianji_mcp/__init__.py release-artifacts/__init__.py
           cp CHANGELOG.md release-artifacts/CHANGELOG.md
-          python /tmp/qianji-release-tools/release_bundle.py create             --bundle release-artifacts             --commit-sha "$RELEASE_COMMIT"
-          python /tmp/qianji-release-tools/release_bundle.py verify             --bundle release-artifacts             --commit-sha "$RELEASE_COMMIT"             --version "$RELEASE_VERSION"             --source-root .
+          python /tmp/qianji-release-tools/release_bundle.py create \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT"
+          python /tmp/qianji-release-tools/release_bundle.py verify \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT" \
+            --version "$RELEASE_VERSION" \
+            --source-root .
 
       - name: Upload verified release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -368,29 +377,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release:
-    name: Publish release
+  verify:
+    name: Verify release bundle
     needs: build
-    if: needs.build.outputs.should_release == 'true'
+    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # The release environment must require independent approval:
-    # prevent_self_review=true and can_admins_bypass=false.
-    # The source-review input above is an engineering gate, not legal compliance.
-    environment: release
     permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      contents: read
 
     steps:
+      - name: Enforce main workflow ref
+        if: github.ref_type != 'branch' || github.ref_name != 'main'
+        run: |
+          echo "::error::Release verification must run from main"
+          exit 1
+
       - name: Checkout release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.build.outputs.commit_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Download verified release bundle
+      - name: Download release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-bundle
@@ -413,7 +423,112 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          python /tmp/qianji-release-tools/release_bundle.py verify             --bundle release-artifacts             --commit-sha "$RELEASE_COMMIT"             --version "$RELEASE_VERSION"             --source-root .
+          python /tmp/qianji-release-tools/release_bundle.py verify \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT" \
+            --version "$RELEASE_VERSION" \
+            --source-root .
+
+      - name: Validate release commit and tag
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
+        run: |
+          set -euo pipefail
+          git fetch --force --prune origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/tags/*:refs/tags/*'
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["RELEASE_VERSION"]
+          with Path("pyproject.toml").open("rb") as fh:
+              project_version = str(tomllib.load(fh)["project"]["version"])
+          text = Path("qianji_mcp/__init__.py").read_text(encoding="utf-8")
+          matches = re.findall(r'(?m)^[ \t]*__version__\s*=\s*"([^"]+)"$', text)
+          if matches != [expected] or project_version != expected:
+              raise SystemExit(
+                  "发布包版本校验失败："
+                  f"expected={expected!r} pyproject={project_version!r} init={matches!r}"
+              )
+          PY
+          if [ "$RECOVERY" = "true" ]; then
+            if [ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != "tag" ]; then
+              echo "Recovery tag must be annotated: $RELEASE_TAG" >&2
+              exit 1
+            fi
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+            git merge-base --is-ancestor HEAD origin/main
+            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/main and will not be moved."
+          else
+            if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
+              echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
+              exit 1
+            fi
+            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+            echo "Normal release: current commit equals origin/main; tag will be created after environment approval."
+          fi
+
+  publish:
+    name: Publish release
+    needs: [build, verify]
+    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The release environment must require independent approval:
+    # prevent_self_review=true and can_admins_bypass=false.
+    # The source-review input above is an engineering gate, not legal compliance.
+    environment: release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Enforce main workflow ref
+        if: github.ref_type != 'branch' || github.ref_name != 'main'
+        run: |
+          echo "::error::Release publication must run from main"
+          exit 1
+
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: release-artifacts
+
+      - name: Materialize trusted workflow tooling
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git cat-file -t "$WORKFLOW_SHA")" = "commit"
+          rm -rf /tmp/qianji-release-tools
+          mkdir -p /tmp/qianji-release-tools
+          git show "$WORKFLOW_SHA:tools/check_build_tools.py" > /tmp/qianji-release-tools/check_build_tools.py
+          git show "$WORKFLOW_SHA:tools/release_bundle.py" > /tmp/qianji-release-tools/release_bundle.py
+
+      - name: Verify complete downloaded release bundle
+        env:
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit_sha }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          python /tmp/qianji-release-tools/release_bundle.py verify \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT" \
+            --version "$RELEASE_VERSION" \
+            --source-root .
           rm -rf dist
           mkdir -p dist
           cp release-artifacts/dist/* dist/
@@ -463,22 +578,7 @@ jobs:
             echo "Normal release: current commit equals origin/main; tag will be created after environment approval."
           fi
 
-      - name: Create and push annotated tag
-        if: needs.build.outputs.recovery != 'true'
-        env:
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
-            echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
-            exit 1
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG" "$(git rev-parse HEAD)"
-          git push origin "refs/tags/$RELEASE_TAG"
-
-      - name: Extract release notes from CHANGELOG
+      - name: Extract release notes from checked-out CHANGELOG
         env:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
@@ -506,10 +606,27 @@ jobs:
           print(f"Release notes extracted from CHANGELOG [{version}]")
           PY
           test -s /tmp/release-notes.md
-          sed -n '1,30p' /tmp/release-notes.md
+
+      - name: Create and push annotated tag
+        if: needs.build.outputs.recovery != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
+            echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG" "$(git rev-parse HEAD)"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "refs/tags/$RELEASE_TAG"
 
       - name: Create draft release or verify existing draft
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RECOVERY: ${{ needs.build.outputs.recovery }}
         run: |
@@ -535,6 +652,7 @@ jobs:
 
       - name: Upload or verify release assets by SHA256
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RECOVERY: ${{ needs.build.outputs.recovery }}
         run: |
@@ -673,6 +791,7 @@ jobs:
 
       - name: Publish draft release
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail

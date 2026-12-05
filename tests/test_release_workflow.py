@@ -169,6 +169,30 @@ class WorkflowVersionSourceTest(unittest.TestCase):
         self.assertNotIn("cp release-artifacts/__init__.py qianji_mcp/__init__.py", workflow)
         self.assertNotIn("cp release-artifacts/CHANGELOG.md CHANGELOG.md", workflow)
 
+    def test_release_verification_and_write_jobs_are_separated(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        verify = workflow.split("  verify:\n", 1)[1].split("  publish:\n", 1)[0]
+        publish = workflow.split("  publish:\n", 1)[1]
+        self.assertIn("permissions:\n      contents: read", verify)
+        self.assertIn("permissions:\n      contents: write", publish)
+        self.assertIn("environment: release", publish)
+        self.assertNotIn("environment: release", verify)
+        self.assertIn("persist-credentials: false", verify)
+        self.assertIn("persist-credentials: false", publish)
+        self.assertNotIn("    env:\n      GH_TOKEN:", publish)
+        self.assertEqual(publish.count("GH_TOKEN:"), 4)
+        for step in (
+            "Create and push annotated tag",
+            "Create draft release or verify existing draft",
+            "Upload or verify release assets by SHA256",
+            "Publish draft release",
+        ):
+            step_block = publish.split(f"      - name: {step}\n", 1)[1]
+            next_step = step_block.find("      - name: ", 1)
+            if next_step >= 0:
+                step_block = step_block[:next_step]
+            self.assertIn("GH_TOKEN:", step_block)
+
     def test_release_workflow_runs_only_from_main_for_all_modes(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn(
