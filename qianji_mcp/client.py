@@ -3665,11 +3665,11 @@ class QianjiClient:
 
     @staticmethod
     def _import_pack_correlation(row, key, pt, bookid, assetid, filename):
-        """返回导入包与本次提交匹配的字段集合；任一已暴露字段不一致则不匹配。
+        """返回导入包与本次提交精确匹配的字段集合。
 
-        服务端列表行是否会回带这些关联字段没有固定契约，因此只比较实际
-        存在的字段。关键 ``key`` 可单独匹配；其余组合至少需要两个字段同时
-        匹配，避免仅凭文件名或平台误认别的导入包。
+        异步导入必须能核验提交的 ``key`` 才允许自动确认。filename/pt/
+        bookid/assetid 都可能在并发导入中撞车，不能替代 key；列表行没有
+        暴露 key 时返回空集合，由调用方 fail closed。
         """
         aliases = {
             "key": ("key", "v", "filekey", "uploadkey"),
@@ -3692,9 +3692,7 @@ class QianjiClient:
             if str(actual) != str(wanted[name]):
                 return None
             matched.add(name)
-        if "key" in matched or len(matched) >= 2:
-            return matched
-        return set()
+        return matched if "key" in matched else set()
 
     def resolve_import_platform(self, ref):
         """把导入平台引用解析成数字 pt 码（int 返回）。
@@ -3851,21 +3849,57 @@ class QianjiClient:
         约 30 秒），拿到新包 id 后按包行返回。"""
         filename = _validate_import_filename(filename)
         before = self._pack_ids()
-        data = self.call("/import/submitfile", {
-            "v": str(key), "pt": str(pt), "bookid": str(bookid),
+        request_details = {
+            "key": str(key), "pt": str(pt), "bookid": str(bookid),
             "assetid": str(assetid), "filename": filename,
-        })
+            "retryable": False,
+        }
+        try:
+            data = self.call("/import/submitfile", {
+                "v": str(key), "pt": str(pt), "bookid": str(bookid),
+                "assetid": str(assetid), "filename": filename,
+            })
+        except QianjiError as exc:
+            if exc.code != "UPSTREAM_UNCERTAIN":
+                raise
+            raise QianjiError(
+                "IMPORT_SUBMIT_UNCONFIRMED",
+                "导入提交连接中断，无法确认上游是否已接受；请先核查导入包，"
+                "不要直接重试", **request_details, error_code=exc.code) from exc
         if isinstance(data, dict) and data.get("id") is not None:
-            return data
+            fields = self._import_pack_correlation(
+                data, key, pt, bookid, assetid, filename)
+            if fields is not None:
+                return data
+            raise QianjiError(
+                "IMPORT_SUBMIT_UNCONFIRMED",
+                "导入提交响应回带的 key 与本次提交不一致，无法确认导入包",
+                **request_details, candidate_pack_ids=[str(data.get("id"))])
         # 实测（v0.8.0 复验）：包嵌在响应的 pack 键下，不是顶层 id；
         # 且未确认的包不进 /import/packs 列表，轮询只能作兜底。
         if isinstance(data, dict) and isinstance(data.get("pack"), dict) \
                 and data["pack"].get("id") is not None:
-            return data["pack"]
+            pack = data["pack"]
+            fields = self._import_pack_correlation(
+                pack, key, pt, bookid, assetid, filename)
+            if fields is not None:
+                return pack
+            raise QianjiError(
+                "IMPORT_SUBMIT_UNCONFIRMED",
+                "导入提交响应中的导入包 key 与本次提交不一致，无法确认",
+                **request_details, candidate_pack_ids=[str(pack.get("id"))])
         unmatched_ids = []
         for _ in range(15):
             self._sleeper(2)
-            now = self._pack_ids()
+            try:
+                now = self._pack_ids()
+            except QianjiError as exc:
+                raise QianjiError(
+                    "IMPORT_SUBMIT_UNCONFIRMED",
+                    "导入提交请求已发出，但后置轮询导入包失败；请先核查，"
+                    "不要直接重试", **request_details,
+                    candidate_pack_ids=list(unmatched_ids),
+                    error_code=exc.code) from exc
             new_ids = [pid for pid in now if pid not in before]
             matched = []
             unmatched_ids = []
@@ -3880,7 +3914,9 @@ class QianjiClient:
                 raise QianjiError(
                     "IMPORT_SUBMIT_AMBIGUOUS",
                     "轮询到多个与本次提交关联字段匹配的导入包，已停止确认："
-                    + ",".join(pid for pid, _fields in matched))
+                    + ",".join(pid for pid, _fields in matched),
+                    **request_details,
+                    candidate_pack_ids=[pid for pid, _fields in matched])
             if len(matched) == 1:
                 pid = matched[0][0]
                 row = dict(now[pid])
@@ -3889,9 +3925,11 @@ class QianjiClient:
         suffix = (f"；未匹配的新包：{','.join(unmatched_ids)}"
                   if unmatched_ids else "")
         raise QianjiError(
-            "IMPORT_SUBMIT",
-            "提交导入文件后未唯一定位到与本次 key/文件名/平台/账本/资产关联的新导入包"
-            + suffix)
+            "IMPORT_SUBMIT_UNCONFIRMED",
+            "提交导入文件后未能凭精确 key 唯一确认新导入包；请先核查候选包，"
+            "不要直接重试" + suffix,
+            **request_details, candidate_pack_ids=list(unmatched_ids),
+            status="submitted_unverified")
 
     def import_confirm_pack(self, pack_id, bookid="-1", confirm=True, pack=None):
         """确认/取消导入包（/import/confirmresult {did, v: "1"确认/"0"取消}）。

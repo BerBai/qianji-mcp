@@ -94,6 +94,19 @@ class CreateBillTest(unittest.TestCase):
             client.create_bill("-1", "10", "1.00", 0)
         self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
 
+    def test_post_accept_pull_failure_is_not_retryable_upstream_error(self):
+        client, _ = make_client(
+            {"syncall": ok_syncall, "pull": pull_with(True)})
+        with mock.patch.object(
+                client, "sync_pull_all",
+                side_effect=QianjiError("UPSTREAM_UNCERTAIN", "pull timed out")):
+            with self.assertRaises(QianjiError) as ctx:
+                client.create_bill("-1", "10", "1.00", 0)
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(len(exc.details["accepted_ids"]), 1)
+
     def test_partial_batch_never_reports_whole_batch_rejected(self):
         client, server = server_client([])
         server.syncall_accept_limit = 1
@@ -2734,6 +2747,49 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
             client.import_template_file(self.CSV)
         self.assertEqual(ctx.exception.code, "IMPORT_SUBMIT_AMBIGUOUS")
         self.assertNotIn("/import/confirmresult", server.calls)
+
+    def test_import_poll_failure_after_submit_is_unconfirmed(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        calls = {"n": 0}
+
+        def pack_ids():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {}
+            raise QianjiError("UPSTREAM_UNCERTAIN", "packs timed out")
+
+        with mock.patch.object(client, "_pack_ids", side_effect=pack_ids):
+            with self.assertRaises(QianjiError) as ctx:
+                client.import_submit_file(
+                    "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "IMPORT_SUBMIT_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(exc.details["key"], "importfile/key.csv")
+
+    def test_import_async_candidate_without_key_fails_closed(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        calls = {"n": 0}
+
+        def pack_ids():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {}
+            return {"p-other": {
+                "id": "p-other", "filename": "x.csv", "pt": "77",
+                "bookid": "-1", "assetid": "-1",
+            }}
+
+        with mock.patch.object(client, "_pack_ids", side_effect=pack_ids):
+            with self.assertRaises(QianjiError) as ctx:
+                client.import_submit_file(
+                    "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "IMPORT_SUBMIT_UNCONFIRMED")
+        self.assertEqual(exc.details["candidate_pack_ids"], ["p-other"])
+        self.assertFalse(exc.details["retryable"])
 
     def test_import_delete_residual_data_is_unverified(self):
         client, server = self._import_client()
