@@ -2,17 +2,20 @@
 # -*- coding: utf-8 -*-
 """Offline checks for release workflow and build-tool version consistency."""
 
+import io
 import os
+import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools import check_build_tools  # noqa: E402
+from tools import check_build_tools, release_bundle  # noqa: E402
 
 
 class BuildToolPinTest(unittest.TestCase):
@@ -68,6 +71,84 @@ dev = [
                 check_build_tools.load_pinned_versions(path)
 
 
+class ReleaseBundleTest(unittest.TestCase):
+    version = "1.2.3"
+    commit = "a" * 40
+
+    def _make_bundle(self, root):
+        bundle = root / "bundle"
+        dist = bundle / "dist"
+        dist.mkdir(parents=True)
+        wheel = dist / "qianji_mcp-1.2.3-py3-none-any.whl"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr(
+                "qianji_mcp-1.2.3.dist-info/METADATA",
+                "Name: qianji-mcp\nVersion: 1.2.3\n",
+            )
+        sdist = dist / "qianji_mcp-1.2.3.tar.gz"
+        payload = b"Name: qianji-mcp\nVersion: 1.2.3\n"
+        with tarfile.open(sdist, "w:gz") as archive:
+            info = tarfile.TarInfo("qianji_mcp-1.2.3/PKG-INFO")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        (dist / "SHA256SUMS").write_text(
+            f"{release_bundle.sha256(wheel)}  {wheel.name}\n"
+            f"{release_bundle.sha256(sdist)}  {sdist.name}\n",
+            encoding="utf-8",
+        )
+
+        source = root / "source"
+        (source / "qianji_mcp").mkdir(parents=True)
+        init_text = '__version__ = "1.2.3"\n'
+        changelog = "## [1.2.3]\n\n- fixture\n"
+        (source / "qianji_mcp/__init__.py").write_text(init_text, encoding="utf-8")
+        (source / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+        (source / "pyproject.toml").write_text(
+            '[project]\nname = "qianji-mcp"\nversion = "1.2.3"\n', encoding="utf-8"
+        )
+        (bundle / "__init__.py").write_text(init_text, encoding="utf-8")
+        (bundle / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+        release_bundle.create(bundle, self.commit)
+        return bundle, source
+
+    def test_complete_bundle_verifies_against_commit_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, source = self._make_bundle(Path(tmp))
+            release_bundle.verify(bundle, self.commit, self.version, source)
+            manifest = (bundle / "BUNDLE.sha256").read_text(encoding="utf-8")
+            self.assertIn("commit_sha", manifest)
+            self.assertIn("__init__.py", manifest)
+            self.assertIn("CHANGELOG.md", manifest)
+            self.assertIn("dist/SHA256SUMS", manifest)
+            self.assertIn(".whl", manifest)
+            self.assertIn(".tar.gz", manifest)
+
+    def test_tampering_and_extra_files_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, source = self._make_bundle(Path(tmp))
+            (bundle / "CHANGELOG.md").write_text("tampered\n", encoding="utf-8")
+            with self.assertRaisesRegex(release_bundle.BundleError, "hash mismatch"):
+                release_bundle.verify(bundle, self.commit, self.version, source)
+
+            (bundle / "CHANGELOG.md").write_text(
+                "## [1.2.3]\n\n- fixture\n", encoding="utf-8"
+            )
+            release_bundle.create(bundle, self.commit)
+            (bundle / "extra.txt").write_text("unexpected", encoding="utf-8")
+            with self.assertRaisesRegex(release_bundle.BundleError, "file set mismatch"):
+                release_bundle.verify(bundle, self.commit, self.version, source)
+
+    def test_commit_binding_and_source_metadata_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, source = self._make_bundle(Path(tmp))
+            with self.assertRaisesRegex(release_bundle.BundleError, "commit mismatch"):
+                release_bundle.verify(bundle, "b" * 40, self.version, source)
+
+            (source / "CHANGELOG.md").write_text("different\n", encoding="utf-8")
+            with self.assertRaisesRegex(release_bundle.BundleError, "commit source"):
+                release_bundle.verify(bundle, self.commit, self.version, source)
+
+
 class WorkflowVersionSourceTest(unittest.TestCase):
     def test_ci_does_not_keep_a_second_expected_version_map(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -75,6 +156,18 @@ class WorkflowVersionSourceTest(unittest.TestCase):
         self.assertIn("tools/check_build_tools.py --print-version setuptools", workflow)
         self.assertIn("python tools/check_build_tools.py", workflow)
         self.assertNotRegex(workflow, r'"(?:build|twine|setuptools)==\d')
+
+    def test_release_uses_complete_commit_bound_bundle_manifest(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("expected = {", workflow)
+        self.assertIn("tools/check_build_tools.py", workflow)
+        self.assertIn("release_bundle.py create", workflow)
+        self.assertIn("release_bundle.py verify", workflow)
+        self.assertIn("--source-root .", workflow)
+        self.assertIn("commit_sha", workflow)
+        self.assertIn("BUNDLE.sha256", (ROOT / "tools/release_bundle.py").read_text(encoding="utf-8"))
+        self.assertNotIn("cp release-artifacts/__init__.py qianji_mcp/__init__.py", workflow)
+        self.assertNotIn("cp release-artifacts/CHANGELOG.md CHANGELOG.md", workflow)
 
     def test_release_workflow_runs_only_from_main_for_all_modes(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")

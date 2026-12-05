@@ -222,29 +222,26 @@ jobs:
           print(f"release={tag} recovery={recovery} commit={commit_sha} version={version}")
           PY
 
+      - name: Materialize trusted workflow tooling
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git cat-file -t "$WORKFLOW_SHA")" = "commit"
+          rm -rf /tmp/qianji-release-tools
+          mkdir -p /tmp/qianji-release-tools
+          git show "$WORKFLOW_SHA:tools/check_build_tools.py" > /tmp/qianji-release-tools/check_build_tools.py
+          git show "$WORKFLOW_SHA:tools/release_bundle.py" > /tmp/qianji-release-tools/release_bundle.py
+          python /tmp/qianji-release-tools/check_build_tools.py --print-version build >/dev/null
+
       - name: Install pinned build tools
         run: |
           set -euo pipefail
-          python -m pip install --disable-pip-version-check --no-input ".[dev]"
+          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --print-version setuptools)
+          python -m pip install --disable-pip-version-check --no-input             "setuptools==${SETUPTOOLS_VERSION}"
+          python -m pip install --disable-pip-version-check --no-input             --no-build-isolation ".[dev]"
+          python /tmp/qianji-release-tools/check_build_tools.py
           python -m pip check
-
-      - name: Verify pinned build tool versions
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          from importlib.metadata import version
-
-          expected = {
-              "build": "1.4.4",
-              "twine": "6.2.0",
-              "setuptools": "82.0.1",
-          }
-          for package, want in expected.items():
-              got = version(package)
-              if got != want:
-                  raise SystemExit(f"{package} version mismatch: expected {want}, got {got}")
-              print(f"{package}=={got}")
-          PY
 
       - name: Run actionlint in release pipeline
         run: |
@@ -330,8 +327,9 @@ jobs:
       - name: Install sdist without build isolation and smoke test entry points
         run: |
           set -euo pipefail
+          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --print-version setuptools)
           python -m venv .release-sdist-smoke
-          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input "setuptools==82.0.1"
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input             "setuptools==${SETUPTOOLS_VERSION}"
           .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input --no-build-isolation --no-deps dist/*.tar.gz
           .release-sdist-smoke/bin/python -m pip check
           .release-sdist-smoke/bin/qianji --help >/dev/null
@@ -348,7 +346,10 @@ jobs:
           print("MCP sdist initialize smoke test passed")
           PY
 
-      - name: Prepare release bundle
+      - name: Prepare and verify release bundle
+        env:
+          RELEASE_COMMIT: ${{ steps.plan.outputs.commit_sha }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
           rm -rf release-artifacts
@@ -356,6 +357,8 @@ jobs:
           cp dist/* release-artifacts/dist/
           cp qianji_mcp/__init__.py release-artifacts/__init__.py
           cp CHANGELOG.md release-artifacts/CHANGELOG.md
+          python /tmp/qianji-release-tools/release_bundle.py create             --bundle release-artifacts             --commit-sha "$RELEASE_COMMIT"
+          python /tmp/qianji-release-tools/release_bundle.py verify             --bundle release-artifacts             --commit-sha "$RELEASE_COMMIT"             --version "$RELEASE_VERSION"             --source-root .
 
       - name: Upload verified release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -393,91 +396,27 @@ jobs:
           name: release-bundle
           path: release-artifacts
 
-      - name: Restore verified release files
+      - name: Materialize trusted workflow tooling
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          rm -rf dist
-          mkdir -p dist
-          cp release-artifacts/__init__.py qianji_mcp/__init__.py
-          cp release-artifacts/CHANGELOG.md CHANGELOG.md
-          cp release-artifacts/dist/* dist/
+          test "$(git cat-file -t "$WORKFLOW_SHA")" = "commit"
+          rm -rf /tmp/qianji-release-tools
+          mkdir -p /tmp/qianji-release-tools
+          git show "$WORKFLOW_SHA:tools/check_build_tools.py" > /tmp/qianji-release-tools/check_build_tools.py
+          git show "$WORKFLOW_SHA:tools/release_bundle.py" > /tmp/qianji-release-tools/release_bundle.py
 
-      - name: Verify downloaded release bundle
+      - name: Verify complete downloaded release bundle
         env:
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit_sha }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          cd dist
-          sha256sum -c SHA256SUMS
-          cd ..
-          python - <<'PY'
-          import email.parser
-          import hashlib
-          import os
-          import re
-          import tarfile
-          import zipfile
-          from pathlib import Path
-
-          version = os.environ["RELEASE_VERSION"]
-          dist = Path("dist")
-          paths = sorted(path for path in dist.iterdir())
-          if any(not path.is_file() for path in paths):
-              raise SystemExit("Downloaded artifact contains non-files")
-
-          sums = {}
-          for line in (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
-              if not line.strip():
-                  continue
-              digest, name = line.split(maxsplit=1)
-              sums[name.lstrip("*")] = digest
-          names = {path.name for path in paths}
-          if names != set(sums) | {"SHA256SUMS"}:
-              raise SystemExit(f"Downloaded artifact file set mismatch: {sorted(names)}")
-
-          for name, expected in sums.items():
-              path = dist / name
-              actual = hashlib.sha256(path.read_bytes()).hexdigest()
-              if actual != expected:
-                  raise SystemExit(f"Downloaded artifact checksum mismatch for {name}")
-
-          def metadata_version(text):
-              message = email.parser.Parser().parsestr(text)
-              if message.get("Name", "").lower() != "qianji-mcp":
-                  raise SystemExit(f"Unexpected distribution Name: {message.get('Name')!r}")
-              return message.get("Version")
-
-          wheels = sorted(dist.glob("*.whl"))
-          sdists = sorted(dist.glob("*.tar.gz"))
-          if len(wheels) != 1 or len(sdists) != 1:
-              raise SystemExit("Downloaded artifact must contain exactly one wheel and one sdist")
-
-          with zipfile.ZipFile(wheels[0]) as archive:
-              metadata = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
-              if len(metadata) != 1:
-                  raise SystemExit(f"Wheel metadata count is not 1: {metadata!r}")
-              wheel_version = metadata_version(archive.read(metadata[0]).decode("utf-8"))
-
-          with tarfile.open(sdists[0], "r:gz") as archive:
-              metadata = [
-                  member
-                  for member in archive.getmembers()
-                  if re.fullmatch(r"[^/]+/PKG-INFO", member.name)
-              ]
-              if len(metadata) != 1:
-                  raise SystemExit(f"Sdist metadata count is not 1: {[m.name for m in metadata]!r}")
-              extracted = archive.extractfile(metadata[0])
-              if extracted is None:
-                  raise SystemExit("Sdist PKG-INFO is not readable")
-              sdist_version = metadata_version(extracted.read().decode("utf-8"))
-
-          if wheel_version != version or sdist_version != version:
-              raise SystemExit(
-                  "Distribution metadata version mismatch: "
-                  f"expected={version!r} wheel={wheel_version!r} sdist={sdist_version!r}"
-              )
-          print(f"Verified downloaded bundle metadata version {version} and SHA256SUMS")
-          PY
+          python /tmp/qianji-release-tools/release_bundle.py verify             --bundle release-artifacts             --commit-sha "$RELEASE_COMMIT"             --version "$RELEASE_VERSION"             --source-root .
+          rm -rf dist
+          mkdir -p dist
+          cp release-artifacts/dist/* dist/
 
       - name: Validate release commit and tag
         env:
