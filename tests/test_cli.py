@@ -200,6 +200,18 @@ def run_cli_stdin(argv, value):
         return run_cli(argv)
 
 
+def run_cli_parse_error(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        try:
+            cli.main(argv, client_factory=lambda: StubClient())
+        except SystemExit as exc:
+            code = exc.code
+        else:
+            raise AssertionError("SystemExit not raised")
+    return code, out.getvalue(), err.getvalue()
+
+
 class CliTest(unittest.TestCase):
     def test_status(self):
         code, out, _ = run_cli(["status"])
@@ -237,6 +249,70 @@ class CliTest(unittest.TestCase):
         for control in ("\x1b", "\x9b", "\x00"):
             self.assertNotIn(control, out)
         self.assertIn("uid=u1mid", out)
+
+    def test_login_input_eof_and_interrupt_are_controlled(self):
+        for failure in (EOFError(), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(cli, "load_session", return_value=None), \
+                        mock.patch("builtins.input", side_effect=failure):
+                    code, out, err = run_cli(["login"])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn("登录已取消", err)
+
+    def test_login_empty_email_and_password_go_to_stderr(self):
+        with mock.patch.object(cli, "load_session", return_value=None), \
+                mock.patch("builtins.input", return_value="   "):
+            code, out, err = run_cli(["login"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("邮箱为空", err)
+
+        with mock.patch.object(cli, "load_session", return_value=None), \
+                mock.patch("builtins.input", return_value="a@example.com"), \
+                mock.patch.object(cli.getpass, "getpass", return_value=""):
+            code, out, err = run_cli(["login"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("密码为空", err)
+
+    def test_login_and_self_check_failures_use_stderr(self):
+        class LoginFailure:
+            new_devid = staticmethod(lambda: "new-dev")
+
+            def __init__(self):
+                self.session = {"uid": "u", "utoken": "t", "devid": "d"}
+
+            def login(self, email, password, devid):
+                raise QianjiError("LOGIN", "bad credentials")
+
+        with mock.patch.object(cli, "load_session", return_value=None), \
+                mock.patch.object(cli, "load_or_create_devid", return_value="d"), \
+                mock.patch.object(cli, "QianjiClient", LoginFailure), \
+                mock.patch("builtins.input", return_value="a@example.com"), \
+                mock.patch.object(cli.getpass, "getpass", return_value="pw"):
+            code, out, err = run_cli(["login"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("登录失败", err)
+
+        class SelfCheckFailure(LoginFailure):
+            def login(self, email, password, devid):
+                return {"uid": "u"}
+
+            def client_init(self):
+                raise QianjiError("SELF_CHECK", "cannot init")
+
+        with mock.patch.object(cli, "load_session", return_value=None), \
+                mock.patch.object(cli, "load_or_create_devid", return_value="d"), \
+                mock.patch.object(cli, "QianjiClient", SelfCheckFailure), \
+                mock.patch.object(cli, "save_session"), \
+                mock.patch("builtins.input", return_value="a@example.com"), \
+                mock.patch.object(cli.getpass, "getpass", return_value="pw"):
+            code, out, err = run_cli(["login"])
+        self.assertEqual(code, 1)
+        self.assertIn("登录成功", out)
+        self.assertIn("自检失败", err)
 
     def test_logout_explains_it_does_not_revoke_upstream_token(self):
         with mock.patch.object(cli, "delete_session", return_value=True):
@@ -330,6 +406,18 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("\r", cleaned)
         self.assertNotIn("\ud800", cleaned)
         self.assertEqual(cleaned, "a31mred0m b\ufffdc")
+
+    def test_unicode_format_controls_are_removed_from_terminal_and_json(self):
+        raw = "a\u202eb\u200bc\u2066d\u2028e\u2029f"
+        cleaned = cli._clean_for_terminal(raw)
+        self.assertEqual(cleaned, "abcd e f")
+
+        stream = cli._clean_stream_text("a,b\nc," + raw)
+        self.assertEqual(stream, "a,b\nc,abcd\ne\nf")
+        self.assertIn("\n", stream)
+
+        payload = json.loads(cli._safe_json_dumps({"text": raw}))
+        self.assertEqual(payload["text"], "abcd\ne\nf")
 
     def test_stats_all_books_default(self):
         code, out, _ = run_cli(["stats", "--month", "2026-11", "--json"])
@@ -494,6 +582,25 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("核验通过", out)
         self.assertIn("未能核验", out)
 
+    def test_saving_delete_confirmation_shows_delete_bills_scope(self):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+            code, out, err = run_cli([
+                "saving-delete", "--id", "sp1", "--delete-bills", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("delete_bills", err)
+        self.assertIn("关联账单", err)
+        self.assertIn("不可恢复", err)
+
+    def test_savings_human_output_uses_planid_priority(self):
+        plans = [{"planid": "sp-planid", "id": "sp-id", "planId": "sp-camel",
+                  "name": "旅行"}]
+        with mock.patch.object(
+                StubClient, "list_saving_plans", return_value=plans, create=True):
+            code, out, err = run_cli(["savings"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("旅行｜sp-planid", out)
+
     def test_installment_create(self):
         code, out, _ = run_cli(["installment-create", "--asset", "a1",
                                 "--money", "120", "--category", "餐饮",
@@ -631,6 +738,48 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["id"], "L1")
 
+    def test_asset_delete_fails_closed_for_resolution_errors(self):
+        for error, code_name in (
+                (QianjiError("ASSET_AMBIGUOUS", "资产名称不唯一"), "ASSET_AMBIGUOUS"),
+                (QianjiError("UPSTREAM_TIMEOUT", "连接超时"), "UPSTREAM_TIMEOUT"),
+        ):
+            with self.subTest(code=code_name):
+                with mock.patch.object(
+                        StubClient, "list_assets",
+                        side_effect=error), \
+                        mock.patch.object(StubClient, "delete_asset") as delete:
+                    code, out, err = run_cli([
+                        "--yes", "asset-delete", "--id", "同名资产", "--json"])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(code_name, err)
+                delete.assert_not_called()
+
+    def test_add_and_edit_reject_conflicting_type_flags_before_write(self):
+        for argv, method in (
+                (["add", "--money", "1", "--category", "餐饮",
+                  "--income", "--reimbursable"], "create_bill"),
+                (["edit", "--id", "1", "--category", "餐饮",
+                  "--income", "--expense"], "update_bill"),
+        ):
+            with self.subTest(argv=argv):
+                with mock.patch.object(
+                        StubClient, method, create=True) as write:
+                    code, out, err = run_cli_parse_error(argv)
+                self.assertEqual(code, 2)
+                self.assertNotIn("核验通过", out)
+                self.assertNotIn("Traceback", err)
+                write.assert_not_called()
+
+    def test_add_and_edit_function_guards_conflicting_flags(self):
+        client = StubClient()
+        with self.assertRaises(QianjiError) as add_error:
+            cli.cmd_add(client, mock.Mock(income=True, reimbursable=True))
+        self.assertEqual(add_error.exception.code, "PARAM")
+        with self.assertRaises(QianjiError) as edit_error:
+            cli.cmd_edit(client, mock.Mock(income=True, expense=True))
+        self.assertEqual(edit_error.exception.code, "PARAM")
+
     def test_month_range(self):
         self.assertEqual(cli.month_range("2026-11"), ("2026-11-01", "2026-11-30"))
         self.assertEqual(cli.month_range("2024-02"), ("2024-02-01", "2024-02-29"))
@@ -667,13 +816,56 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["type"], "credit")
 
+    def test_card_client_errors_redact_full_card_number(self):
+        for method, argv in (
+                ("create_user_card",
+                 ["card-add", "--cardno-stdin", "--json"]),
+                ("update_user_card",
+                 ["card-edit", "--id", "c1", "--cardno-stdin", "--json"]),
+        ):
+            with self.subTest(method=method):
+                error = QianjiError(
+                    "CARD_INVALID", f"卡号无效: {CARDNO}")
+                with mock.patch.object(StubClient, method, side_effect=error):
+                    code, out, err = run_cli_stdin(argv, CARDNO + "\n")
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertNotIn(CARDNO, err)
+                self.assertIn(MASKED_CARDNO, err)
+
+        error = QianjiError("CARD_INVALID", f"已有卡号无效: {CARDNO}")
+        with mock.patch.object(StubClient, "update_user_card", side_effect=error):
+            code, out, err = run_cli(["card-edit", "--id", "c1", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertNotIn(CARDNO, err)
+        self.assertIn(MASKED_CARDNO, err)
+
     def test_card_number_argv_is_rejected(self):
-        with self.assertRaises(SystemExit):
-            run_cli(["card-add", "--cardno", CARDNO, "--json"])
+        for argv in (
+                ["card-add", "--cardno", CARDNO, "--json"],
+                ["card-add", "--cardno=" + CARDNO, "--json"],
+                ["card-add", "--cardno-stdin=" + CARDNO, "--json"],
+                ["card-add", "--cardno-stdin", CARDNO, "--json"],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = run_cli_parse_error(argv)
+                self.assertEqual(code, 2)
+                self.assertNotIn(CARDNO, out + err)
+                self.assertIn("--cardno-stdin", err)
 
     def test_card_edit_number_argv_is_rejected(self):
-        with self.assertRaises(SystemExit):
-            run_cli(["card-edit", "--id", "c1", "--cardno", CARDNO, "--json"])
+        code, out, err = run_cli_parse_error(
+            ["card-edit", "--id", "c1", "--cardno", CARDNO, "--json"])
+        self.assertEqual(code, 2)
+        self.assertNotIn(CARDNO, out + err)
+
+    def test_parser_errors_redact_card_shaped_unknown_values(self):
+        code, out, err = run_cli_parse_error(
+            ["card-add", "--cardn", CARDNO, "--json"])
+        self.assertEqual(code, 2)
+        self.assertNotIn(CARDNO, out + err)
+        self.assertIn(MASKED_CARDNO, err)
 
     def test_card_add_requires_stdin_or_tty(self):
         with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
@@ -796,8 +988,18 @@ class CliTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["v"], INVITE_CODE)
 
     def test_book_info_code_argv_is_rejected(self):
-        with self.assertRaises(SystemExit):
-            run_cli(["book-info-by-code", "--code", INVITE_CODE, "--json"])
+        for argv in (
+                ["book-info-by-code", "--code", INVITE_CODE, "--json"],
+                ["book-info-by-code", "--code=" + INVITE_CODE, "--json"],
+                ["book-info-by-code", "--code-stdin=" + INVITE_CODE, "--json"],
+                ["book-info-by-code", "--code-stdin", INVITE_CODE, "--json"],
+                ["book-info-by-code", "--cod", INVITE_CODE, "--json"],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = run_cli_parse_error(argv)
+                self.assertEqual(code, 2)
+                self.assertNotIn(INVITE_CODE, out + err)
+                self.assertIn("--code-stdin", err)
 
     def test_book_info_code_requires_stdin_flag_without_tty(self):
         with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
