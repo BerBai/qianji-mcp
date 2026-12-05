@@ -255,10 +255,13 @@ def signature(path: str, ms: int):
 
 
 class QianjiError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, **details):
         super().__init__(message)
         self.code = code
         self.message = message
+        # 写入结果不确定时，调用方需要机器可读的 ID/候选/重试语义。
+        # 保持旧构造方式兼容，只在显式传入时暴露 details。
+        self.details = details
 
 
 def parse_upstream(text: str):
@@ -1129,7 +1132,12 @@ class QianjiClient:
 
     def _submit_bills(self, specs, verify=True):
         """一批账单一次 changelist 提交；成功标准：new_ids 覆盖全部新 ID、
-        无冲突，且逐笔回拉逐字段一致（含外币 curr）。任一不满足抛错。"""
+        无冲突，且逐笔回拉逐字段一致（含外币 curr）。
+
+        部分接受不是整批拒绝：只要上游已接受任一 ID，就抛
+        ``WRITE_PARTIAL_UNCONFIRMED`` 并携带 accepted/missing/conflicted
+        ID。调用方不得整批重试，否则会重复创建已接受账单。
+        """
         from decimal import Decimal
 
         now = int(time.time())
@@ -1146,11 +1154,51 @@ class QianjiClient:
             raise QianjiError("WRITE_UNCONFIRMED", "钱迹未返回明确的写入结果，请先核查账本再重试")
         new_ids = [str(x) for x in result.get("new_ids") or []]
         conf_ids = [str(x) for x in result.get("conf_ids") or []]
-        if any(bid not in new_ids for bid in ids) or conf_ids or \
-                str(result.get("has_failed")) in ("1", "True", "true"):
+        submitted = set(ids)
+        accepted_ids = [bid for bid in ids if bid in set(new_ids)]
+        missing_ids = [bid for bid in ids if bid not in set(new_ids)]
+        conflicted_ids = [bid for bid in ids if bid in set(conf_ids)]
+        has_failed = str(result.get("has_failed")) in ("1", "True", "true")
+        if missing_ids or conflicted_ids or has_failed:
+            if not accepted_ids:
+                raise QianjiError(
+                    "WRITE_REJECTED",
+                    f"钱迹未接受这批账单（new_ids={new_ids}，conf_ids={conf_ids}），请核查账本",
+                    accepted_ids=[], missing_ids=missing_ids,
+                    conflicted_ids=conflicted_ids, retryable=True,
+                )
+            verified_accepted_ids = []
+            unverified_accepted_ids = list(accepted_ids)
+            verification_problems = []
+            if verify:
+                accepted_set = set(accepted_ids)
+                accepted_specs = [
+                    spec for spec, bid in zip(specs, ids) if bid in accepted_set]
+                try:
+                    found = self._pull_submitted_bills(accepted_specs, accepted_ids)
+                    verified_accepted_ids = [
+                        bid for bid in accepted_ids if bid in found]
+                    unverified_accepted_ids = [
+                        bid for bid in accepted_ids if bid not in found]
+                    if unverified_accepted_ids:
+                        verification_problems.append(
+                            "回拉未查到已接受账单：" + ",".join(unverified_accepted_ids))
+                except QianjiError as exc:
+                    verification_problems.append(
+                        f"回拉失败（{exc.code}: {exc.message}）")
             raise QianjiError(
-                "WRITE_REJECTED",
-                f"钱迹未接受这批账单（new_ids={new_ids}，conf_ids={conf_ids}），请核查账本",
+                "WRITE_PARTIAL_UNCONFIRMED",
+                "钱迹只接受了部分账单，已接受项不得整批重试"
+                f"（accepted={accepted_ids}，missing={missing_ids}，"
+                f"conflicted={conflicted_ids}）"
+                + ("；" + "；".join(verification_problems)
+                   if verification_problems else ""),
+                accepted_ids=accepted_ids,
+                missing_ids=missing_ids,
+                conflicted_ids=conflicted_ids,
+                verified_accepted_ids=verified_accepted_ids,
+                unverified_accepted_ids=unverified_accepted_ids,
+                retryable=False,
             )
         created = []
         for spec, bid in zip(specs, ids):
@@ -1165,16 +1213,15 @@ class QianjiClient:
             created.append(row)
         if not verify:
             return created
-        by_book = {}
-        for spec, bid in zip(specs, ids):
-            by_book.setdefault(spec["bookid"], []).append(bid)
-        found = {}
-        for bookid, bids in by_book.items():
-            pulled = self.sync_pull_all(bookid)
-            index = {b["id"]: b for b in pulled["bills"]}
-            for bid in bids:
-                if bid in index:
-                    found[bid] = index[bid]
+        try:
+            found = self._pull_submitted_bills(specs, ids)
+        except QianjiError as exc:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                "写入已被上游接受，但后置回拉失败，请核查账本后再决定是否重试"
+                f"（{exc.code}: {exc.message}）",
+                accepted_ids=list(ids), verified=False, retryable=False,
+            ) from exc
         for spec, row in zip(specs, created):
             b = found.get(row["id"])
             if b is None:
@@ -1199,6 +1246,20 @@ class QianjiClient:
             if spec.get("tags") is not None:
                 row["tags"] = list(spec["tags"])
         return created
+
+    def _pull_submitted_bills(self, specs, ids):
+        """按账本回拉一批已提交账单，返回 {bill_id: pulled_row}。"""
+        by_book = {}
+        for spec, bid in zip(specs, ids):
+            by_book.setdefault(spec["bookid"], []).append(bid)
+        found = {}
+        for bookid, bids in by_book.items():
+            pulled = self.sync_pull_all(bookid)
+            index = {b["id"]: b for b in pulled["bills"]}
+            for bid in bids:
+                if bid in index:
+                    found[bid] = index[bid]
+        return found
 
     def _check_tag_count(self, tag_ids):
         """权限边界：普通用户每笔账单只能挂 1 个标签（App 实证，

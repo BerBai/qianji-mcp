@@ -94,6 +94,25 @@ class CreateBillTest(unittest.TestCase):
             client.create_bill("-1", "10", "1.00", 0)
         self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
 
+    def test_partial_batch_never_reports_whole_batch_rejected(self):
+        client, server = server_client([])
+        server.syncall_accept_limit = 1
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bills([
+                {"bookid": "-1", "cateid": "10", "money": "1.00",
+                 "remark": "甲"},
+                {"bookid": "-1", "cateid": "10", "money": "2.00",
+                 "remark": "乙"},
+            ])
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_PARTIAL_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(len(exc.details["accepted_ids"]), 1)
+        self.assertEqual(len(exc.details["missing_ids"]), 1)
+        self.assertEqual(exc.details["verified_accepted_ids"],
+                         exc.details["accepted_ids"])
+        self.assertEqual(len(server.store), 1)
+
     def test_money_validation(self):
         client, _ = make_client({"syncall": ok_syncall, "pull": pull_with(True)})
         for bad in ("0", "-1", "1.005", "abc", "1000000000"):
@@ -136,6 +155,7 @@ class FakeServer:
         self.import_packs_bad = False
         self.import_delete_keep_pack = False
         self.import_delete_keep_bills = False
+        self.syncall_accept_limit = None
         self.saving_deposit_omit_transactions = False
         self.saving_cancel_noop = False
         self.saving_plan_drop_rule_field = None
@@ -164,6 +184,10 @@ class FakeServer:
                       "conf_ids": [], "has_failed": 0}
             for bill in bills.get("changelist", []):
                 bid = str(bill["id"])
+                if self.syncall_accept_limit is not None and \
+                        len(result["new_ids"]) + len(result["update_ids"]) >= \
+                        self.syncall_accept_limit:
+                    continue
                 result["update_ids" if bid in self.store else "new_ids"].append(bid)
                 self.store[bid] = dict(bill)
                 if str(bill.get("type")) in ("2", "3"):
