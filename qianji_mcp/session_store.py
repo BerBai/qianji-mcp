@@ -43,43 +43,49 @@ def _warn(message):
     warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
-def _read_json(path, require_private=False):
+def _read_json_state(path, require_private=False):
+    """Return ``(exists, data)`` without conflating rejected files with missing."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return None
+        return False, None
     except OSError:
-        return None
+        # A path that cannot be inspected must not trigger legacy fallback.
+        return True, None
     if stat.S_ISLNK(st.st_mode):
         _warn(f"拒绝读取符号链接会话文件：{path}")
-        return None
+        return True, None
     if not stat.S_ISREG(st.st_mode):
-        return None
+        return True, None
     if require_private and stat.S_IMODE(st.st_mode) != 0o600:
         _warn(f"拒绝读取权限不是 0600 的会话文件：{path}")
-        return None
+        return True, None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
-        return None
+        return True, None
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
-            return None
+            return True, None
         if require_private and stat.S_IMODE(fst.st_mode) != 0o600:
             _warn(f"拒绝读取权限不是 0600 的会话文件：{path}")
-            return None
+            return True, None
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = None
             data = json.load(f)
-        return data if isinstance(data, dict) else None
+        return True, data if isinstance(data, dict) else None
     except (FileNotFoundError, json.JSONDecodeError, UnicodeError, OSError):
         _warn(f"会话文件损坏或不是有效 UTF-8，已忽略：{path}")
-        return None
+        return True, None
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _read_json(path, require_private=False):
+    return _read_json_state(path, require_private=require_private)[1]
 
 
 def _write_json(path, data):
@@ -143,8 +149,10 @@ def _write_json(path, data):
 
 
 def load_session(path=None):
-    data = _read_json(path or SESSION_PATH, require_private=True) or _read_json(
-        _legacy_path("session.json"), require_private=True)
+    current_path = path or SESSION_PATH
+    current_exists, data = _read_json_state(current_path, require_private=True)
+    if not current_exists:
+        data = _read_json(_legacy_path("session.json"), require_private=True)
     if not data:
         return None
     uid, utoken, devid = data.get("uid"), data.get("utoken"), data.get("devid")
@@ -177,8 +185,9 @@ def delete_session():
 
 
 def load_or_create_devid(new_devid_fn):
-    data = _read_json(DEVICE_PATH, require_private=True) or _read_json(
-        _legacy_path("device.json"), require_private=True)
+    current_exists, data = _read_json_state(DEVICE_PATH, require_private=True)
+    if not current_exists:
+        data = _read_json(_legacy_path("device.json"), require_private=True)
     if data and data.get("devid"):
         return str(data["devid"])
     devid = new_devid_fn()
