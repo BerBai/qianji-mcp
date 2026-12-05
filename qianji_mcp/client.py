@@ -4246,6 +4246,10 @@ class QianjiClient:
             raise QianjiError(
                 "IMPORT_DELETE_PRECHECK",
                 "删包前无法回拉关联账单，未执行删除：" + exc.message) from exc
+        before_all_bill_ids = {
+            str(b.get("id")) for b in before["bills"]
+            if b.get("id") is not None
+        }
         before_bills = sorted({
             str(b.get("id")) for b in before["bills"]
             if b.get("id") is not None and self._bill_matches_pack(b, pack_id)
@@ -4268,8 +4272,13 @@ class QianjiClient:
         except QianjiError as exc:
             problems.append("删包后导入包列表结构异常：" + exc.message)
         remaining_bills = []
+        after_all_bill_ids = None
         try:
             after = self.sync_pull_all("-1")
+            after_all_bill_ids = {
+                str(b.get("id")) for b in after["bills"]
+                if b.get("id") is not None
+            }
             remaining_bills = sorted({
                 str(b.get("id")) for b in after["bills"]
                 if b.get("id") is not None and self._bill_matches_pack(b, pack_id)
@@ -4280,6 +4289,14 @@ class QianjiClient:
             problems.append("删包后仍能查到导入包：" + ",".join(remaining_packs))
         if remaining_bills:
             problems.append("删包后仍能查到关联账单：" + ",".join(remaining_bills))
+        unexpected_missing = []
+        if after_all_bill_ids is not None:
+            unexpected_missing = sorted(
+                before_all_bill_ids - set(before_bills) - after_all_bill_ids)
+            if unexpected_missing:
+                problems.append(
+                    "删包同时导致无关账单消失："
+                    + ",".join(unexpected_missing))
         verified = not problems
         out = {
             "pack_id": str(pack_id), "delete_accepted": True,
@@ -4287,6 +4304,7 @@ class QianjiClient:
             "before_bill_ids": before_bills,
             "remaining_pack_ids": remaining_packs,
             "remaining_bill_ids": remaining_bills,
+            "unexpected_missing_bill_ids": unexpected_missing,
             "warning": self.DELETE_PACK_WARNING,
         }
         if problems:

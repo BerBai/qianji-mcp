@@ -199,6 +199,7 @@ class FakeServer:
         self.import_packs_bad = False
         self.import_delete_keep_pack = False
         self.import_delete_keep_bills = False
+        self.import_delete_extra_ids = set()
         self.syncall_accept_limit = None
         self.saving_deposit_omit_transactions = False
         self.saving_cancel_noop = False
@@ -747,6 +748,8 @@ class FakeServer:
                 self.store = {
                     bid: bill for bid, bill in self.store.items()
                     if str(bill.get("packid")) != did}
+            for bid in self.import_delete_extra_ids:
+                self.store.pop(str(bid), None)
             if self.import_packs_bad:
                 self.import_packs_bad_after_delete = True
             return json.dumps({"ec": 200, "data": {}})
@@ -3049,6 +3052,18 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
         self.assertEqual(out["status"], "delete_accepted_unverified")
         self.assertIn("p1", out["remaining_pack_ids"])
         self.assertTrue(out["remaining_bill_ids"])
+
+    def test_import_delete_detects_unrelated_bill_loss(self):
+        client, server = self._import_client()
+        server.store["unrelated"] = dict(
+            PLAIN_BILL, id="unrelated", packid=None)
+        client.import_template_file(self.CSV)
+        server.import_delete_extra_ids = {"unrelated"}
+        out = client.import_delete_pack("p1")
+        self.assertTrue(out["delete_accepted"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["unexpected_missing_bill_ids"], ["unrelated"])
+        self.assertIn("无关账单", out["error"])
 
     def test_import_delete_post_structure_error_is_unverified(self):
         client, server = self._import_client()
