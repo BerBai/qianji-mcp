@@ -1607,6 +1607,51 @@ class QianjiClient:
     def _num(amount):
         return int(amount) if amount == amount.to_integral_value() else float(amount)
 
+    @staticmethod
+    def _asset_value_equal(key, want, got):
+        from decimal import Decimal, InvalidOperation
+
+        if key == "credit" and isinstance(want, dict):
+            if not isinstance(got, dict):
+                return False
+            for subkey, subwant in want.items():
+                if subkey not in got or got.get(subkey) is None:
+                    return False
+                subgot = got.get(subkey)
+                if subkey == "paydate" and isinstance(subwant, str) \
+                        and str(subwant).endswith("d"):
+                    if str(subgot) not in (str(subwant), str(subwant)[:-1]):
+                        return False
+                    continue
+                if not QianjiClient._asset_value_equal(subkey, subwant, subgot):
+                    return False
+            return True
+        if want is None or got is None:
+            return want is got
+        if isinstance(want, bool) or isinstance(got, bool):
+            return want is got
+        if isinstance(want, (int, float)) or key in ("money", "status", "incount",
+                                                     "sort", "groupid", "type",
+                                                     "stype"):
+            try:
+                return Decimal(str(want)) == Decimal(str(got))
+            except (InvalidOperation, TypeError, ValueError):
+                return False
+        return str(want) == str(got)
+
+    @staticmethod
+    def _asset_submit_problems(submitted, fetched):
+        problems = []
+        for key, want in submitted.items():
+            if key == "id":
+                continue
+            if key not in fetched:
+                problems.append(f"{key} 回拉缺失（提交 {want!r}）")
+            elif not QianjiClient._asset_value_equal(key, want, fetched.get(key)):
+                problems.append(
+                    f"{key} 回拉 {fetched.get(key)!r} ≠ 提交 {want!r}")
+        return problems
+
     # 信用卡资产类型表自带图标/颜色（2026-12-03 第七轮类型表实测）
     _CREDIT_STYLE = {
         "icon": "http://res3.qianjiapp.com/assetv2/asset_icon_credit.png",
@@ -1629,8 +1674,6 @@ class QianjiClient:
         信用卡资产的 money 可为负（欠款，2026-12-04 测试账号实测：
         money=-123.45 原样落库、回拉一致）；普通资产 money 仍须 >= 0。
         """
-        from decimal import Decimal
-
         if asset_id is not None:
             current = None
             for a in self.list_assets(include_hidden=True):
@@ -1667,8 +1710,6 @@ class QianjiClient:
                 obj["remark"] = remark
             if credit is not None:
                 obj["credit"] = self._validate_credit(credit)
-            want_name = obj["name"]
-            want_money = Decimal(str(obj["money"]))
         else:
             if not name:
                 raise QianjiError("PARAM", "新建资产需要名称")
@@ -1695,7 +1736,6 @@ class QianjiClient:
                         "出账日归属开关 statein / 额度 limit），请用 create_credit_asset",
                     )
                 obj["credit"] = self._validate_credit(credit)
-            want_name, want_money = name, amount
         try:
             data = self.call("/asset/submit", {"v": json.dumps(obj, ensure_ascii=False)})
         except QianjiError as e:
@@ -1719,9 +1759,11 @@ class QianjiClient:
         sid = str(stored["id"])
         for a in self.list_assets(include_hidden=True):
             if a["id"] == sid:
-                if a.get("name") != want_name or \
-                        Decimal(str(a.get("money"))) != want_money:
-                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的资产与提交不一致")
+                problems = self._asset_submit_problems(obj, a)
+                if problems:
+                    raise QianjiError(
+                        "WRITE_UNCONFIRMED",
+                        "回拉到的资产与提交不一致：" + "；".join(problems))
                 row = dict(a)
                 row["verified"] = True
                 return row
@@ -2172,8 +2214,10 @@ class QianjiClient:
         [{"name": 名称}, ...]——2026-12-03 Phase 1 真实账号实测确证：
         早先按字符串数组提交会被服务端回 Transaction aborted；对象数组
         成功时返回 {"list": [{id, name, ...}, ...]}。成功标准：优先用返回
-        list 里的 id 逐个回拉核验（类型/父级/账本一致），返回缺失时回退
-        逐名回拉核验，绝不只看提交响应。"""
+        list 里的 id 逐个回拉核验（名称/类型/父级/账本一致），返回缺失时
+        回退逐名回拉核验。批量操作允许部分成功，返回
+        ``created/missing/verified`` 结构；有任何一项未核验成功时
+        ``verified=false``，绝不把部分结果报成全部成功。"""
         names = [str(n).strip() for n in names if str(n).strip()]
         if not names:
             raise QianjiError("PARAM", "至少提供一个分类名称")
@@ -2208,6 +2252,7 @@ class QianjiClient:
                     returned_by_name.setdefault(str(row.get("name")), row)
         all_cats = None
         created = []
+        missing = []
         for name in names:
             match = None
             ret = returned_by_name.get(name)
@@ -2215,6 +2260,10 @@ class QianjiClient:
                 by_id = self._find_category(ret["id"])
                 if _matches(by_id, name):
                     match = by_id
+                elif _matches(ret, name):
+                    # 账本专属分类在 /category/listv2 不可见，响应行可作为
+                    # 服务端落库回执；仍须逐字段与提交一致。
+                    match = ret
             if match is None:
                 if all_cats is None:
                     all_cats = self._all_categories()
@@ -2223,13 +2272,23 @@ class QianjiClient:
                         match = cat
                         break
             if match is None:
-                raise QianjiError(
-                    "WRITE_UNCONFIRMED",
-                    f"批量建分类后回拉未查到「{name}」，可能 v 格式未被服务端接受，请核查")
+                missing.append({
+                    "name": name,
+                    "returned_id": str(ret.get("id")) if isinstance(ret, dict)
+                    and ret.get("id") is not None else None,
+                    "reason": "回拉/回执中未找到字段完全一致的分类",
+                })
+                continue
             row = dict(match)
             row["verified"] = True
             created.append(row)
-        return created
+        return {
+            "created": created,
+            "missing": missing,
+            "requested": len(names),
+            "verified": not missing,
+            "status": "batch_verified" if not missing else "batch_partial",
+        }
 
     def move_subcategory(self, category_id, new_parent_id):
         """把子分类迁移到另一个父分类下（/category/movesubcate {did, parentid}）。"""
@@ -2508,6 +2567,19 @@ class QianjiClient:
         return {}
 
     @staticmethod
+    def _saving_rule_value_equal(want, got):
+        from decimal import Decimal, InvalidOperation
+
+        if isinstance(want, bool) or isinstance(got, bool):
+            return want is got
+        if isinstance(want, (int, float)):
+            try:
+                return Decimal(str(got)) == Decimal(str(want))
+            except (InvalidOperation, TypeError, ValueError):
+                return False
+        return str(want) == str(got)
+
+    @staticmethod
     def _epoch_seconds(value, label):
         try:
             ts = int(str(value).strip())
@@ -2613,6 +2685,21 @@ class QianjiClient:
         else:
             rule_obj = self._build_saving_rule(
                 mode, total, amount, frequency, period, start, end)
+        required_rule_fields = {
+            "custom": ("mode", "total", "start"),
+            "fixedAmount": ("mode", "amount", "frequency", "period", "start"),
+            "fixedAmount12": ("mode", "amount", "start"),
+            "fixedAmount36": ("mode", "amount", "start"),
+            "weekly52": ("mode", "amount", "start"),
+            "reverseWeekly52": ("mode", "amount", "start"),
+            "daily365": ("mode", "initialAmount", "increment", "start", "period"),
+        }.get(mode, ("mode", "start"))
+        missing_rule = [key for key in required_rule_fields
+                        if key not in rule_obj or rule_obj.get(key) is None]
+        if missing_rule:
+            raise QianjiError(
+                "PARAM",
+                f"mode {mode} 的 rule 缺少关键字段：{','.join(missing_rule)}")
         body = {"mode": str(mode), "name": name,
                 "rule": json.dumps(rule_obj, ensure_ascii=False)}
         for key, value in (("currency", currency), ("remark", remark),
@@ -2648,24 +2735,12 @@ class QianjiClient:
             problems.append(
                 f"name 回拉 {new_plan.get('name')} ≠ 提交 {name}")
         got_rule = self._parse_saving_rule(new_plan.get("rule"))
-        if got_rule.get("mode") != mode:
-            problems.append(
-                f"rule.mode 回拉 {got_rule.get('mode')} ≠ 提交 {mode}")
-        for key, want in (("total", total), ("amount", amount)):
-            if want is not None and got_rule.get(key) is not None:
-                try:
-                    if Decimal(str(got_rule[key])) != Decimal(str(want)):
-                        problems.append(
-                            f"rule.{key} 回拉 {got_rule.get(key)} ≠ 提交 {want}")
-                except InvalidOperation:
-                    problems.append(f"rule.{key} 回拉值无效：{got_rule.get(key)}")
-        if mode == "fixedAmount" and got_rule:
-            if got_rule.get("frequency") not in (None, str(frequency)):
+        for key, want in rule_obj.items():
+            if key not in got_rule or got_rule.get(key) is None:
+                problems.append(f"rule.{key} 回拉缺失（提交 {want}）")
+            elif not self._saving_rule_value_equal(want, got_rule.get(key)):
                 problems.append(
-                    f"rule.frequency 回拉 {got_rule.get('frequency')} ≠ 提交 {frequency}")
-            if got_rule.get("period") not in (None, str(period), period):
-                problems.append(
-                    f"rule.period 回拉 {got_rule.get('period')} ≠ 提交 {period}")
+                    f"rule.{key} 回拉 {got_rule.get(key)} ≠ 提交 {want}")
         if problems:
             raise QianjiError(
                 "WRITE_UNCONFIRMED", "新计划回拉字段不一致：" + "；".join(problems))
@@ -2680,8 +2755,9 @@ class QianjiClient:
 
         存入不生成账本账单（2026-12-04 会员账号实测：transaction 的
         billid=null）。成功标准：提交后回拉计划，transactions 出现
-        一笔金额一致的新记录（计划行不带 transactions 字段时退化为
-        计划仍在列表中），返回中带 trans_id（定位到时）。
+        一笔金额一致的新记录。若回拉缺少 transactions、无法唯一定位新
+        记录或时间/备注不一致，则返回 ``verified=false``，不把已提交但
+        未核验的存入报成成功。
         """
         from decimal import Decimal
 
@@ -2699,31 +2775,111 @@ class QianjiClient:
         after = self._find_saving_plan(plan_id)
         if after is None:
             raise QianjiError("WRITE_UNCONFIRMED", "存入已提交，但回拉不到该存钱计划")
+        response_id = (data.get("id") or data.get("transid")
+                       if isinstance(data, dict) else None)
         out = {"plan_id": str(plan_id), "amount": format(amount, "f"),
-               "result": data, "verified": True}
+               "result": data, "confirmed": True, "verified": False}
         trans = after.get("transactions")
-        if isinstance(trans, list):
-            def _amt_eq(t):
-                try:
-                    return Decimal(str(t.get("amount"))) == amount
-                except Exception:
-                    return False
+        if not isinstance(trans, list):
+            out.update({
+                "error_code": "WRITE_UNCONFIRMED",
+                "error": "存入已提交，但回拉计划缺少 transactions 数组，无法核验",
+            })
+            return out
 
-            fresh = [t for t in trans if isinstance(t, dict)
-                     and str(t.get("transid") or t.get("id")) not in before_trans]
-            matched = [t for t in fresh if _amt_eq(t)]
-            if not matched:
-                raise QianjiError(
-                    "WRITE_UNCONFIRMED",
-                    "存入已提交，但回拉计划的 transactions 未见金额一致的新记录")
-            out["trans_id"] = str(matched[-1].get("transid")
-                                  or matched[-1].get("id"))
+        def _trans_id(t):
+            return str(t.get("transid") or t.get("id") or "")
+
+        def _amount_eq(t):
+            try:
+                return Decimal(str(t.get("amount"))) == amount
+            except Exception:
+                return False
+
+        if response_id is not None and str(response_id) not in before_trans:
+            matched = [t for t in trans if isinstance(t, dict)
+                       and _trans_id(t) == str(response_id)]
+        else:
+            matched = [t for t in trans if isinstance(t, dict)
+                       and _trans_id(t) not in before_trans and _amount_eq(t)]
+        if len(matched) != 1:
+            out.update({
+                "error_code": "WRITE_UNCONFIRMED",
+                "error": ("存入已提交，但回拉 transactions 无法唯一定位新记录"
+                          f"（命中 {len(matched)} 条）"),
+            })
+            return out
+        record = matched[0]
+        if not _amount_eq(record):
+            out.update({
+                "error_code": "WRITE_UNCONFIRMED",
+                "error": "存入已提交，但新 transaction 金额不一致",
+            })
+            return out
+        if record.get("time") is not None and str(record.get("time")) != str(ts):
+            out.update({
+                "error_code": "WRITE_UNCONFIRMED",
+                "error": "存入已提交，但新 transaction 时间不一致",
+            })
+            return out
+        if record.get("remark") is not None \
+                and str(record.get("remark")) != str(remark or ""):
+            out.update({
+                "error_code": "WRITE_UNCONFIRMED",
+                "error": "存入已提交，但新 transaction 备注不一致",
+            })
+            return out
+        out.update({"trans_id": _trans_id(record), "verified": True,
+                    "status": "write_verified"})
         return out
 
     def saving_cancel_deposit(self, deposit_id):
-        """取消一笔存入（/saving/canceldeposit {did = 存入记录 ID}）。"""
+        """取消一笔存入（/saving/canceldeposit {did = 存入记录 ID}）。
+
+        取消后必须回拉计划列表，确认该 transid 已从 transactions 消失；
+        计划行缺少 transactions 或记录仍存在时返回 verified=false。
+        """
+        before = self.list_saving_plans()
+        found = False
+        saw_transactions = False
+        for plan in before:
+            trans = plan.get("transactions")
+            if not isinstance(trans, list):
+                continue
+            saw_transactions = True
+            if any(isinstance(t, dict)
+                   and str(t.get("transid") or t.get("id")) == str(deposit_id)
+                   for t in trans):
+                found = True
+                break
+        if not saw_transactions:
+            raise QianjiError(
+                "SAVING_DEPOSIT_UNCONFIRMED",
+                "存钱计划列表缺少 transactions，取消前无法定位存入记录")
+        if not found:
+            raise QianjiError("SAVING_DEPOSIT_NOT_FOUND", "存入记录不存在")
         data = self.call("/saving/canceldeposit", {"did": str(deposit_id)})
-        return {"deposit_id": str(deposit_id), "result": data, "verified": True}
+        after = self.list_saving_plans()
+        after_trans_known = False
+        for plan in after:
+            trans = plan.get("transactions")
+            if not isinstance(trans, list):
+                continue
+            after_trans_known = True
+            if any(isinstance(t, dict)
+                   and str(t.get("transid") or t.get("id")) == str(deposit_id)
+                   for t in trans):
+                return {"deposit_id": str(deposit_id), "result": data,
+                        "verified": False, "confirmed": True,
+                        "error_code": "WRITE_UNCONFIRMED",
+                        "error": "取消已提交，但回拉 transactions 仍存在该记录"}
+        if not after_trans_known:
+            return {"deposit_id": str(deposit_id), "result": data,
+                    "verified": False, "confirmed": True,
+                    "error_code": "WRITE_UNCONFIRMED",
+                    "error": "取消已提交，但回拉计划列表缺少 transactions，无法核验"}
+        return {"deposit_id": str(deposit_id), "result": data,
+                "verified": True, "status": "write_verified"}
 
     def delete_saving_plan(self, plan_id, delete_bills=False):
         """删除存钱计划（/saving/delete {did, deleteBills}）。回拉确认消失。
@@ -2944,6 +3100,13 @@ class QianjiClient:
         after = self._find_repeat_task(task_id)
         if after is None:
             raise QianjiError("WRITE_UNCONFIRMED", "开关已提交，但回拉不到该周期任务")
+        before_status = before.get("status")
+        after_status = after.get("status")
+        if before_status is None or after_status is None \
+                or str(before_status) == str(after_status):
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                "周期任务开关已提交，但回拉 status 未发生变化，无法确认生效")
         return {"task_id": str(task_id), "before": before, "after": after,
                 "verified": True}
 
@@ -3107,32 +3270,47 @@ class QianjiClient:
             if str(idata.get("cateid")) != str(cateid):
                 problems.append(
                     f"data.cateid 回执 {idata.get('cateid')} ≠ 提交 {cateid}")
-        bills = data.get("bills") or []
+        bills = data.get("bills")
         # 每期分摊额判据：(总额 + 总手续费) / 期数，HALF_UP 两位小数。
         from decimal import ROUND_HALF_UP
         per = ((total + fee_amount) / count).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP)
-        for b in bills:
+        if not isinstance(bills, list) or not bills:
+            problems.append("bills 必须是非空数组，且至少包含一笔首期账单")
+            bills = []
+        seen_bill_ids = set()
+        for index, b in enumerate(bills, 1):
             if not isinstance(b, dict):
-                problems.append("bills 含非对象行")
+                problems.append(f"bills 第 {index} 项不是对象")
                 continue
-            if b.get("assetid") is not None \
-                    and str(b.get("assetid")) != str(asset_id):
+            bid = b.get("id")
+            if bid is None or str(bid).strip() == "":
+                problems.append(f"bills 第 {index} 项缺少账单 id")
+            else:
+                sid = str(bid)
+                if sid in seen_bill_ids:
+                    problems.append(f"bills 含重复账单 id：{sid}")
+                seen_bill_ids.add(sid)
+            if b.get("assetid") is None or \
+                    str(b.get("assetid")) != str(asset_id):
                 problems.append(
-                    f"生成账单 {b.get('id')} 的 assetid ≠ 提交资产 {asset_id}")
-            if b.get("cateid") is not None \
-                    and str(b.get("cateid")) != str(cateid):
+                    f"生成账单 {bid} 的 assetid {b.get('assetid')} "
+                    f"≠ 提交资产 {asset_id}")
+            if b.get("cateid") is None or \
+                    str(b.get("cateid")) != str(cateid):
                 problems.append(
-                    f"生成账单 {b.get('id')} 的 cateid ≠ 提交分类 {cateid}")
-            if b.get("money") is not None:
+                    f"生成账单 {bid} 的 cateid {b.get('cateid')} "
+                    f"≠ 提交分类 {cateid}")
+            if b.get("money") is None:
+                problems.append(f"生成账单 {bid} 缺少金额")
+            else:
                 try:
                     if Decimal(str(b.get("money"))) != per:
                         problems.append(
-                            f"生成账单 {b.get('id')} 金额 {b.get('money')} "
+                            f"生成账单 {bid} 金额 {b.get('money')} "
                             f"≠ 每期分摊 {per}")
                 except InvalidOperation:
-                    problems.append(
-                        f"生成账单 {b.get('id')} 金额无效：{b.get('money')}")
+                    problems.append(f"生成账单 {bid} 金额无效：{b.get('money')}")
         if problems:
             raise QianjiError(
                 "WRITE_UNCONFIRMED",
@@ -3383,6 +3561,80 @@ class QianjiClient:
             self._platform_rows = out
         return self._platform_rows
 
+    def _import_pack_rows(self):
+        """严格读取导入包列表。
+
+        删包/确认等不可逆或已产生副作用的后置核验不能把异常结构当空列表。
+        这里统一要求 ``{"list": [...]}``（或旧形态的裸数组），每条都是带非空
+        ``id`` 的对象，且 id 不得重复；任何异常都 fail closed。
+        """
+        packs = self.import_packs()
+        if isinstance(packs, dict):
+            if "list" not in packs:
+                raise QianjiError(
+                    "IMPORT_PACKS_FORMAT", "导入包列表响应缺少 list 字段")
+            rows = packs.get("list")
+        elif isinstance(packs, list):
+            rows = packs
+        else:
+            raise QianjiError(
+                "IMPORT_PACKS_FORMAT", "导入包列表响应不是对象或数组")
+        if not isinstance(rows, list):
+            raise QianjiError(
+                "IMPORT_PACKS_FORMAT", "导入包列表 list 字段不是数组")
+        out = []
+        seen = set()
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise QianjiError(
+                    "IMPORT_PACKS_FORMAT",
+                    f"导入包列表第 {index + 1} 项不是对象")
+            pid = row.get("id")
+            if pid is None or str(pid).strip() == "":
+                raise QianjiError(
+                    "IMPORT_PACKS_FORMAT",
+                    f"导入包列表第 {index + 1} 项缺少非空 id")
+            sid = str(pid)
+            if sid in seen:
+                raise QianjiError(
+                    "IMPORT_PACKS_FORMAT", f"导入包列表存在重复 id：{sid}")
+            seen.add(sid)
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _import_pack_correlation(row, key, pt, bookid, assetid, filename):
+        """返回导入包与本次提交匹配的字段集合；任一已暴露字段不一致则不匹配。
+
+        服务端列表行是否会回带这些关联字段没有固定契约，因此只比较实际
+        存在的字段。关键 ``key`` 可单独匹配；其余组合至少需要两个字段同时
+        匹配，避免仅凭文件名或平台误认别的导入包。
+        """
+        aliases = {
+            "key": ("key", "v", "filekey", "uploadkey"),
+            "filename": ("filename", "fileName", "file_name"),
+            "pt": ("pt", "platformid", "platform_id", "platformcode"),
+            "bookid": ("bookid", "bookId", "book_id"),
+            "assetid": ("assetid", "assetId", "asset_id"),
+        }
+        wanted = {"key": key, "filename": filename, "pt": pt,
+                  "bookid": bookid, "assetid": assetid}
+        matched = set()
+        for name, names in aliases.items():
+            actual = None
+            for alias in names:
+                if alias in row and row.get(alias) not in (None, ""):
+                    actual = row.get(alias)
+                    break
+            if actual is None:
+                continue
+            if str(actual) != str(wanted[name]):
+                return None
+            matched.add(name)
+        if "key" in matched or len(matched) >= 2:
+            return matched
+        return set()
+
     def resolve_import_platform(self, ref):
         """把导入平台引用解析成数字 pt 码（int 返回）。
 
@@ -3514,17 +3766,20 @@ class QianjiClient:
             result = json.loads(out)
         except Exception:
             raise QianjiError("IMPORT_UPLOAD", "七牛返回无法解析")
-        if result.get("key") != key:
+        if not isinstance(result, dict) or result.get("key") != key:
             raise QianjiError("IMPORT_UPLOAD", "七牛返回的 key 与提交不一致")
         return result
 
     def _pack_ids(self):
-        packs = self.import_packs()
-        rows = packs.get("list") if isinstance(packs, dict) else packs
-        if not isinstance(rows, list):
-            return {}
-        return {str(r.get("id")): r for r in rows if isinstance(r, dict)
-                and r.get("id") is not None}
+        return {str(r["id"]): r for r in self._import_pack_rows()}
+
+    @staticmethod
+    def _bill_matches_pack(bill, pack_id):
+        if str(bill.get("packid")) == str(pack_id):
+            return True
+        extra = bill.get("extra")
+        return isinstance(extra, dict) and \
+            str(extra.get("packid")) == str(pack_id)
 
     def import_submit_file(self, key, pt, bookid, assetid, filename):
         """提交导入文件（/import/submitfile {v=key, pt, bookid, assetid,
@@ -3546,34 +3801,169 @@ class QianjiClient:
         if isinstance(data, dict) and isinstance(data.get("pack"), dict) \
                 and data["pack"].get("id") is not None:
             return data["pack"]
+        unmatched_ids = []
         for _ in range(15):
-            time.sleep(2)
+            self._sleeper(2)
             now = self._pack_ids()
             new_ids = [pid for pid in now if pid not in before]
-            if new_ids:
-                row = dict(now[new_ids[0]])
-                row.setdefault("id", new_ids[0])
+            matched = []
+            unmatched_ids = []
+            for pid in new_ids:
+                fields = self._import_pack_correlation(
+                    now[pid], key, pt, bookid, assetid, filename)
+                if fields:
+                    matched.append((pid, fields))
+                else:
+                    unmatched_ids.append(pid)
+            if len(matched) > 1:
+                raise QianjiError(
+                    "IMPORT_SUBMIT_AMBIGUOUS",
+                    "轮询到多个与本次提交关联字段匹配的导入包，已停止确认："
+                    + ",".join(pid for pid, _fields in matched))
+            if len(matched) == 1:
+                pid = matched[0][0]
+                row = dict(now[pid])
+                row.setdefault("id", pid)
                 return row
-        raise QianjiError("IMPORT_SUBMIT", "提交导入文件后未返回导入包，轮询导入包列表也未见新包")
+        suffix = (f"；未匹配的新包：{','.join(unmatched_ids)}"
+                  if unmatched_ids else "")
+        raise QianjiError(
+            "IMPORT_SUBMIT",
+            "提交导入文件后未唯一定位到与本次 key/文件名/平台/账本/资产关联的新导入包"
+            + suffix)
 
-    def import_confirm_pack(self, pack_id, bookid="-1", confirm=True):
+    def import_confirm_pack(self, pack_id, bookid="-1", confirm=True, pack=None):
         """确认/取消导入包（/import/confirmresult {did, v: "1"确认/"0"取消}）。
-        确认后回拉核验：账单落正式账本且带 packid。"""
-        self.call("/import/confirmresult", {
-            "did": str(pack_id), "v": "1" if confirm else "0",
-        })
+
+        确认请求成功与落账核验分离：确认后的回拉失败、结构异常或数量/ID
+        不完整时返回 ``confirmed=true, verified=false``，明确表示“已确认、
+        尚未核验”，绝不再把它报成整体失败或直接成功。确认请求本身失败时
+        抛 ``IMPORT_CONFIRM_UNCONFIRMED``，表示尚未确认、可先核查再重试。
+        """
+        try:
+            self.call("/import/confirmresult", {
+                "did": str(pack_id), "v": "1" if confirm else "0",
+            })
+        except QianjiError as exc:
+            if not confirm:
+                raise
+            raise QianjiError(
+                "IMPORT_CONFIRM_UNCONFIRMED",
+                "导入确认请求未成功，当前不能确认已落账；请先核查导入包后"
+                f"再重试（上游 {exc.code}: {exc.message}）") from exc
         if not confirm:
             return {"pack_id": str(pack_id), "confirmed": False, "verified": True}
-        pulled = self.sync_pull_all(str(bookid))
+
+        base = {"pack_id": str(pack_id), "confirmed": True,
+                "status": "confirmed_unverified", "retryable": False,
+                "bill_ids": []}
+        problems = []
+        expected_count = None
+        expected_ids = set()
+        metadata = pack
+        if metadata is None:
+            try:
+                rows = self._import_pack_rows()
+            except QianjiError as exc:
+                base.update({
+                    "verified": False, "error_code": exc.code,
+                    "error": "导入已确认，但读取导入包元数据失败：" + exc.message,
+                })
+                return base
+            metadata = next(
+                (r for r in rows if str(r.get("id")) == str(pack_id)), None)
+            if metadata is None:
+                problems.append("确认后导入包列表中找不到该包元数据")
+                metadata = {}
+        if not isinstance(metadata, dict):
+            problems.append("导入包元数据不是对象")
+            metadata = {}
+
+        count_key = next(
+            (key for key in ("count", "billcount", "billCount")
+             if key in metadata), None)
+        raw_count = metadata.get(count_key) if count_key is not None else None
+        if raw_count is not None:
+            try:
+                count_text = str(raw_count).strip()
+                expected_count = int(count_text)
+                if count_text != str(expected_count) or expected_count < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                problems.append(f"导入包 count 非法：{raw_count!r}")
+                expected_count = None
+        billlist_key = next(
+            (key for key in ("billlist", "billList") if key in metadata), None)
+        if billlist_key is not None and metadata.get(billlist_key) is not None:
+            raw_ids = metadata.get(billlist_key)
+            if not isinstance(raw_ids, list):
+                problems.append("导入包 billlist 不是数组")
+            else:
+                for item in raw_ids:
+                    bid = None
+                    if isinstance(item, dict):
+                        bid = item.get("id", item.get("billid"))
+                    elif isinstance(item, (str, int)) and not isinstance(item, bool):
+                        bid = item
+                    if bid is None or str(bid).strip() == "":
+                        problems.append("导入包 billlist 含缺少 id 的项")
+                        continue
+                    expected_ids.add(str(bid))
+        if expected_count is None and expected_ids:
+            expected_count = len(expected_ids)
+        if expected_count is not None and expected_ids \
+                and expected_count != len(expected_ids):
+            problems.append(
+                f"导入包 count={expected_count} 与 billlist 数量 "
+                f"{len(expected_ids)} 不一致")
+        if expected_count is None and not expected_ids:
+            problems.append("导入包缺少 count/billlist，无法核验完整数量")
+
+        pulled = None
+        try:
+            pulled = self.sync_pull_all(str(bookid))
+        except QianjiError as exc:
+            base.update({
+                "verified": False, "error_code": exc.code,
+                "error": "导入已确认，但回拉账单失败：" + exc.message,
+            })
+            return base
         # 实测（v0.8.0 复验）：导入落账的 packid 在账单顶层字段（不在
         # extra 里，账单甚至没有 extra）；两种位置都认，防服务端口径漂移。
         bill_ids = [b["id"] for b in pulled["bills"]
-                    if str(b.get("packid")) == str(pack_id)
-                    or str((b.get("extra") or {}).get("packid")) == str(pack_id)]
-        if not bill_ids:
-            raise QianjiError("WRITE_UNCONFIRMED", "导入已确认，但回拉未查到带该 packid 的账单")
-        return {"pack_id": str(pack_id), "confirmed": True,
-                "bill_ids": bill_ids, "verified": True}
+                    if self._bill_matches_pack(b, pack_id)]
+        actual_ids = {str(bid) for bid in bill_ids}
+        if expected_count is not None and len(actual_ids) != expected_count:
+            problems.append(
+                f"回拉账单数量 {len(actual_ids)} ≠ 导入包预期 {expected_count}")
+        if expected_ids:
+            missing = sorted(expected_ids - actual_ids)
+            extra = sorted(actual_ids - expected_ids)
+            if missing or extra:
+                problems.append(
+                    "回拉账单 ID 与 billlist 不一致"
+                    + (f"；缺少 {','.join(missing)}" if missing else "")
+                    + (f"；多出 {','.join(extra)}" if extra else ""))
+        if str(bookid) != "-1":
+            wrong_book = [str(b.get("id")) for b in pulled["bills"]
+                          if self._bill_matches_pack(b, pack_id)
+                          and b.get("bookid") is not None
+                          and str(b.get("bookid")) != str(bookid)]
+            if wrong_book:
+                problems.append("回拉账单账本不一致：" + ",".join(wrong_book))
+        base.update({
+            "bill_ids": sorted(actual_ids),
+            "actual_count": len(actual_ids),
+            "expected_count": expected_count,
+        })
+        if problems:
+            base.update({
+                "verified": False, "error_code": "IMPORT_PARTIAL_OR_UNVERIFIED",
+                "error": "导入已确认，但落账核验未通过：" + "；".join(problems),
+            })
+            return base
+        base.update({"verified": True, "status": "confirmed_verified"})
+        return base
 
     # 删包危险性（官方指南语义）：删包 = 撤销这次导入，会连带删除该包
     # 全部已落账账单，不可恢复。CLI/MCP 描述与返回都带这句警告。
@@ -3586,14 +3976,69 @@ class QianjiClient:
         ⚠ 危险：删包会**连带删除该包全部已落账账单**（官方指南明文，
         这就是钱迹的「撤销导入」），不可恢复。调用前请确认包 id 无误。
         """
-        self.call("/import/deletepack", {"did": str(pack_id)})
-        packs = self.import_packs()
-        rows = packs.get("list") if isinstance(packs, dict) else packs
-        if isinstance(rows, list) and any(
-                str(r.get("id")) == str(pack_id) for r in rows):
-            raise QianjiError("WRITE_UNCONFIRMED", "删包后回拉仍能查到该导入包")
-        return {"pack_id": str(pack_id), "deleted": True, "verified": True,
-                "warning": self.DELETE_PACK_WARNING}
+        rows = self._import_pack_rows()
+        if not any(str(r.get("id")) == str(pack_id) for r in rows):
+            raise QianjiError("IMPORT_PACK_NOT_FOUND", "导入包不存在")
+        # 删除前先建立不可绕过的基线：拿不到包/账单现状就不要执行不可逆
+        # 删除，避免删完才发现无法判断残留。
+        try:
+            before = self.sync_pull_all("-1")
+        except QianjiError as exc:
+            raise QianjiError(
+                "IMPORT_DELETE_PRECHECK",
+                "删包前无法回拉关联账单，未执行删除：" + exc.message) from exc
+        before_bills = sorted({
+            str(b.get("id")) for b in before["bills"]
+            if b.get("id") is not None and self._bill_matches_pack(b, pack_id)
+        })
+        try:
+            self.call("/import/deletepack", {"did": str(pack_id)})
+        except QianjiError as exc:
+            raise QianjiError(
+                "IMPORT_DELETE_UNCONFIRMED",
+                "删包请求未成功，无法确认包或关联账单是否已删除；请先核查"
+                f"（上游 {exc.code}: {exc.message}）") from exc
+
+        problems = []
+        remaining_packs = []
+        try:
+            after_rows = self._import_pack_rows()
+            remaining_packs = sorted(
+                str(r.get("id")) for r in after_rows
+                if str(r.get("id")) == str(pack_id))
+        except QianjiError as exc:
+            problems.append("删包后导入包列表结构异常：" + exc.message)
+        remaining_bills = []
+        try:
+            after = self.sync_pull_all("-1")
+            remaining_bills = sorted({
+                str(b.get("id")) for b in after["bills"]
+                if b.get("id") is not None and self._bill_matches_pack(b, pack_id)
+            })
+        except QianjiError as exc:
+            problems.append("删包后回拉账单失败：" + exc.message)
+        if remaining_packs:
+            problems.append("删包后仍能查到导入包：" + ",".join(remaining_packs))
+        if remaining_bills:
+            problems.append("删包后仍能查到关联账单：" + ",".join(remaining_bills))
+        verified = not problems
+        out = {
+            "pack_id": str(pack_id), "delete_accepted": True,
+            "deleted": verified, "verified": verified,
+            "before_bill_ids": before_bills,
+            "remaining_pack_ids": remaining_packs,
+            "remaining_bill_ids": remaining_bills,
+            "warning": self.DELETE_PACK_WARNING,
+        }
+        if problems:
+            out.update({
+                "status": "delete_accepted_unverified",
+                "error_code": "IMPORT_DELETE_UNVERIFIED",
+                "error": "删包已提交，但删除结果核验未通过：" + "；".join(problems),
+            })
+        else:
+            out["status"] = "delete_verified"
+        return out
 
     def import_template_file(self, csv_text, bookid="-1", assetid="-1",
                              filename="import.csv", pt=77):
@@ -3625,13 +4070,31 @@ class QianjiClient:
                            str(csv_text).encode("utf-8"), filename)
         pack = self.import_submit_file(key, pt_code, bookid, assetid, filename)
         pack_id = str(pack.get("id"))
-        confirmed = self.import_confirm_pack(pack_id, bookid=bookid)
-        platform_name = next(
-            (r["name"] for r in self._import_platform_rows()
-             if r["code"] == str(pt_code)), None)
-        return {"pack": pack, "pack_id": pack_id,
-                "bill_ids": confirmed["bill_ids"], "verified": True,
-                "format": fmt, "pt": pt_code, "platform": platform_name}
+        confirmed = self.import_confirm_pack(
+            pack_id, bookid=bookid, pack=pack)
+        platform_name = None
+        platform_error = None
+        try:
+            platform_name = next(
+                (r["name"] for r in self._import_platform_rows()
+                 if r["code"] == str(pt_code)), None)
+        except Exception as exc:
+            # 平台显示名只是展示信息；确认后绝不能因它失败而把已落账导入
+            # 报成整体失败。保留错误摘要供调用方诊断。
+            platform_error = f"{type(exc).__name__}: {exc}"
+        out = {"pack": pack, "pack_id": pack_id,
+               "bill_ids": confirmed.get("bill_ids") or [],
+               "confirmed": confirmed.get("confirmed", True),
+               "verified": bool(confirmed.get("verified")),
+               "status": confirmed.get("status"),
+               "format": fmt, "pt": pt_code, "platform": platform_name}
+        if platform_error:
+            out["platform_error"] = platform_error
+        for key in ("error", "error_code", "expected_count", "actual_count",
+                    "retryable"):
+            if key in confirmed:
+                out[key] = confirmed[key]
+        return out
 
     def download_import_template(self):
         """获取官方 13 列导入模板（Qianji_MuBan_V10.csv）。
@@ -4072,8 +4535,12 @@ class QianjiClient:
         if not isinstance(data, dict) or data.get("id") is None:
             raise QianjiError("WRITE_UNCONFIRMED", "上游未返回标签对象，写入未确认")
         _g, tag = self._find_tag(str(data["id"]))
-        if tag is None or tag.get("name") != name:
-            raise QianjiError("WRITE_UNCONFIRMED", "上游接受了提交，但回拉未查到该标签")
+        if tag is None or tag.get("name") != name \
+                or tag.get("color") != color \
+                or str(_g.get("id")) != str(group_id):
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                "上游接受了提交，但回拉标签的 name/color/groupid 与提交不一致")
         row = dict(tag)
         row["verified"] = True
         return row
@@ -4084,15 +4551,30 @@ class QianjiClient:
         if tag is None:
             raise QianjiError("TAG", "标签不存在")
         self._ensure_tag_enabled()
+        expected_name = name if name is not None else tag.get("name")
+        expected_color = color if color is not None else tag.get("color")
+        expected_group = str(group_id) if group_id is not None else str(group.get("id"))
         payload = json.dumps({
-            "groupid": str(group_id) if group_id is not None else str(group.get("id")),
-            "name": name if name is not None else tag.get("name"),
-            "color": color if color is not None else tag.get("color"),
+            "groupid": expected_group,
+            "name": expected_name,
+            "color": expected_color,
         }, ensure_ascii=False)
         self.call("/tag/submittag", {"did": str(tag_id), "v": payload})
-        _g2, after = self._find_tag(tag_id)
-        if after is None or after.get("name") != (name if name is not None else tag.get("name")):
-            raise QianjiError("WRITE_UNCONFIRMED", "标签修改后回拉不一致")
+        group_after, after = self._find_tag(tag_id)
+        problems = []
+        if after is None or group_after is None:
+            problems.append("回拉未找到该标签")
+        else:
+            if after.get("name") != expected_name:
+                problems.append(f"name 回拉 {after.get('name')} ≠ 提交 {expected_name}")
+            if after.get("color") != expected_color:
+                problems.append(f"color 回拉 {after.get('color')} ≠ 提交 {expected_color}")
+            if str(group_after.get("id")) != expected_group:
+                problems.append(
+                    f"groupid 回拉 {group_after.get('id')} ≠ 提交 {expected_group}")
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "标签修改后回拉不一致：" + "；".join(problems))
         row = dict(after)
         row["verified"] = True
         return row
@@ -4121,7 +4603,9 @@ class QianjiClient:
             return {"id": str(tag_id), "archived": True, "verified": True}
         self.call("/tag/archivetag", {"did": str(tag_id)})
         _g, after = self._find_tag(tag_id)
-        if after is not None and str(after.get("status")) != "2":
+        if after is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "归档后回拉不到该标签")
+        if str(after.get("status")) != "2":
             raise QianjiError("WRITE_UNCONFIRMED", "归档后标签状态未变为已归档")
         return {"id": str(tag_id), "archived": True, "verified": True}
 

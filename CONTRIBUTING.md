@@ -16,20 +16,25 @@ you agree to follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 Run these from the repository root before opening a pull request:
 
 ```bash
+python -m pip install ".[dev]"
+python -m pip check
 python -m unittest discover -s tests -v
 python -m compileall -q qianji_mcp
-python -m build
+python -m build --no-isolation
 python -m twine check dist/*
-python -m pip check
 ```
 
-If you have `git diff --check` available, also run it. CI also runs
-`actionlint` on workflow changes.
+If you have `git diff --check` available, also run it. CI runs `actionlint` and
+a pinned gitleaks scan as separate jobs. The release build re-runs both checks
+before producing artifacts. CodeQL analyzes pull requests to `main`, pushes to
+`main`, a weekly schedule, and manual dispatch.
 
 CI runs the offline suite on Python 3.9, 3.10, 3.11, 3.12, 3.13, and 3.14,
 builds the wheel and sdist, checks metadata, installs both distributions in
 temporary environments, runs `pip check`, and smoke-tests `qianji --help` plus
-MCP `initialize`.
+MCP `initialize`. The sdist smoke test installs the exact pinned `setuptools`
+and uses `--no-build-isolation`, so it does not silently resolve a newer build
+backend.
 
 ## Never commit or paste sensitive data
 
@@ -73,28 +78,161 @@ that a write was verified when the implementation could only submit the request.
 
 Versions follow SemVer. Release is **manual-only** while the source/licensing
 P0 is unresolved: a push to `main` must not create a tag or publish a release.
-The workflow requires `confirm_source_review=true`; this is an engineering gate,
-not a legal conclusion. The `release` environment already exists and currently
-has a required-reviewer rule, but it must be hardened from
-`prevent_self_review=false` / `can_admins_bypass=true` to
-`prevent_self_review=true` / `can_admins_bypass=false`.
 
-The release workflow reads the version from `pyproject.toml`; do not reuse an
-existing tag or move a published tag. Release notes are taken from the matching
-`## [version]` section in `CHANGELOG.md`, and `[Unreleased]` is promoted to that
-section during a normal release. The workflow must build and verify wheel, sdist,
-and `SHA256SUMS` before publishing a draft release. Recovery mode compares
-assets by SHA256 and may replace a mismatched asset after deleting the old one.
+### Normal release through a protected branch
 
-Older tags, wheels, and sdists are historical/unsupported. They may contain
-pre-fix code or unresolved source/licensing issues. Maintainers should mark old
-releases as historical/unsupported and review whether to remove or replace
-their assets; do not present them as current supported artifacts.
+Do not push version changes directly to `main` after branch protection is
+enabled. Prepare one release PR that updates all three version sources together:
 
-Build tools are pinned in CI and the release workflow: `build==1.3.0`,
-`twine==6.1.0`, and `setuptools==82.0.0`. The build runs with
-`--no-isolation` after exact-version verification so the pinned setuptools is
-actually used. This is an exact-version policy, not a full hash lock.
+- `pyproject.toml` (`project.version`);
+- `qianji_mcp/__init__.py` (the literal fallback `__version__`);
+- `CHANGELOG.md` (`## [x.y.z]` with release notes).
+
+Merge that PR through the protected branch, then run **Manual release** from
+`main` with `tag` empty and `confirm_source_review=true`. The workflow validates
+that the checkout equals `origin/main`, runs tests and build checks, and creates
+an annotated `vX.Y.Z` tag on that exact commit after the `release` environment
+approval. The workflow does not commit, rewrite, or push `main`.
+
+The `release` environment currently has `prevent_self_review=true` and
+`can_admins_bypass=false`, but only `BerBai` is a required reviewer. Add a second
+independent reviewer or reviewer team before relying on the approval gate; do
+not disable self-review protection to work around the single-reviewer setup.
+
+### Recovery release
+
+Recovery is for repairing a draft release, not for changing a published
+release. The supplied tag must:
+
+- be annotated (signed tags are accepted and should be preferred);
+- point to a commit that is an ancestor of `origin/main`;
+- match the versions in both `pyproject.toml` and `qianji_mcp/__init__.py`.
+
+Recovery only accepts an existing **draft** release. A published release must
+never be deleted, replaced, or mutated in place. If a published artifact is
+wrong, publish a new version or use a separately documented break-glass process
+with security review and an audit trail.
+
+### Artifact and checksum rules
+
+The build job creates exactly one wheel and one sdist, generates
+`SHA256SUMS`, and smoke-tests both distributions. The release job downloads the
+artifact, runs `(cd dist && sha256sum -c SHA256SUMS)`, verifies the exact file set, and
+checks the `qianji-mcp` metadata version in both the wheel and sdist before any
+GitHub release is created or changed.
+
+Build tools are exact-version pinned in `pyproject.toml` and visible to
+Dependabot: `build==1.3.0`, `twine==6.1.0`, and `setuptools==82.0.0`. The build
+and sdist smoke use `--no-build-isolation`. This is **not** a full hash lock:
+transitive dependencies can still be resolved from PyPI. A hash-locked
+constraints file plus `pip install --require-hashes` remains a hardening gap and
+must not be described as complete until implemented.
+
+## Repository protection runbook
+
+The commands below are intentionally **not executed by this repository**. A
+repository administrator must apply them after the code changes are merged.
+They use GitHub's classic branch protection API and repository rulesets API.
+
+Prerequisites:
+
+1. Add a second independent collaborator and CODEOWNER. An owner cannot approve
+   their own pull request, and the current CODEOWNERS file only lists `BerBai`.
+2. Resolve the second reviewer's numeric user ID and restrict the `release`
+   environment to protected branches:
+
+   ```bash
+   SECOND_REVIEWER_ID=$(gh api users/REPLACE_WITH_SECOND_REVIEWER --jq '.id')
+   case "$SECOND_REVIEWER_ID" in
+     ''|*[!0-9]*) echo "invalid reviewer id" >&2; exit 1 ;;
+   esac
+   gh api --method PUT repos/BerBai/qianji-mcp/environments/release --input - <<JSON
+   {
+     "wait_timer": 0,
+     "prevent_self_review": true,
+     "reviewers": [
+       {"type": "User", "id": 35793154},
+       {"type": "User", "id": ${SECOND_REVIEWER_ID}}
+     ],
+     "deployment_branch_policy": {
+       "protected_branches": true,
+       "custom_branch_policies": false
+     }
+   }
+   JSON
+   ```
+
+3. Enable `main` branch protection with required checks:
+
+   ```bash
+   gh api --method PUT repos/BerBai/qianji-mcp/branches/main/protection --input - <<'JSON'
+   {
+     "required_status_checks": {
+       "strict": true,
+       "contexts": [
+         "actionlint",
+         "Secret scan",
+         "Python 3.9",
+         "Python 3.10",
+         "Python 3.11",
+         "Python 3.12",
+         "Python 3.13",
+         "Python 3.14",
+         "Analyze Python"
+       ]
+     },
+     "enforce_admins": true,
+     "required_pull_request_reviews": {
+       "dismiss_stale_reviews": true,
+       "require_code_owner_reviews": true,
+       "required_approving_review_count": 1,
+       "require_last_push_approval": true
+     },
+     "restrictions": null,
+     "allow_force_pushes": false,
+     "allow_deletions": false,
+     "required_conversation_resolution": true
+   }
+   JSON
+   ```
+
+4. Protect existing `v*` tags from mutation and deletion. This intentionally
+   does **not** block tag creation, because the release workflow creates an
+   annotated tag only after environment approval:
+
+   ```bash
+   gh api --method POST repos/BerBai/qianji-mcp/rulesets --input - <<'JSON'
+   {
+     "name": "protect-release-tags",
+     "target": "tag",
+     "enforcement": "active",
+     "conditions": {
+       "ref_name": {
+         "include": ["refs/tags/v*"],
+         "exclude": []
+       }
+     },
+     "rules": [
+       {"type": "update"},
+       {"type": "deletion"}
+     ]
+   }
+   JSON
+   ```
+
+5. Verify the results:
+
+   ```bash
+   gh api repos/BerBai/qianji-mcp/branches/main --jq '{protected:.protected}'
+   gh api repos/BerBai/qianji-mcp/rulesets --jq '.[] | {name,target,enforcement}'
+   gh api repos/BerBai/qianji-mcp/environments/release \
+     --jq '{protection_rules:.protection_rules,deployment_branch_policy:.deployment_branch_policy}'
+   ```
+
+If a tag-creation restriction is added later, configure an explicit authorized
+bypass for the release workflow owner and test it. Do not assume an unprotected
+tag can never be created while creation is intentionally delegated to the
+approved release job.
 
 ## Security reports
 
@@ -105,9 +243,14 @@ use the private advisory form and do not include exploit details in public.
 ## Repository automation
 
 - Keep Dependabot version-update configuration in `.github/dependabot.yml`.
-- A maintainer must enable Dependabot security updates through GitHub settings
-  or the API; the YAML file alone does not enable them.
-- CodeQL runs on `main` pushes, pull requests, a weekly schedule, and manual
-  dispatch.
-- CI runs actionlint and a pinned gitleaks scan. Do not add a secret-scan step
-  that uploads repository contents to an external service.
+- Dependabot security updates are enabled in repository settings; keep them
+  enabled and review alerts promptly.
+- CodeQL runs on pull requests targeting `main`, pushes to `main`, a weekly
+  schedule, and manual dispatch. A `pull_request_target` checkout must not be
+  introduced for untrusted fork code.
+- CI and the release build run actionlint and a pinned gitleaks current-tree
+  scan. Do not add a secret-scan step that uploads repository contents to an
+  external service.
+- GitHub Actions are pinned to commit SHAs in this repository, but the
+  repository-level `sha_pinning_required` setting is not yet enforced. An
+  administrator should enable it and restrict allowed actions after merging.

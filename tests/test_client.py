@@ -505,14 +505,36 @@ class SessionStoreSecurityTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
-    def test_write_json_warns_when_chmod_fails(self):
+    def test_write_json_fails_closed_when_directory_chmod_fails(self):
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "session.json")
             with mock.patch.object(session_store.os, "chmod",
                                    side_effect=OSError("denied")):
                 with self.assertWarns(RuntimeWarning):
-                    session_store._write_json(path, {"uid": "u1"})
-            self.assertTrue(os.path.exists(path))
+                    with self.assertRaises(OSError):
+                        session_store._write_json(path, {"uid": "u1"})
+            self.assertFalse(os.path.exists(path))
+
+    def test_write_json_fails_closed_when_temp_chmod_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "session.json")
+            real_chmod = os.chmod
+
+            def chmod(target, mode):
+                if target == td:
+                    return real_chmod(target, mode)
+                raise OSError("denied")
+
+            with mock.patch.object(session_store.os, "chmod",
+                                   side_effect=chmod):
+                with self.assertWarns(RuntimeWarning):
+                    with self.assertRaises(OSError):
+                        session_store._write_json(path, {"uid": "u1",
+                                                         "utoken": "secret"})
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(
+                [name for name in os.listdir(td) if name.startswith("session")],
+                [])
 
     def test_write_json_removes_file_when_final_mode_is_not_0600(self):
         with tempfile.TemporaryDirectory() as td:
