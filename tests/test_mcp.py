@@ -1257,6 +1257,31 @@ class McpProtocolTest(unittest.TestCase):
             "jsonrpc": "2.0", "id": 1, "method": "ping", "params": []})
         self.assertEqual(response["error"]["code"], -32602)
 
+    def test_notifications_without_id_do_not_receive_responses(self):
+        self.assertIsNone(mcp_server.handle({
+            "jsonrpc": "2.0", "method": "ping"}))
+        self.assertIsNone(mcp_server.handle({
+            "jsonrpc": "2.0", "method": "unknown/notification"}))
+        self.assertIsNone(mcp_server._process_line(
+            '{"jsonrpc":"2.0","method":"ping"}'))
+        response = mcp_server.handle({
+            "jsonrpc": "2.0", "id": None, "method": "ping"})
+        self.assertEqual(response["id"], None)
+        self.assertEqual(response["result"], {})
+
+    def test_main_suppresses_notification_output_and_keeps_request_output(self):
+        stdin = io.StringIO(
+            '{"jsonrpc":"2.0","method":"ping"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+        )
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", stdin):
+            with mock.patch.object(sys, "stdout", stdout):
+                mcp_server.main()
+        responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(responses[0]["id"], 2)
+
     def test_tools_call_name_must_be_string(self):
         response = mcp_server.handle({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",

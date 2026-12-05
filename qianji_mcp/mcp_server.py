@@ -2741,6 +2741,15 @@ def _validate_tool_arguments(tool, args):
 def handle(request):
     if not isinstance(request, dict):
         return _rpc_error(None, -32600, "Invalid Request: JSON-RPC 顶层必须是对象")
+    response = _handle_request(request)
+    # JSON-RPC notifications have no id and must never receive a response,
+    # including method errors and validation errors.
+    return None if "id" not in request else response
+
+
+def _handle_request(request):
+    if not isinstance(request, dict):
+        return _rpc_error(None, -32600, "Invalid Request: JSON-RPC 顶层必须是对象")
     method = request.get("method")
     rid = _clean_request_id(request.get("id"))
     if not isinstance(method, str):
