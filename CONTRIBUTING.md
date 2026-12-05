@@ -73,14 +73,41 @@ that a write was verified when the implementation could only submit the request.
 
 Versions follow SemVer. Release is **manual-only** while the source/licensing
 P0 is unresolved: a push to `main` must not create a tag or publish a release.
+The workflow requires `confirm_source_review=true`; this is an engineering gate,
+not a legal conclusion. The `release` environment already exists and currently
+has a required-reviewer rule, but it must be hardened from
+`prevent_self_review=false` / `can_admins_bypass=true` to
+`prevent_self_review=true` / `can_admins_bypass=false`.
+
 The release workflow reads the version from `pyproject.toml`; do not reuse an
 existing tag or move a published tag. Release notes are taken from the matching
 `## [version]` section in `CHANGELOG.md`, and `[Unreleased]` is promoted to that
 section during a normal release. The workflow must build and verify wheel, sdist,
-and `SHA256SUMS` before publishing a draft release.
+and `SHA256SUMS` before publishing a draft release. Recovery mode compares
+assets by SHA256 and may replace a mismatched asset after deleting the old one.
+
+Older tags, wheels, and sdists are historical/unsupported. They may contain
+pre-fix code or unresolved source/licensing issues. Maintainers should mark old
+releases as historical/unsupported and review whether to remove or replace
+their assets; do not present them as current supported artifacts.
+
+Build tools are pinned in CI and the release workflow: `build==1.3.0`,
+`twine==6.1.0`, and `setuptools==82.0.0`. The build runs with
+`--no-isolation` after exact-version verification so the pinned setuptools is
+actually used. This is an exact-version policy, not a full hash lock.
 
 ## Security reports
 
 Do not open a public issue for a suspected vulnerability. Follow
 [SECURITY.md](SECURITY.md). GitHub private vulnerability reporting is enabled;
 use the private advisory form and do not include exploit details in public.
+
+## Repository automation
+
+- Keep Dependabot version-update configuration in `.github/dependabot.yml`.
+- A maintainer must enable Dependabot security updates through GitHub settings
+  or the API; the YAML file alone does not enable them.
+- CodeQL runs on `main` pushes, pull requests, a weekly schedule, and manual
+  dispatch.
+- CI runs actionlint and a pinned gitleaks scan. Do not add a secret-scan step
+  that uploads repository contents to an external service.

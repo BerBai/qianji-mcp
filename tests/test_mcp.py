@@ -119,19 +119,95 @@ class PrivacyStubClient:
             "bookid": "-1", "name": "主账本", "hidden": 0,
             "members": [{"id": "u-secret", "name": "Alice",
                          "phone": "13800000000"}],
+            "userid": "u-secret", "remark": "book-secret",
         }]
 
     def sync_pull_all(self, bookid="-1"):
         return {
             "bills": [dict(self.bill)],
-            "categories": [{"id": "10", "bookid": "-1", "name": "餐饮",
-                            "parentid": "-1", "type": 0, "level": 1}],
+            "categories": [{"id": "10", "bookid": "-1",
+                            "name": "餐饮\n\x00", "parentid": "-1",
+                            "type": 0, "level": 1, "userid": "u-secret",
+                            "remark": "category-secret",
+                            "extra": {"cardno": "6222"}}],
             "deletes": [], "cursors": {},
         }
 
     def list_categories(self, bookid=None):
-        return [{"id": "10", "bookid": "-1", "name": "餐饮",
-                 "parentid": "-1", "type": 0, "level": 1}]
+        return [{"id": "10", "bookid": "-1", "name": "餐饮\n\x00",
+                 "parentid": "-1", "type": 0, "level": 1,
+                 "userid": "u-secret", "remark": "category-secret",
+                 "extra": {"cardno": "6222"}}]
+
+    def currencies(self):
+        return [{"symbol": "CNY", "name": "人民币\n\x00",
+                 "baseprice": "1", "userid": "u-secret"}]
+
+    def base_currency(self):
+        return "CNY"
+
+    def list_assets(self, include_hidden=False):
+        return [{
+            "id": "a1", "name": "现金\n\x00", "groupname": "资产组",
+            "groupid": "g1", "money": "100.00", "currency": "CNY",
+            "status": "0", "userid": "u-secret", "remark": "asset-secret",
+            "extra": {"cardno": "6222"}, "cardno": "6222000011112222",
+        }]
+
+    def asset_info(self, asset_id):
+        return dict(self.list_assets()[0], id=asset_id)
+
+    def list_debts(self):
+        return [{
+            "id": "d1", "name": "借贷\n\x00", "money": "10.00",
+            "direction": "借入", "loan_status": "0", "userid": "u-secret",
+            "remark": "debt-secret", "extra": {"cardno": "6222"},
+        }]
+
+    def budget_list(self, bookid="-1", kind="month", year=None, month=None):
+        return {
+            "list": [{
+                "budgetid": "b1", "bookid": "-1", "cateid": "10",
+                "flag": "1", "money": "100.00", "used": "10.00",
+                "remaining": "90.00", "name": "餐饮\n\x00",
+                "userid": "u-secret", "remark": "budget-secret",
+                "extra": {"cardno": "6222"},
+            }],
+            "daystats": {"cardno": "6222"},
+        }
+
+    def list_saving_plans(self):
+        return [{
+            "id": "sp1", "name": "计划\n\x00", "money": "100.00",
+            "status": "1", "userid": "u-secret", "remark": "plan-secret",
+            "extra": {"cardno": "6222"}, "cardno": "6222000011112222",
+        }]
+
+    def list_repeat_tasks(self):
+        return [{
+            "id": "rt1", "status": "1", "count": "0", "type": "0",
+            "data": {"name": "周期\n\x00", "money": "10.00",
+                     "bookid": "-1", "cateid": "10", "remark": "task-secret",
+                     "extra": {"cardno": "6222"}},
+            "userid": "u-secret", "cardno": "6222000011112222",
+        }]
+
+    def list_installments(self):
+        return [{
+            "id": "in1", "name": "分期\n\x00", "money": "100.00",
+            "totalmoney": "120.00", "count": "1", "totalcount": "12",
+            "status": "1", "userid": "u-secret", "remark": "inst-secret",
+            "extra": {"cardno": "6222"}, "cardno": "6222000011112222",
+        }]
+
+    def list_tags(self):
+        return [{
+            "id": "tg1", "name": "标签组\n\x00", "userid": "u-secret",
+            "remark": "group-secret", "extra": {"cardno": "6222"},
+            "tags": [{"id": "t1", "name": "标签\n\x00", "groupid": "tg1",
+                      "color": "#fff", "userid": "u-secret",
+                      "remark": "tag-secret"}],
+        }]
 
     def search_bills(self, keyword, bookid="-1", date_from=None, date_to=None):
         item = dict(self.bill)
@@ -170,6 +246,126 @@ class McpPrivacyTest(unittest.TestCase):
         books = mcp_server.tool_books({})
         self.assertEqual(books["list"], [{"bookid": "-1", "name": "主账本", "hidden": 0}])
         self.assertNotIn("members", books["list"][0])
+        self.assertTrue(status["untrusted_data"])
+        self.assertTrue(books["untrusted_data"])
+
+    def _assert_no_forbidden_fields(self, payload):
+        encoded = json.dumps(payload, ensure_ascii=False)
+        for forbidden in ("userid", "remark", "extra", "cardno", "descinfo"):
+            self.assertNotIn(f'"{forbidden}"', encoded)
+
+    def test_readonly_tool_outputs_use_field_whitelists(self):
+        categories = mcp_server.tool_categories({})
+        self.assertEqual(set(categories["list"][0]),
+                         set(mcp_server._SAFE_CATEGORY_FIELDS))
+        self.assertEqual(categories["list"][0]["name"], "餐饮")
+
+        currencies = mcp_server.tool_currencies({})
+        self.assertEqual(currencies["currencies"][0]["name"], "人民币")
+        self.assertTrue(set(currencies["currencies"][0]).issubset(
+            set(mcp_server._SAFE_CURRENCY_FIELDS)))
+
+        assets = mcp_server.tool_assets({})
+        self.assertEqual(assets["assets"][0]["name"], "现金")
+        self.assertEqual(assets["assets"][0]["groupname"], "资产组")
+        self.assertTrue(set(assets["assets"][0]).issubset(
+            set(mcp_server._SAFE_ASSET_FIELDS)))
+
+        debts = mcp_server.tool_debts({})
+        self.assertEqual(debts["debts"][0]["name"], "借贷")
+        self.assertTrue(set(debts["debts"][0]).issubset(
+            set(mcp_server._SAFE_DEBT_FIELDS)))
+
+        tags = mcp_server.tool_tags({})
+        group = tags["groups"][0]
+        self.assertEqual(group["name"], "标签组")
+        self.assertEqual(group["tags"][0]["name"], "标签")
+        self.assertTrue(set(group["tags"][0]).issubset(
+            set(mcp_server._SAFE_TAG_FIELDS)))
+
+        asset_info = mcp_server.tool_asset_info({"asset": "a1"})
+        self.assertEqual(asset_info["name"], "现金")
+        self.assertTrue((set(asset_info) - {"untrusted_data"}).issubset(
+            set(mcp_server._SAFE_ASSET_FIELDS)))
+
+        budget = mcp_server.tool_budget({})
+        self.assertEqual(budget["list"][0]["name"], "餐饮")
+        self.assertTrue(set(budget["list"][0]).issubset(
+            set(mcp_server._SAFE_BUDGET_FIELDS)))
+
+        saving = mcp_server.tool_saving_plans({})
+        self.assertEqual(saving["plans"][0]["name"], "计划")
+        self.assertTrue(set(saving["plans"][0]).issubset(
+            set(mcp_server._SAFE_SAVING_PLAN_FIELDS)))
+
+        repeat = mcp_server.tool_repeat_tasks({})
+        self.assertEqual(repeat["tasks"][0]["name"], "周期")
+        self.assertTrue(set(repeat["tasks"][0]).issubset(
+            set(mcp_server._SAFE_REPEAT_TASK_FIELDS)
+            | {"createtime", "updatetime"}))
+
+        installments = mcp_server.tool_installments({})
+        self.assertEqual(installments["plans"][0]["name"], "分期")
+        self.assertTrue(set(installments["plans"][0]).issubset(
+            set(mcp_server._SAFE_INSTALLMENT_FIELDS)))
+
+        outputs = [categories, currencies, assets, debts, tags, asset_info,
+                   budget, saving, repeat, installments]
+        for output in outputs:
+            self.assertTrue(output["untrusted_data"])
+            self._assert_no_forbidden_fields(output)
+
+    def test_user_text_is_cleaned_and_stats_names_are_marked_untrusted(self):
+        bills = mcp_server.tool_bills({})
+        self.assertEqual(bills["list"][0]["category_name"], "餐饮")
+        self.assertTrue(bills["untrusted_data"])
+
+        search = mcp_server.tool_search_bills({"keyword": "餐饮\n\x00"})
+        self.assertEqual(search["keyword"], "餐饮")
+        self.assertTrue(search["untrusted_data"])
+
+        stats = mcp_server.tool_stats({})
+        self.assertEqual(stats["by_category"][0]["name"], "餐饮")
+        self.assertTrue(stats["untrusted_data"])
+
+    def test_search_and_duplicates_have_bounded_paging(self):
+        class PagingStub:
+            def search_bills(self, keyword, bookid="-1",
+                             date_from=None, date_to=None):
+                rows = [{
+                    "id": str(i), "bookid": "-1", "cateid": "10",
+                    "type": 0, "money": "1.00", "time": TS_NOV,
+                    "date": "2026-11-01", "category_name": "餐饮",
+                } for i in range(3)]
+                return {"keyword": keyword, "count": 3, "list": rows}
+
+            def find_duplicate_bills(self, bookid="-1"):
+                groups = [{
+                    "bookid": f"b{i}", "date": "2026-11-01", "type": 0,
+                    "money": "1.00", "cateid": "10", "count": 1,
+                    "ids": [str(i)], "bills": [{
+                        "id": str(i), "bookid": "-1", "cateid": "10",
+                        "type": 0, "money": "1.00", "time": TS_NOV,
+                    }],
+                } for i in range(3)]
+                return {"groups": groups, "group_count": 3}
+
+        with mock.patch.object(mcp_server, "get_client", lambda: PagingStub()):
+            search = mcp_server.tool_search_bills({
+                "keyword": "餐饮", "limit": 1, "offset": 1})
+            duplicates = mcp_server.tool_find_duplicates({
+                "limit": 1, "offset": 1})
+
+        self.assertEqual(search["total"], 3)
+        self.assertEqual(search["returned"], 1)
+        self.assertEqual(search["offset"], 1)
+        self.assertTrue(search["truncated"])
+        self.assertEqual(search["list"][0]["id"], "1")
+        self.assertEqual(duplicates["group_count"], 3)
+        self.assertEqual(duplicates["returned"], 1)
+        self.assertEqual(duplicates["offset"], 1)
+        self.assertTrue(duplicates["truncated"])
+        self.assertEqual(duplicates["groups"][0]["bookid"], "b1")
 
     def test_bills_default_to_safe_summary_only(self):
         out = mcp_server.tool_bills({})
@@ -177,7 +373,7 @@ class McpPrivacyTest(unittest.TestCase):
         self.assertEqual(set(item), set(mcp_server._SAFE_BILL_FIELDS))
         for forbidden in ("remark", "desc", "descinfo", "userid", "extra"):
             self.assertNotIn(forbidden, item)
-        self.assertFalse(out["untrusted_data"])
+        self.assertTrue(out["untrusted_data"])
 
     def test_raw_text_is_opt_in_cleaned_and_marked_untrusted(self):
         out = mcp_server.tool_bills({"include_raw_text": True})
@@ -192,13 +388,13 @@ class McpPrivacyTest(unittest.TestCase):
     def test_search_and_duplicates_default_to_safe_summary(self):
         search = mcp_server.tool_search_bills({"keyword": "餐饮"})
         self.assertEqual(set(search["list"][0]), set(mcp_server._SAFE_BILL_FIELDS))
-        self.assertFalse(search["untrusted_data"])
+        self.assertTrue(search["untrusted_data"])
 
         duplicates = mcp_server.tool_find_duplicates({})
         group = duplicates["groups"][0]
         self.assertNotIn("remark", group)
         self.assertEqual(set(group["bills"][0]), set(mcp_server._SAFE_BILL_FIELDS))
-        self.assertFalse(duplicates["untrusted_data"])
+        self.assertTrue(duplicates["untrusted_data"])
 
     def test_search_and_duplicates_raw_text_opt_in(self):
         search = mcp_server.tool_search_bills({
@@ -581,6 +777,17 @@ class McpValidationTest(unittest.TestCase):
                 self.assertTrue(response["result"]["isError"], value)
                 self.assertIn("[PARAM]", self._error_text(response))
 
+    def test_enum_values_are_enforced(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=AssertionError("validation must run first")):
+            response = self._call("qianji_budget", {"kind": "week"})
+        self.assertTrue(response["result"]["isError"])
+        text = self._error_text(response)
+        self.assertIn("[PARAM]", text)
+        self.assertIn("month", text)
+        self.assertIn("year", text)
+
     def test_required_and_nested_types_are_enforced(self):
         with mock.patch.object(
                 mcp_server, "get_client",
@@ -626,6 +833,27 @@ class McpValidationTest(unittest.TestCase):
 
 
 class McpProtocolTest(unittest.TestCase):
+    def test_initialize_marks_server_unofficial(self):
+        response = mcp_server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        info = response["result"]["serverInfo"]
+        self.assertEqual(info["name"], "qianji-mcp-unofficial")
+        self.assertTrue(info["unofficial"])
+
+    def test_process_line_rejects_isolated_surrogate(self):
+        raw = '{"jsonrpc":"2.0","id":1,"method":"ping","x":"' + "\ud800" + '"}'
+        response = mcp_server._process_line(raw)
+        self.assertEqual(response["error"]["code"], -32700)
+
+    def test_make_result_caps_oversized_payload(self):
+        result = mcp_server.make_result({
+            "items": ["x" * 1000] * 300,
+        })
+        text = result["content"][0]["text"]
+        self.assertIn("RESULT_TOO_LARGE", text)
+        self.assertIn("limit/offset", text)
+        self.assertLess(len(text), 10000)
+
     def test_handle_rejects_invalid_request_shapes(self):
         for request in ([], None, "ping"):
             response = mcp_server.handle(request)
@@ -685,6 +913,36 @@ class McpProtocolTest(unittest.TestCase):
         self.assertEqual(responses[0]["error"]["code"], -32600)
         self.assertIn("1 MiB", responses[0]["error"]["message"])
         self.assertEqual(responses[1]["result"], {})
+
+
+class McpErrorSanitizationTest(unittest.TestCase):
+    @staticmethod
+    def _call_status(rid=7):
+        return mcp_server.handle({
+            "jsonrpc": "2.0", "id": rid, "method": "tools/call",
+            "params": {"name": "qianji_status", "arguments": {}},
+        })
+
+    def test_qianji_error_is_short_and_cleaned(self):
+        message = "上游敏感详情\n\x00" + ("x" * 500)
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=mcp_server.QianjiError("UPSTREAM", message)):
+            response = self._call_status()
+        text = response["result"]["content"][0]["text"]
+        self.assertTrue(text.startswith("[UPSTREAM] "))
+        self.assertNotIn("\n", text)
+        self.assertNotIn("\x00", text)
+        self.assertLessEqual(len(text), mcp_server._ERROR_TEXT_LIMIT + 20)
+
+    def test_unknown_exception_returns_type_and_request_id_only(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=RuntimeError("secret upstream detail")):
+            response = self._call_status(rid=7)
+        text = response["result"]["content"][0]["text"]
+        self.assertEqual(text, "[INTERNAL] RuntimeError (request_id=7)")
+        self.assertNotIn("secret upstream detail", text)
 
 
 class AmbiguousBookAssetStub:

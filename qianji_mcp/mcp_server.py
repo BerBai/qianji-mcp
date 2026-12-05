@@ -23,7 +23,7 @@ from .stats import compute_stats, bill_date
 PROTOCOL_VERSION = "2024-11-05"
 from . import __version__  # noqa: E402
 
-SERVER_INFO = {"name": "qianji", "version": __version__}
+SERVER_INFO = {"name": "qianji-mcp-unofficial", "version": __version__, "unofficial": True}
 
 
 # 兼容旧配置：保留 QIANJI_MCP_READ_ONLY 的解析，但 MCP 已不再提供写模式。
@@ -101,41 +101,168 @@ def get_client():
 
 
 _UNTRUSTED_TEXT_LIMIT = 500
+_ERROR_TEXT_LIMIT = 240
+_MAX_RESULT_CHARS = 200_000
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SAFE_BILL_FIELDS = (
     "id", "bookid", "cateid", "type", "money", "time", "date",
     "category_name",
 )
+_SAFE_CATEGORY_FIELDS = (
+    "id", "bookid", "parentid", "name", "type", "level",
+)
+_SAFE_ASSET_FIELDS = (
+    "id", "name", "groupname", "groupid", "money", "currency", "status",
+    "type", "stype", "sort", "icon", "color",
+)
+_SAFE_DEBT_FIELDS = (
+    "id", "name", "money", "direction", "loan_status", "status",
+    "bookid", "currency",
+)
+_SAFE_TAG_GROUP_FIELDS = ("id", "name")
+_SAFE_TAG_FIELDS = ("id", "name", "groupid", "color")
+_SAFE_BUDGET_FIELDS = (
+    "budgetid", "bookid", "cateid", "flag", "money", "used", "remaining",
+    "count", "name", "category_name", "year", "month",
+)
+_SAFE_SAVING_PLAN_FIELDS = (
+    "id", "planid", "planId", "name", "money", "total", "amount",
+    "currency", "status", "start", "end", "mode",
+)
+_SAFE_REPEAT_TASK_FIELDS = (
+    "id", "name", "money", "type", "bookid", "cateid", "category_name",
+    "start", "end", "repeat", "status", "fromid", "targetid", "count",
+    "createtime", "updatetime",
+)
+_SAFE_CURRENCY_FIELDS = ("symbol", "name", "code", "baseprice")
+_SAFE_INSTALLMENT_FIELDS = (
+    "id", "name", "money", "total_money", "totalmoney", "count",
+    "total_count", "totalcount", "status", "start", "starttime", "end",
+    "fee", "cateid", "bookid", "assetid", "type",
+)
 
 
 def _clean_untrusted_text(value, limit=_UNTRUSTED_TEXT_LIMIT):
-    """清洗控制字符并截断用户可控文本；调用方仍需标记为不可信。"""
+    """清洗控制字符/孤立代理项并截断用户可控文本。"""
     if value is None:
         return ""
-    text = _CONTROL_CHARS.sub(" ", str(value)).strip()
+    text = _CONTROL_CHARS.sub(" ", str(value))
+    # 孤立 surrogate 在 ensure_ascii=False 输出时可能触发编码错误。
+    text = text.encode("utf-8", "replace").decode("utf-8").strip()
     if len(text) > limit:
         return text[:limit] + "…"
     return text
 
 
-def _safe_book_summary(book):
-    if not isinstance(book, dict):
+def _safe_summary(raw, fields, text_fields=(), string_fields=()):
+    if not isinstance(raw, dict):
         return {}
     out = {}
-    for key in ("bookid", "name", "hidden"):
-        if key in book and book[key] is not None:
-            out[key] = str(book[key]) if key == "bookid" else book[key]
+    for key in fields:
+        if key not in raw or raw[key] is None:
+            continue
+        value = raw[key]
+        if key in text_fields:
+            value = _clean_untrusted_text(value)
+        elif key in string_fields:
+            value = str(value)
+        out[key] = value
     return out
+
+
+def _mark_untrusted(payload, flag=True):
+    payload = dict(payload)
+    payload["untrusted_data"] = bool(flag)
+    return payload
+
+
+def _safe_book_summary(book):
+    return _safe_summary(
+        book, ("bookid", "name", "hidden"),
+        text_fields=("name",), string_fields=("bookid",))
 
 
 def _safe_bill_summary(bill, category_name=None):
-    out = {}
-    for key in _SAFE_BILL_FIELDS:
-        if key in bill and bill[key] is not None:
-            out[key] = str(bill[key]) if key in ("id", "bookid", "cateid") else bill[key]
+    out = _safe_summary(
+        bill, _SAFE_BILL_FIELDS,
+        string_fields=("id", "bookid", "cateid"))
     if category_name is not None:
-        out["category_name"] = str(category_name)
+        out["category_name"] = _clean_untrusted_text(category_name)
     return out
+
+
+def _safe_category_summary(raw):
+    return _safe_summary(
+        raw, _SAFE_CATEGORY_FIELDS, text_fields=("name",),
+        string_fields=("id", "bookid", "parentid"))
+
+
+def _safe_asset_summary(raw):
+    return _safe_summary(
+        raw, _SAFE_ASSET_FIELDS, text_fields=("name", "groupname"),
+        string_fields=("id", "groupid"))
+
+
+def _safe_debt_summary(raw):
+    return _safe_summary(
+        raw, _SAFE_DEBT_FIELDS, text_fields=("name",),
+        string_fields=("id", "bookid"))
+
+
+def _safe_tag_group_summary(raw):
+    group = _safe_summary(
+        raw, _SAFE_TAG_GROUP_FIELDS, text_fields=("name",),
+        string_fields=("id",))
+    tags = []
+    for tag in raw.get("tags") or []:
+        if not isinstance(tag, dict):
+            continue
+        item = _safe_summary(
+            tag, _SAFE_TAG_FIELDS, text_fields=("name",),
+            string_fields=("id", "groupid"))
+        item.setdefault("groupid", str(raw.get("id", "")))
+        tags.append(item)
+    group["tags"] = tags
+    return group
+
+
+def _safe_budget_summary(raw):
+    return _safe_summary(
+        raw, _SAFE_BUDGET_FIELDS, text_fields=("name", "category_name"),
+        string_fields=("budgetid", "bookid", "cateid"))
+
+
+def _safe_saving_plan_summary(raw):
+    return _safe_summary(
+        raw, _SAFE_SAVING_PLAN_FIELDS, text_fields=("name",),
+        string_fields=("id", "planid", "planId"))
+
+
+def _safe_repeat_task_summary(raw):
+    out = _safe_summary(
+        raw, ("id", "status", "count", "type", "createtime", "updatetime"),
+        string_fields=("id",))
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    for key in _SAFE_REPEAT_TASK_FIELDS:
+        if key in data and data[key] is not None:
+            value = data[key]
+            if key in ("name", "category_name"):
+                value = _clean_untrusted_text(value)
+            elif key in ("bookid", "cateid", "fromid", "targetid"):
+                value = str(value)
+            out[key] = value
+    return out
+
+
+def _safe_installment_summary(raw):
+    return _safe_summary(
+        raw, _SAFE_INSTALLMENT_FIELDS, text_fields=("name",),
+        string_fields=("id", "cateid", "bookid", "assetid"))
+
+
+def _safe_currency_summary(raw):
+    return _safe_summary(
+        raw, _SAFE_CURRENCY_FIELDS, text_fields=("name", "symbol", "code"))
 
 
 def _add_optional_raw_text(item, raw, include_raw_text):
@@ -151,12 +278,12 @@ def tool_status(_args):
     configs = init.get("userconfigs") or {}
     books = [_safe_book_summary(b) for b in init.get("books", [])
              if isinstance(b, dict)]
-    return {
+    return _mark_untrusted({
         "logged_in": True,
-        "main_currency": configs.get("mcurrency"),
+        "main_currency": _clean_untrusted_text(configs.get("mcurrency"), 32),
         "books": books,
         "book_count": len(books),
-    }
+    }, bool(books))
 
 
 def tool_books(args):
@@ -164,7 +291,10 @@ def tool_books(args):
     include_hidden = bool(args.get("include_hidden", False))
     books = client.book_list(include_hidden=include_hidden)
     out = [_safe_book_summary(b) for b in books if isinstance(b, dict)]
-    return {"list": out, "count": len(out), "include_hidden": include_hidden}
+    return _mark_untrusted(
+        {"list": out, "count": len(out), "include_hidden": include_hidden},
+        bool(out),
+    )
 
 
 def _fetch_bills(client, bookid):
@@ -196,24 +326,26 @@ def tool_bills(args):
         bills.append((b, item))
     bills.sort(key=lambda pair: (pair[0]["time"], pair[0]["id"]))
     total = len(bills)
-    return {
+    return _mark_untrusted({
         "total": total,
         "returned": min(total, limit),
         "truncated": total > limit,
         "list": [item for _raw, item in bills[:limit]],
-        "range": {"from": date_from, "to": date_to, "bookid": bookid},
-        "untrusted_data": include_raw_text,
+        "range": {"from": date_from, "to": date_to,
+                  "bookid": _clean_untrusted_text(bookid, 64)},
         "note": "total 为该范围内全量条数；truncated=true 时 list 只是前 limit 条，不能据此做全量统计，请用 qianji_stats",
-    }
+    }, True)
 
 
 def tool_categories(args):
     client = get_client()
-    bookid = str(args.get("bookid", "-1"))
+    bookid = _clean_untrusted_text(str(args.get("bookid", "-1")), 64)
     # 全量目录（/category/listv2）：sync 只带子集，新建子分类不在里面。
     # 顺序为目录树序：父分类后紧跟其子分类，不再按 (level, id) 平铺排序。
     cats = client.list_categories(bookid=bookid)
-    return {"list": cats, "count": len(cats), "bookid": bookid}
+    safe = [_safe_category_summary(c) for c in cats if isinstance(c, dict)]
+    return _mark_untrusted(
+        {"list": safe, "count": len(safe), "bookid": bookid}, True)
 
 
 def tool_budget(args):
@@ -225,7 +357,9 @@ def tool_budget(args):
         year=args.get("year"),
         month=args.get("month"),
     )
-    return result
+    rows = [_safe_budget_summary(r) for r in result.get("list", [])
+            if isinstance(r, dict)]
+    return _mark_untrusted({"list": rows, "count": len(rows)}, bool(rows))
 
 
 def _budget_cateid_arg(client, bookid, args):
@@ -349,7 +483,14 @@ def tool_add_bills(args):
 
 def tool_currencies(args):
     client = get_client()
-    return {"base": client.base_currency(), "currencies": client.currencies()}
+    currencies = client.currencies()
+    safe = [_safe_currency_summary(c) for c in currencies
+            if isinstance(c, dict)]
+    return _mark_untrusted({
+        "base": _clean_untrusted_text(client.base_currency(), 32),
+        "currencies": safe,
+        "count": len(safe),
+    }, bool(safe))
 
 
 def tool_update_bill(args):
@@ -387,11 +528,16 @@ def tool_delete_bill(args):
 
 
 def tool_assets(args):
-    return {"assets": get_client().list_assets(include_hidden=bool(args.get("include_hidden")))}
+    assets = get_client().list_assets(
+        include_hidden=bool(args.get("include_hidden")))
+    safe = [_safe_asset_summary(a) for a in assets if isinstance(a, dict)]
+    return _mark_untrusted({"assets": safe, "count": len(safe)}, bool(safe))
 
 
 def tool_debts(args):
-    return {"debts": get_client().list_debts()}
+    debts = get_client().list_debts()
+    safe = [_safe_debt_summary(d) for d in debts if isinstance(d, dict)]
+    return _mark_untrusted({"debts": safe, "count": len(safe)}, bool(safe))
 
 
 def tool_create_loan(args):
@@ -574,19 +720,31 @@ def tool_set_asset_hidden(args):
 
 
 def tool_saving_plans(args):
-    return {"plans": get_client().list_saving_plans()}
+    plans = get_client().list_saving_plans()
+    safe = [_safe_saving_plan_summary(p) for p in plans
+            if isinstance(p, dict)]
+    return _mark_untrusted({"plans": safe, "count": len(safe)}, bool(safe))
 
 
 def tool_repeat_tasks(args):
-    return {"tasks": get_client().list_repeat_tasks()}
+    tasks = get_client().list_repeat_tasks()
+    safe = [_safe_repeat_task_summary(t) for t in tasks
+            if isinstance(t, dict)]
+    return _mark_untrusted({"tasks": safe, "count": len(safe)}, bool(safe))
 
 
 def tool_installments(args):
-    return {"plans": get_client().list_installments()}
+    plans = get_client().list_installments()
+    safe = [_safe_installment_summary(p) for p in plans
+            if isinstance(p, dict)]
+    return _mark_untrusted({"plans": safe, "count": len(safe)}, bool(safe))
 
 
 def tool_tags(args):
-    return {"groups": get_client().list_tags()}
+    groups = get_client().list_tags()
+    safe = [_safe_tag_group_summary(g) for g in groups
+            if isinstance(g, dict)]
+    return _mark_untrusted({"groups": safe, "count": len(safe)}, bool(safe))
 
 
 def tool_create_tag_group(args):
@@ -686,6 +844,9 @@ def tool_search_bills(args):
         raise QianjiError("PARAM", "搜索需要 keyword")
     bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
     include_raw_text = args.get("include_raw_text") is True
+    limit = int(args.get("limit", 200))
+    offset = int(args.get("offset", 0))
+    keyword = _clean_untrusted_text(args["keyword"], 200)
     result = client.search_bills(str(args["keyword"]), bookid=bookid,
                                  date_from=args.get("from"), date_to=args.get("to"))
     rows = []
@@ -693,11 +854,17 @@ def tool_search_bills(args):
         item = _safe_bill_summary(raw, raw.get("category_name", ""))
         _add_optional_raw_text(item, raw, include_raw_text)
         rows.append(item)
+    total = int(result.get("count") or len(rows))
+    page = rows[offset:offset + limit]
     return {
-        "keyword": result.get("keyword", str(args["keyword"])),
-        "count": result.get("count", len(rows)),
-        "list": rows,
-        "untrusted_data": include_raw_text,
+        "keyword": keyword,
+        "total": total,
+        "returned": len(page),
+        "offset": offset,
+        "limit": limit,
+        "truncated": offset + len(page) < total,
+        "list": page,
+        "untrusted_data": True,
     }
 
 
@@ -712,6 +879,8 @@ def tool_find_duplicates(args):
     client = get_client()
     bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
     include_raw_text = args.get("include_raw_text") is True
+    limit = int(args.get("limit", 100))
+    offset = int(args.get("offset", 0))
     result = client.find_duplicate_bills(bookid=bookid)
     groups = []
     for raw_group in result.get("groups", []):
@@ -728,18 +897,25 @@ def tool_find_duplicates(args):
         for key in ("bookid", "date", "type", "money", "cateid", "count", "ids"):
             if key in raw_group:
                 group[key] = raw_group[key]
-        if "category_name" in raw_group:
-            group["category_name"] = raw_group["category_name"]
-        elif safe_bills and "category_name" in safe_bills[0]:
-            group["category_name"] = safe_bills[0]["category_name"]
+        category_name = raw_group.get("category_name")
+        if category_name is None and safe_bills:
+            category_name = safe_bills[0].get("category_name")
+        if category_name is not None:
+            group["category_name"] = _clean_untrusted_text(category_name)
         group["bills"] = safe_bills
         _add_optional_raw_text(group, raw_group, include_raw_text)
         groups.append(group)
+    total = int(result.get("group_count") or len(groups))
+    page = groups[offset:offset + limit]
     return {
-        "groups": groups,
-        "group_count": len(groups),
-        "bill_count": sum(int(g.get("count", 0)) for g in groups),
-        "untrusted_data": include_raw_text,
+        "groups": page,
+        "group_count": total,
+        "returned": len(page),
+        "offset": offset,
+        "limit": limit,
+        "truncated": offset + len(page) < total,
+        "bill_count": sum(int(g.get("count", 0)) for g in page),
+        "untrusted_data": True,
     }
 
 
@@ -797,7 +973,8 @@ def tool_asset_info(args):
         raise QianjiError("PARAM", "需要资产名称或 id")
     client = get_client()
     asset = _asset_by_ref(client, str(args["asset"]))
-    return client.asset_info(asset["id"])
+    info = client.asset_info(asset["id"])
+    return _mark_untrusted(_safe_asset_summary(info), True)
 
 
 def tool_reorder_assets(args):
@@ -1076,13 +1253,20 @@ def tool_stats(args):
             for c in result["categories"]}
     for c in client.list_categories(bookid=None):
         cats[(str(c.get("bookid")), str(c.get("id")))] = c
-    return compute_stats(
+    stats = compute_stats(
         result["bills"],
         list(cats.values()),
         date_from=args.get("from"),
         date_to=args.get("to"),
         bookid=str(bookid_arg) if bookid_arg is not None else None,
     )
+    for item in stats.get("by_category", []):
+        if isinstance(item, dict) and item.get("name") is not None:
+            item["name"] = _clean_untrusted_text(item["name"])
+    range_info = stats.get("range")
+    if isinstance(range_info, dict) and range_info.get("bookid") is not None:
+        range_info["bookid"] = _clean_untrusted_text(range_info["bookid"], 64)
+    return _mark_untrusted(stats, True)
 
 
 TOOLS = [
@@ -1103,7 +1287,7 @@ TOOLS = [
     },
     {
         "name": "qianji_bills",
-        "description": "按账本与日期范围查询账单（只读）。from/to 为 YYYY-MM-DD（含两端），日期按 Asia/Shanghai。默认只返回安全摘要；include_raw_text=true 时才返回清洗、截断后的 remark/desc 并标记 untrusted_data",
+        "description": "按账本与日期范围查询账单（只读）。from/to 为 YYYY-MM-DD（含两端），日期按 Asia/Shanghai。默认只返回安全摘要；include_raw_text=true 时才返回清洗、截断后的 remark/desc。输出含用户可控文本时 untrusted_data=true",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1111,7 +1295,7 @@ TOOLS = [
                 "from": {"type": "string"},
                 "to": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
-                "include_raw_text": {"type": "boolean"},
+                "include_raw_text": {"type": "boolean", "default": False},
             },
         },
         "handler": tool_bills,
@@ -1622,7 +1806,7 @@ TOOLS = [
     },
     {
         "name": "qianji_search_bills",
-        "description": "关键词搜索账单（只读，纯本地匹配备注/描述/分类名）。默认只返回安全摘要；include_raw_text=true 时才返回清洗、截断后的 remark/desc 并标记 untrusted_data",
+        "description": "关键词搜索账单（只读，纯本地匹配备注/描述/分类名）。默认只返回安全摘要；支持 limit/offset 分页；include_raw_text=true 时才返回清洗、截断后的 remark/desc。输出含用户可控文本时 untrusted_data=true",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1631,7 +1815,9 @@ TOOLS = [
                 "book": {"type": "string"},
                 "from": {"type": "string"},
                 "to": {"type": "string"},
-                "include_raw_text": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                "include_raw_text": {"type": "boolean", "default": False},
             },
             "required": ["keyword"],
         },
@@ -1653,13 +1839,15 @@ TOOLS = [
     },
     {
         "name": "qianji_find_duplicates",
-        "description": "重复账单检测（只读，纯本地）：同账本/同日/同类型/同金额/同分类/同备注的账单组。默认只返回安全摘要；include_raw_text=true 时才返回清洗、截断后的 remark/desc 并标记 untrusted_data",
+        "description": "重复账单检测（只读，纯本地）：同账本/同日/同类型/同金额/同分类/同备注的账单组。默认只返回安全摘要；支持 limit/offset 分页；include_raw_text=true 时才返回清洗、截断后的 remark/desc。输出含用户可控文本时 untrusted_data=true",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "bookid": {"type": "string"},
                 "book": {"type": "string"},
-                "include_raw_text": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                "include_raw_text": {"type": "boolean", "default": False},
             },
         },
         "handler": tool_find_duplicates,
@@ -2181,20 +2369,54 @@ def _listed_tool(tool):
     return item
 
 
+def _serialize_limited(payload, limit=_MAX_RESULT_CHARS):
+    """按块序列化，超过安全长度时不再保留完整输出。"""
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
+    chunks = []
+    size = 0
+    for chunk in encoder.iterencode(payload):
+        size += len(chunk)
+        if size > limit:
+            return None
+        chunks.append(chunk)
+    return "".join(chunks)
+
+
 def make_result(payload):
+    text = _serialize_limited(payload)
+    if text is None:
+        text = json.dumps({
+            "truncated": True,
+            "reason": "RESULT_TOO_LARGE",
+            "message": (
+                f"结果超过安全长度 {_MAX_RESULT_CHARS} 字符；"
+                "请使用 limit/offset 缩小查询范围或分批读取"),
+            "max_chars": _MAX_RESULT_CHARS,
+            "untrusted_data": False,
+        }, ensure_ascii=False, indent=2)
     return {
-        "content": [
-            {
-                "type": "text",
-                "text": json.dumps(payload, ensure_ascii=False, indent=2),
-            }
-        ],
+        "content": [{"type": "text", "text": text}],
         "isError": False,
     }
 
 
 def make_error(message):
     return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def _safe_error_text(code, message):
+    stable_code = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(code)).strip("_")[:64]
+    stable_code = stable_code or "ERROR"
+    short_message = _clean_untrusted_text(message, _ERROR_TEXT_LIMIT)
+    if not short_message:
+        short_message = "操作失败"
+    return f"[{stable_code}] {short_message}"
+
+
+def _request_ref(rid):
+    if rid is None:
+        return "null"
+    return _clean_untrusted_text(rid, 64)
 
 
 def _rpc_error(rid, code, message):
@@ -2241,6 +2463,10 @@ def _validate_value(value, schema, path):
         if not isinstance(value, dict):
             return f"{path} 必须是对象"
         return _validate_object(value, schema, path)
+    enum = schema.get("enum")
+    if enum is not None and value not in enum:
+        choices = ", ".join(str(x) for x in enum)
+        return f"{path} 必须是以下值之一：{choices}"
     if expected in ("integer", "number"):
         minimum = schema.get("minimum")
         maximum = schema.get("maximum")
@@ -2346,9 +2572,12 @@ def handle(request):
             payload = tool["handler"](args)
             return {"jsonrpc": "2.0", "id": rid, "result": make_result(payload)}
         except QianjiError as e:
-            return _tool_error(rid, f"[{e.code}] {e.message}")
-        except Exception as e:  # 不吞未知错误，如实报出类型
-            return _tool_error(rid, f"[INTERNAL] {type(e).__name__}: {e}")
+            return _tool_error(rid, _safe_error_text(e.code, e.message))
+        except Exception as e:
+            return _tool_error(
+                rid,
+                f"[INTERNAL] {type(e).__name__} (request_id={_request_ref(rid)})",
+            )
     return _rpc_error(rid, -32601, f"Method not found: {method}")
 
 
@@ -2363,7 +2592,11 @@ def _process_line(raw):
             return _rpc_error(None, -32700, "Parse error: 请求不是有效 UTF-8")
     else:
         line = str(raw)
-        if len(line.encode("utf-8")) > _MAX_REQUEST_BYTES:
+        try:
+            encoded_len = len(line.encode("utf-8"))
+        except UnicodeEncodeError:
+            return _rpc_error(None, -32700, "Parse error: 请求不是有效 UTF-8")
+        if encoded_len > _MAX_REQUEST_BYTES:
             return _rpc_error(None, -32600, "Invalid Request: 请求行超过 1 MiB")
     if not line.strip():
         return None
@@ -2375,13 +2608,20 @@ def _process_line(raw):
         return handle(request)
     except Exception as exc:
         rid = request.get("id") if isinstance(request, dict) else None
-        return _rpc_error(rid, -32603, f"Internal error: {type(exc).__name__}")
+        return _rpc_error(
+            rid,
+            -32603,
+            f"Internal error: {type(exc).__name__} (request_id={_request_ref(rid)})",
+        )
 
 
 def _line_oversized(raw):
     if isinstance(raw, bytes):
         return len(raw) > _MAX_REQUEST_BYTES
-    return len(str(raw).encode("utf-8")) > _MAX_REQUEST_BYTES
+    try:
+        return len(str(raw).encode("utf-8")) > _MAX_REQUEST_BYTES
+    except UnicodeEncodeError:
+        return False
 
 
 def _drain_line(stream, is_bytes):

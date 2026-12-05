@@ -271,6 +271,32 @@ class CliTest(unittest.TestCase):
         self.assertIn("共 3 笔", out)
         self.assertIn("午餐", out)
 
+    def test_human_output_strips_ansi_and_folds_newlines(self):
+        class UnsafeClient(StubClient):
+            def sync_pull_all(self, bookid="-1"):
+                result = super().sync_pull_all(bookid)
+                result["bills"][0]["desc"] = "\x1b[31m危险\n注入\x1b[0m"
+                return result
+
+            def list_assets(self, include_hidden=False):
+                return [{"id": "a1", "name": "资产\x1b[2J名",
+                         "groupname": "组\n名", "money": "1"}]
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["bills", "--month", "2026-11"],
+                            client_factory=lambda: UnsafeClient())
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("危险 注入", out.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["assets"], client_factory=lambda: UnsafeClient())
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("资产名", out.getvalue())
+
     def test_book_not_found(self):
         code, _out, err = run_cli(["stats", "--book", "不存在"])
         self.assertEqual(code, 1)
@@ -405,6 +431,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["count"], 2)
         self.assertEqual([r["money"] for r in StubClient.last_bulk_import],
                          ["1.00", "2.00"])
+
+    def test_limited_text_reader_rejects_growth_past_budget(self):
+        reader = cli._LimitedTextReader(io.StringIO("abcdef\n"), 3)
+        with self.assertRaises(QianjiError) as ctx:
+            reader.readline()
+        self.assertEqual(ctx.exception.code, "IMPORT_TOO_LARGE")
 
     def test_legacy_import_rejects_symlink(self):
         StubClient.last_bulk_import = None

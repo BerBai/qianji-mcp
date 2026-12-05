@@ -28,6 +28,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import threading
 import time
 import urllib.error
@@ -445,6 +446,10 @@ IMPORT_MAX_BYTES = 10 * 1024 * 1024
 IMPORT_MAX_LINES = 50000
 IMPORT_MAX_FILENAME = 255
 UPLOAD_MAX_RESPONSE_BYTES = 64 * 1024
+SYNC_MAX_PAGES = 1000
+SYNC_MAX_RECORDS = 200000
+SYNC_MAX_BYTES = 64 * 1024 * 1024
+SEARCH_MAX_LIMIT = 1000
 
 # 进程级限速状态：MCP 每次 tools/call 都会新建 QianjiClient，实例级
 # _last_request_at 无法覆盖这种调用方式，因此按 (BASE_URL, uid) 共享。
@@ -453,31 +458,48 @@ _PROCESS_PACE_LAST = {}
 
 
 def _download_text(url, timeout=30):
-    """拉一个静态文本文件（curl 子进程 + 浏览器 UA）。
+    """拉一个静态文本文件（curl 子进程 + 浏览器 UA，写入临时文件）。
 
     与 _qiniu_upload 同口径：本工具的运行环境里 curl 可通、Python
     直连常被出口拦；且钱迹 CDN 按 UA 拦截（缺省 UA 回 403），必须
     带浏览器 UA。失败抛异常，由 download_import_template 回退内置。
     """
     import subprocess
+    import tempfile
 
-    proc = subprocess.run(
-        ["curl", "-sS", "--fail", "--max-time", str(timeout),
-         "--max-redirs", "0", "--proto", "=https",
-         "--max-filesize", str(IMPORT_MAX_BYTES),
-         "-A", ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0 Safari/537.36"),
-         url],
-        capture_output=True, timeout=timeout + 10)
-    if proc.returncode != 0:
-        raise QianjiError(
-            "IMPORT_TEMPLATE",
-            f"官方模板下载失败 rc={proc.returncode}: "
-            f"{proc.stderr.decode('utf-8', 'replace')[:200]}")
-    if len(proc.stdout) > IMPORT_MAX_BYTES:
-        raise QianjiError("IMPORT_TOO_LARGE", "官方模板超过安全上限")
-    return proc.stdout.decode("utf-8-sig")
+    fd, tmp = tempfile.mkstemp(prefix="qianji-template-", suffix=".csv")
+    os.close(fd)
+    try:
+        proc = subprocess.run(
+            ["curl", "-sS", "--fail", "--max-time", str(timeout),
+             "--max-redirs", "0", "--proto", "=https",
+             "--max-filesize", str(IMPORT_MAX_BYTES),
+             "-A", ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0 Safari/537.36"),
+             "-o", tmp, url],
+            capture_output=True, timeout=timeout + 10)
+        if proc.returncode != 0:
+            raise QianjiError(
+                "IMPORT_TEMPLATE",
+                f"官方模板下载失败 rc={proc.returncode}: "
+                f"{proc.stderr.decode('utf-8', 'replace')[:200]}")
+        st = os.lstat(tmp)
+        if not stat.S_ISREG(st.st_mode):
+            raise QianjiError("IMPORT_TEMPLATE", "模板临时文件不是普通文件")
+        if st.st_size > IMPORT_MAX_BYTES:
+            raise QianjiError("IMPORT_TOO_LARGE", "官方模板超过安全上限")
+        read_fd = os.open(tmp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(read_fd, "rb") as fh:
+            raw = fh.read(IMPORT_MAX_BYTES + 1)
+        if len(raw) > IMPORT_MAX_BYTES:
+            raise QianjiError("IMPORT_TOO_LARGE", "官方模板超过安全上限")
+        return raw.decode("utf-8-sig")
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def detect_import_csv_format(csv_text):
@@ -567,6 +589,17 @@ def _validate_qiniu_final_url(url):
     if parsed.scheme != "https" or parsed.hostname != "up-z2.qiniu.com" \
             or parsed.port not in (None, 443):
         raise QianjiError("IMPORT_UPLOAD", "七牛上传最终地址不在允许范围内")
+
+
+def _validate_result_window(value, field, minimum=0, maximum=None):
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise QianjiError("PARAM", f"{field} 必须是整数") from exc
+    if number < minimum or (maximum is not None and number > maximum):
+        bound = f"{minimum}..{maximum}" if maximum is not None else f">={minimum}"
+        raise QianjiError("PARAM", f"{field} 必须在 {bound} 范围内")
+    return number
 
 
 # 纯读接口（无状态变更）：只有这些路径在 ec=9002 时才允许自动退避重试；
@@ -796,7 +829,9 @@ class QianjiClient:
         seen = set()
         complete = False
         cursors = None
-        for _page in range(1000):
+        total_records = 0
+        total_bytes = 0
+        for page_no in range(1, SYNC_MAX_PAGES + 1):
             key = json.dumps([cur_bookid, pageoffset, pagesign])
             if key in seen:
                 raise QianjiError("SYNC_STALLED", "同步游标没有前进，已中止")
@@ -817,7 +852,27 @@ class QianjiClient:
                 or not isinstance(data.get("deletes"), list)
             ):
                 raise QianjiError("SYNC_STRUCTURE", "同步响应结构异常")
-            for raw in require_list(data, "changes"):
+            changes = require_list(data, "changes")
+            page_categories = (require_list(data, "categories")
+                               if data.get("categories") is not None else [])
+            page_records = len(changes) + len(data["deletes"]) + len(page_categories)
+            page_bytes = len(json.dumps(
+                data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            total_records += page_records
+            total_bytes += page_bytes
+            if total_records > SYNC_MAX_RECORDS:
+                raise QianjiError(
+                    "PAGINATION_LIMIT",
+                    f"同步记录超过总条数上限 {SYNC_MAX_RECORDS}，已中止")
+            if total_bytes > SYNC_MAX_BYTES:
+                raise QianjiError(
+                    "PAGINATION_LIMIT",
+                    f"同步响应超过总字节上限 {SYNC_MAX_BYTES}，已中止")
+            if page_no >= SYNC_MAX_PAGES and str(data["hasmore"]) != "0":
+                raise QianjiError(
+                    "PAGINATION_LIMIT",
+                    f"同步超过最大页数 {SYNC_MAX_PAGES}，已中止")
+            for raw in changes:
                 b = normalize_bill(raw)
                 bills[b["id"]] = b
             for did in data["deletes"]:
@@ -825,10 +880,9 @@ class QianjiClient:
                     raise QianjiError("SYNC_DELETE", "删除记录 ID 无效")
                 deletes.append(str(did))
                 bills.pop(str(did), None)
-            if data.get("categories") is not None:
-                for raw in require_list(data, "categories"):
-                    c = normalize_category(raw)
-                    categories[c["bookid"] + ":" + c["id"]] = c
+            for raw in page_categories:
+                c = normalize_category(raw)
+                categories[c["bookid"] + ":" + c["id"]] = c
             if str(data["hasmore"]) == "0":
                 lt = data.get("lasttimes")
                 if not isinstance(lt, dict):
@@ -840,7 +894,7 @@ class QianjiClient:
             pageoffset = int(data["pageoffset"])
             pagesign = str(data["pagesign"])
         if not complete:
-            raise QianjiError("SYNC_LIMIT", "同步超过页数上限，已中止")
+            raise QianjiError("PAGINATION_LIMIT", "同步超过页数上限，已中止")
         return {
             "bills": list(bills.values()),
             "categories": list(categories.values()),
@@ -855,7 +909,9 @@ class QianjiClient:
         lasttimes = "0"
         seen = set()
         complete = False
-        for _page in range(1000):
+        total_records = 0
+        total_bytes = 0
+        for page_no in range(1, SYNC_MAX_PAGES + 1):
             key = json.dumps([cur_bookid, pageoffset, pagesign])
             if key in seen:
                 raise QianjiError("SYNC_STALLED", "同步游标没有前进，已中止")
@@ -876,14 +932,33 @@ class QianjiClient:
                 or not isinstance(data.get("deletes"), list)
             ):
                 raise QianjiError("SYNC_STRUCTURE", "同步响应结构异常")
-            for raw in require_list(data, "changes"):
+            changes = require_list(data, "changes")
+            page_categories = (require_list(data, "categories")
+                               if data.get("categories") is not None else [])
+            page_records = len(changes) + len(data["deletes"]) + len(page_categories)
+            page_bytes = len(json.dumps(
+                data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            total_records += page_records
+            total_bytes += page_bytes
+            if total_records > SYNC_MAX_RECORDS:
+                raise QianjiError(
+                    "PAGINATION_LIMIT",
+                    f"同步记录超过总条数上限 {SYNC_MAX_RECORDS}，已中止")
+            if total_bytes > SYNC_MAX_BYTES:
+                raise QianjiError(
+                    "PAGINATION_LIMIT",
+                    f"同步响应超过总字节上限 {SYNC_MAX_BYTES}，已中止")
+            if page_no >= SYNC_MAX_PAGES and str(data["hasmore"]) != "0":
+                raise QianjiError(
+                    "PAGINATION_LIMIT",
+                    f"同步超过最大页数 {SYNC_MAX_PAGES}，已中止")
+            for raw in changes:
                 bills[str(raw.get("id"))] = raw
             for did in data["deletes"]:
                 deletes.append(str(did))
                 bills.pop(str(did), None)
-            if data.get("categories") is not None:
-                for raw in require_list(data, "categories"):
-                    categories[str(raw.get("bookid")) + ":" + str(raw.get("id"))] = raw
+            for raw in page_categories:
+                categories[str(raw.get("bookid")) + ":" + str(raw.get("id"))] = raw
             if str(data["hasmore"]) == "0":
                 if not isinstance(data.get("lasttimes"), dict):
                     raise QianjiError("SYNC_CURSOR", "同步缺少最终增量游标")
@@ -893,7 +968,7 @@ class QianjiClient:
             pageoffset = int(data["pageoffset"])
             pagesign = str(data["pagesign"])
         if not complete:
-            raise QianjiError("SYNC_LIMIT", "同步超过页数上限，已中止")
+            raise QianjiError("PAGINATION_LIMIT", "同步超过页数上限，已中止")
         return {
             "bills": list(bills.values()),
             "categories": list(categories.values()),
@@ -2029,7 +2104,8 @@ class QianjiClient:
         return {"id": str(category_id), "deleted": True, "verified": True}
 
     # ---------- 本地功能：搜索 / CSV 导出 / 重复检测（不碰新端点） ----------
-    def search_bills(self, keyword, bookid="-1", date_from=None, date_to=None):
+    def search_bills(self, keyword, bookid="-1", date_from=None, date_to=None,
+                     limit=None, offset=0):
         """关键词搜索账单（纯本地：全量拉取后在本地匹配备注/描述/分类名）。"""
         from .stats import search_bills_local
 
@@ -2042,7 +2118,15 @@ class QianjiClient:
                 bookid=filter_id, date_from=date_from, date_to=date_to)
         except ValueError as exc:
             raise QianjiError("PARAM", str(exc))
-        return {"keyword": keyword, "count": len(rows), "list": rows}
+        total = len(rows)
+        offset = _validate_result_window(offset, "offset")
+        if limit is not None:
+            limit = _validate_result_window(limit, "limit", minimum=1,
+                                            maximum=SEARCH_MAX_LIMIT)
+        shown = rows[offset:offset + limit] if limit is not None else rows[offset:]
+        return {"keyword": keyword, "count": total, "total": total,
+                "returned": len(shown), "offset": offset, "limit": limit,
+                "truncated": len(shown) < total, "list": shown}
 
     def export_bills_csv(self, bookid="-1", date_from=None, date_to=None):
         """导出账单 CSV（纯本地生成文本，不调用任何写端点）。"""
@@ -2062,15 +2146,24 @@ class QianjiClient:
         return {"csv": bills_to_csv(rows, self._merged_categories(pulled["categories"])),
                 "count": len(rows)}
 
-    def find_duplicate_bills(self, bookid="-1"):
+    def find_duplicate_bills(self, bookid="-1", limit=None, offset=0):
         """重复账单检测（纯本地）：同账本/同日/同类型/同金额/同分类/同备注。"""
         from .stats import find_duplicates_local
 
         pulled = self.sync_pull_all(str(bookid))
         filter_id = None if str(bookid) == "-1" else str(bookid)
         groups = find_duplicates_local(pulled["bills"], bookid=filter_id)
-        return {"groups": groups, "group_count": len(groups),
-                "bill_count": sum(g["count"] for g in groups)}
+        total_groups = len(groups)
+        offset = _validate_result_window(offset, "offset")
+        if limit is not None:
+            limit = _validate_result_window(limit, "limit", minimum=1,
+                                            maximum=SEARCH_MAX_LIMIT)
+        shown = groups[offset:offset + limit] if limit is not None else groups[offset:]
+        return {"groups": shown, "group_count": total_groups,
+                "bill_count": sum(g["count"] for g in groups),
+                "returned_group_count": len(shown),
+                "offset": offset, "limit": limit,
+                "truncated": len(shown) < total_groups}
 
     # ---------- 分类进阶：批量创建 / 迁移 / 改层级 / 删除前检查 / 图标库 ----------
     def create_categories(self, names, cate_type=0, bookid="-1", parent_id=None):
@@ -3362,6 +3455,12 @@ class QianjiClient:
                 "IMPORT_TOO_LARGE",
                 f"导入文件超过 {IMPORT_MAX_BYTES // (1024 * 1024)}MB 上限")
         boundary = "----qianji-" + secrets.token_hex(16)
+        for name, value in (("token", token), ("key", key)):
+            if not isinstance(value, str) or not value:
+                raise QianjiError("PARAM", f"七牛 {name} 不能为空")
+            if any(ch in value for ch in "\r\n\x00") or boundary in value:
+                raise QianjiError(
+                    "PARAM", f"七牛 {name} 包含非法控制字符或 multipart 边界")
 
         def field(name, value):
             return (

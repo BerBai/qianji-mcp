@@ -23,6 +23,10 @@ on:
         description: "恢复模式：已存在、待补建或补传资产的 tag（如 v0.11.1）；正常发版留空"
         required: false
         type: string
+      confirm_source_review:
+        description: "确认已复核 LICENSE/source 授权状态（工程门禁，不等于法律合规）"
+        required: true
+        type: boolean
 
 permissions:
   contents: read
@@ -46,6 +50,12 @@ jobs:
       commit_sha: ${{ steps.plan.outputs.commit_sha }}
 
     steps:
+      - name: Enforce source/license review gate
+        if: inputs.confirm_source_review != true
+        run: |
+          echo "::error::Release blocked: set confirm_source_review=true only after reviewing LICENSE and source authorization. This is an engineering gate, not a legal conclusion."
+          exit 1
+
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -197,9 +207,32 @@ jobs:
           PY
           sed -n '1,35p' CHANGELOG.md
 
-      - name: Install build tools
+      - name: Install pinned build tools
         if: steps.plan.outputs.should_release == 'true'
-        run: python -m pip install --disable-pip-version-check "build==1.3.0" "twine==6.1.0"
+        run: |
+          python -m pip install --disable-pip-version-check \
+            "build==1.3.0" \
+            "twine==6.1.0" \
+            "setuptools==82.0.0"
+          python -m pip check
+
+      - name: Verify pinned build tool versions
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          python - <<'PY'
+          from importlib.metadata import version
+
+          expected = {
+              "build": "1.3.0",
+              "twine": "6.1.0",
+              "setuptools": "82.0.0",
+          }
+          for package, want in expected.items():
+              got = version(package)
+              if got != want:
+                  raise SystemExit(f"{package} version mismatch: expected {want}, got {got}")
+              print(f"{package}=={got}")
+          PY
 
       - name: Run offline tests
         if: steps.plan.outputs.should_release == 'true'
@@ -211,7 +244,7 @@ jobs:
 
       - name: Build distributions
         if: steps.plan.outputs.should_release == 'true'
-        run: python -m build
+        run: python -m build --no-isolation
 
       - name: Check distributions
         if: steps.plan.outputs.should_release == 'true'
@@ -240,7 +273,7 @@ jobs:
           response = json.loads(Path("/tmp/qianji-mcp-initialize.json").read_text(encoding="utf-8"))
           assert response["jsonrpc"] == "2.0"
           assert response["id"] == 1
-          assert response["result"]["serverInfo"]["name"] == "qianji"
+          assert response["result"]["serverInfo"]["name"] == "qianji-mcp-unofficial"
           print("MCP initialize smoke test passed")
           PY
 
@@ -260,7 +293,7 @@ jobs:
           response = json.loads(Path("/tmp/qianji-mcp-sdist-initialize.json").read_text(encoding="utf-8"))
           assert response["jsonrpc"] == "2.0"
           assert response["id"] == 1
-          assert response["result"]["serverInfo"]["name"] == "qianji"
+          assert response["result"]["serverInfo"]["name"] == "qianji-mcp-unofficial"
           print("MCP sdist initialize smoke test passed")
           PY
 
@@ -287,6 +320,9 @@ jobs:
     if: needs.build.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The release environment must require independent approval:
+    # prevent_self_review=true and can_admins_bypass=false.
+    # The source-review input above is an engineering gate, not legal compliance.
     environment: release
     permissions:
       contents: write
@@ -403,59 +439,100 @@ jobs:
               --notes-file /tmp/release-notes.md
           fi
 
-      - name: Upload missing release assets and verify sizes
+      - name: Upload or repair release assets by SHA256
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
         run: |
-          gh release view "$RELEASE_TAG" --json assets > /tmp/release-assets-before.json
           python - <<'PY'
+          import hashlib
           import json
           import os
           import subprocess
+          import tempfile
           from pathlib import Path
 
           tag = os.environ["RELEASE_TAG"]
-          existing = json.loads(Path("/tmp/release-assets-before.json").read_text(encoding="utf-8"))["assets"]
-          existing_by_name = {asset["name"]: asset for asset in existing}
+          recovery = os.environ.get("RECOVERY") == "true"
 
-          for path in sorted(Path("dist").iterdir()):
+          def sha256(path):
+              digest = hashlib.sha256()
+              with Path(path).open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def remote_assets():
+              output = subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "assets"],
+                  text=True,
+              )
+              return {asset["name"]: asset for asset in json.loads(output)["assets"]}
+
+          def download(name, directory):
+              subprocess.run(
+                  [
+                      "gh",
+                      "release",
+                      "download",
+                      tag,
+                      "--pattern",
+                      name,
+                      "--dir",
+                      str(directory),
+                      "--clobber",
+                  ],
+                  check=True,
+              )
+              path = Path(directory) / name
               if not path.is_file():
-                  continue
-              name = path.name
-              asset = existing_by_name.get(name)
-              if asset is None:
-                  print(f"Uploading missing asset: {name}")
-                  subprocess.run(["gh", "release", "upload", tag, str(path)], check=True)
-              elif int(asset.get("size", -1)) != path.stat().st_size:
-                  raise SystemExit(
-                      f"Release asset size mismatch for {name}: remote={asset.get('size')} local={path.stat().st_size}"
-                  )
-              else:
-                  print(f"Asset already present: {name}")
+                  raise SystemExit(f"Downloaded asset is missing: {name}")
+              return path
 
-          assets_after = subprocess.check_output(
-              ["gh", "release", "view", tag, "--json", "assets"],
-              text=True,
-          )
-          after = json.loads(assets_after)["assets"]
-          after_by_name = {asset["name"]: asset for asset in after}
-          expected = {path.name: path.stat().st_size for path in Path("dist").iterdir() if path.is_file()}
-          missing = sorted(set(expected) - set(after_by_name))
-          if missing:
-              raise SystemExit(f"Release assets still missing after upload: {missing}")
-          for name, size in expected.items():
-              if int(after_by_name[name].get("size", -1)) != size:
-                  raise SystemExit(f"Release asset verification failed for {name}")
-          print(f"Verified {len(expected)} release assets")
+          with tempfile.TemporaryDirectory() as tmp:
+              tmpdir = Path(tmp)
+              for local in sorted(Path("dist").iterdir()):
+                  if not local.is_file():
+                      continue
+                  remote = remote_assets().get(local.name)
+                  if remote is not None:
+                      remote_path = download(local.name, tmpdir)
+                      local_hash = sha256(local)
+                      remote_hash = sha256(remote_path)
+                      if local_hash != remote_hash:
+                          if not recovery:
+                              raise SystemExit(
+                                  f"Asset content mismatch for {local.name}: "
+                                  f"local={local_hash} remote={remote_hash}; recovery mode is required"
+                              )
+                          print(f"Replacing mismatched asset in recovery mode: {local.name}")
+                          subprocess.run(
+                              ["gh", "release", "delete-asset", tag, local.name, "--yes"],
+                              check=True,
+                          )
+                          remote = None
+                      else:
+                          print(f"Asset already matches SHA256: {local.name}")
+
+                  if remote is None:
+                      print(f"Uploading asset: {local.name}")
+                      subprocess.run(["gh", "release", "upload", tag, str(local)], check=True)
+
+              expected = {
+                  path.name: sha256(path)
+                  for path in Path("dist").iterdir()
+                  if path.is_file()
+              }
+              for name, local_hash in expected.items():
+                  remote_path = download(name, tmpdir)
+                  remote_hash = sha256(remote_path)
+                  if remote_hash != local_hash:
+                      raise SystemExit(
+                          f"Release asset verification failed for {name}: "
+                          f"local={local_hash} remote={remote_hash}"
+                      )
+              print(f"Verified {len(expected)} release assets by SHA256")
           PY
-
-          TMP_ASSETS=$(mktemp -d)
-          for file in dist/*; do
-            name=$(basename "$file")
-            gh release download "$RELEASE_TAG" --pattern "$name" --dir "$TMP_ASSETS"
-            cmp --silent "$file" "$TMP_ASSETS/$name"
-            echo "Downloaded asset matches local file: $name"
-          done
 
       - name: Publish draft release
         env:
