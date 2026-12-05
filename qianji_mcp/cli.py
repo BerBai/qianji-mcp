@@ -339,14 +339,22 @@ def _card_type_arg(value):
         return value
 
 
-def emit(args, payload, human_text):
+def emit_json(args, payload):
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def emit_text(args, human_text):
+    lines = [_clean_for_terminal(line)
+             for line in str(human_text).splitlines()]
+    print("\n".join(lines))
+
+
+def emit(args, payload, human_text):
+    if getattr(args, "json", False):
+        emit_json(args, payload)
     else:
-        lines = [_clean_for_terminal(line)
-                 for line in str(human_text).splitlines()]
-        # 人读输出已清洗；此处的 payload 由各命令显式选择。
-        print("\n".join(lines))  # codeql[python/clear-text-logging-of-sensitive-information]
+        emit_text(args, human_text)
 
 
 def cmd_status(client, args):
