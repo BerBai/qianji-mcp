@@ -346,8 +346,7 @@ def emit(args, payload, human_text):
         lines = [_clean_for_terminal(line)
                  for line in str(human_text).splitlines()]
         # 人读输出已清洗；此处的 payload 由各命令显式选择。
-        # codeql[python/clear-text-logging-of-sensitive-information]
-        print("\n".join(lines))
+        print("\n".join(lines))  # codeql[python/clear-text-logging-of-sensitive-information]
 
 
 def cmd_status(client, args):
