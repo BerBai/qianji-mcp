@@ -350,6 +350,35 @@ class McpPrivacyTest(unittest.TestCase):
         self.assertEqual(stats["by_category"][0]["name"], "餐饮")
         self.assertTrue(stats["untrusted_data"])
 
+    def test_stats_payload_is_recursively_cleaned_before_serialization(self):
+        bad_id = "bad\ud800id"
+
+        class StatsSurrogateStub:
+            def sync_pull_all(self, bookid="-1"):
+                return {
+                    "bills": [{
+                        "id": "1", "bookid": "-1", "cateid": bad_id,
+                        "type": 0, "money": "1.00", "time": TS_NOV,
+                    }],
+                    "categories": [{
+                        "id": bad_id, "bookid": "-1", "name": "x",
+                        "parentid": "-1", "type": 0, "level": 1,
+                    }],
+                    "deletes": [], "cursors": {},
+                }
+
+            def list_categories(self, bookid=None):
+                return []
+
+        with mock.patch.object(
+                mcp_server, "get_client", lambda: StatsSurrogateStub()):
+            stats = mcp_server.tool_stats({})
+            result_text = mcp_server.make_result(stats)["content"][0]["text"]
+        self.assertNotIn("\ud800", json.dumps(stats, ensure_ascii=True))
+        self.assertTrue(result_text.isascii())
+        self.assertNotIn("\ud800", json.loads(result_text)["by_category"][0]["id"])
+        result_text.encode("utf-8")
+
     def test_search_and_duplicates_have_bounded_paging(self):
         class PagingStub:
             def search_bills(self, keyword, bookid="-1",
@@ -991,6 +1020,10 @@ class McpValidationTest(unittest.TestCase):
     def _error_text(response):
         return response["result"]["content"][0]["text"]
 
+    @classmethod
+    def _error_message(cls, response):
+        return json.loads(cls._error_text(response))["error"]["message"]
+
     def test_boolean_strings_and_numbers_are_rejected(self):
         with mock.patch.object(
                 mcp_server, "get_client",
@@ -1046,7 +1079,7 @@ class McpValidationTest(unittest.TestCase):
                 side_effect=AssertionError("validation must run first")):
             response = self._call("qianji_search_bills", {"keyword": 123})
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("keyword 必须是字符串", self._error_text(response))
+        self.assertIn("keyword 必须是字符串", self._error_message(response))
         tool = next(t for t in mcp_server.TOOLS
                     if t["name"] == "qianji_create_credit_asset")
         base = {
@@ -1061,7 +1094,7 @@ class McpValidationTest(unittest.TestCase):
     def test_arguments_must_be_object(self):
         response = self._call("qianji_books", [])
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("arguments 必须是对象", self._error_text(response))
+        self.assertIn("arguments 必须是对象", self._error_message(response))
 
     def test_invalid_date_ranges_return_param_before_upstream_access(self):
         with mock.patch.object(
@@ -1077,7 +1110,7 @@ class McpValidationTest(unittest.TestCase):
                 self.assertIn("YYYY-MM-DD", self._error_text(response), tool)
             response = self._call(
                 "qianji_bills", {"from": "2026-11-02", "to": "2026-11-01"})
-            self.assertIn("from 不能晚于 to", self._error_text(response))
+            self.assertIn("from 不能晚于 to", self._error_message(response))
 
     def test_valid_date_ranges_are_normalized_in_outputs(self):
         class DateRangeStub:
@@ -1162,7 +1195,8 @@ class McpProtocolTest(unittest.TestCase):
             "params": {"name": 123, "arguments": {}},
         })
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("name 必须是字符串", response["result"]["content"][0]["text"])
+        payload = json.loads(response["result"]["content"][0]["text"])
+        self.assertIn("name 必须是字符串", payload["error"]["message"])
 
     def test_main_reports_parse_and_invalid_request_and_continues(self):
         stdin = io.StringIO(

@@ -1374,19 +1374,13 @@ def tool_stats(args):
             for c in result["categories"]}
     for c in client.list_categories(bookid=None):
         cats[(str(c.get("bookid")), str(c.get("id")))] = c
-    stats = compute_stats(
+    stats = _clean_output_value(compute_stats(
         result["bills"],
         list(cats.values()),
         date_from=date_from,
         date_to=date_to,
         bookid=str(bookid_arg) if bookid_arg is not None else None,
-    )
-    for item in stats.get("by_category", []):
-        if isinstance(item, dict) and item.get("name") is not None:
-            item["name"] = _clean_untrusted_text(item["name"])
-    range_info = stats.get("range")
-    if isinstance(range_info, dict) and range_info.get("bookid") is not None:
-        range_info["bookid"] = _clean_untrusted_text(range_info["bookid"], 64)
+    ))
     return _mark_untrusted(stats, True)
 
 
@@ -2543,7 +2537,7 @@ def _listed_tool(tool):
 
 def _serialize_limited(payload, limit=_MAX_RESULT_CHARS):
     """按块序列化，超过安全长度时不再保留完整输出。"""
-    encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
+    encoder = json.JSONEncoder(ensure_ascii=True, indent=2)
     chunks = []
     size = 0
     for chunk in encoder.iterencode(payload):
@@ -2568,7 +2562,7 @@ def make_result(payload):
             "max_chars": _MAX_RESULT_CHARS,
             "retry_with": {"arguments": ["limit", "offset"]},
             "untrusted_data": bool(untrusted),
-        }, ensure_ascii=False, indent=2)
+        }, ensure_ascii=True, indent=2)
     return {
         "content": [{"type": "text", "text": text}],
         "isError": False,
@@ -2589,7 +2583,7 @@ def make_error(code, message):
     return {
         "content": [{
             "type": "text",
-            "text": json.dumps(payload, ensure_ascii=False, indent=2),
+            "text": json.dumps(payload, ensure_ascii=True, indent=2),
         }],
         "isError": True,
     }
@@ -2836,7 +2830,7 @@ def main():
             break
         response = _process_line(raw)
         if response is not None:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(response, ensure_ascii=True) + "\n")
             sys.stdout.flush()
         if _line_oversized(raw) and not raw.endswith(b"\n" if isinstance(raw, bytes) else "\n"):
             _drain_line(stream, isinstance(raw, bytes))
