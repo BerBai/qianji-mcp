@@ -635,6 +635,9 @@ def _default_min_interval():
 
 
 class QianjiClient:
+    _budget_scope_locks = {}
+    _budget_scope_locks_guard = threading.Lock()
+
     def __init__(self, session=None, fetcher=None, now_ms=None,
                  min_interval=None, sleeper=None, clock=None, pace_key=None):
         # session: {"uid": str, "utoken": str, "devid": str}
@@ -4918,6 +4921,23 @@ class QianjiClient:
         data = self.call("/budget/list", {"bookid": str(bookid), "flts": flts})
         return require_list(data, "list")
 
+    @classmethod
+    def _budget_scope_lock(cls, bookid, flts):
+        """进程内按 (bookid, flts) 串行化全量替换写操作。"""
+        key = (str(bookid), str(flts))
+        with cls._budget_scope_locks_guard:
+            lock = cls._budget_scope_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                cls._budget_scope_locks[key] = lock
+            return lock
+
+    @staticmethod
+    def _budget_snapshot(rows):
+        """预算范围快照：用于提交前检测读后写之间的并发变化。"""
+        return json.dumps(rows, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":"))
+
     @staticmethod
     def _budget_api_row(row):
         """Budget.toAPIJson() 口径：Gson 树去掉 category 与 createtime
@@ -4986,58 +5006,78 @@ class QianjiClient:
         self._require_member("预算")
         amount = self._validate_money(money)
         flts, type_code, typeinfo = self._budget_period(kind, year, month)
-        rows = self._budget_raw_rows(bookid, flts)
-        target = self._budget_target(rows, cateid)
-        target_bid = str(target.get("budgetid")) if target is not None else None
-        others_before = {
-            str(r.get("budgetid")): str(r.get("money"))
-            for r in rows if target is None
-            or str(r.get("budgetid")) != target_bid}
-        changelist = []
-        for row in rows:
-            api_row = self._budget_api_row(row)
-            if row is target:
-                api_row["money"] = float(amount)
-            changelist.append(api_row)
-        if target is None:
-            user = self.user_profile().get("user") or {}
-            changelist.append({
-                "bookid": str(bookid),
-                "cateid": str(cateid) if cateid is not None else "-1",
-                "flag": 1 if cateid is None else 2,
-                "type": type_code, "typeinfo": typeinfo,
-                "money": float(amount), "count": 0, "used": 0,
-                "userid": str(user.get("id") or self.session.get("uid", "")),
-                "notbudget": 0, "totalCateLimit": 0, "totalCateUsed": 0})
-        self.call("/budget/submitv2", {
-            "bookid": str(bookid), "flts": flts,
-            "changelist": json.dumps(changelist, ensure_ascii=False)})
-        after = self._budget_raw_rows(bookid, flts)
-        problems = []
-        new_target = self._budget_target(after, cateid)
-        if new_target is None:
-            problems.append("回拉未找到目标预算行")
-        else:
+        with self._budget_scope_lock(bookid, flts):
+            rows = self._budget_raw_rows(bookid, flts)
+            initial_snapshot = self._budget_snapshot(rows)
+            target = self._budget_target(rows, cateid)
+            target_bid = str(target.get("budgetid")) if target is not None else None
+            others_before = {
+                str(r.get("budgetid")): str(r.get("money"))
+                for r in rows if target is None
+                or str(r.get("budgetid")) != target_bid}
+            user = None
+            if target is None:
+                user = self.user_profile().get("user") or {}
+            checked_rows = self._budget_raw_rows(bookid, flts)
+            if self._budget_snapshot(checked_rows) != initial_snapshot:
+                raise QianjiError(
+                    "BUDGET_CONCURRENT_MODIFICATION",
+                    "预算范围在读取后、提交前发生并发变化；已中止全量替换，"
+                    "请重新读取后再操作",
+                    bookid=str(bookid), flts=flts, retryable=True)
+            changelist = []
+            for row in checked_rows:
+                api_row = self._budget_api_row(row)
+                if target is not None and \
+                        str(row.get("budgetid")) == target_bid:
+                    api_row["money"] = float(amount)
+                changelist.append(api_row)
+            if target is None:
+                changelist.append({
+                    "bookid": str(bookid),
+                    "cateid": str(cateid) if cateid is not None else "-1",
+                    "flag": 1 if cateid is None else 2,
+                    "type": type_code, "typeinfo": typeinfo,
+                    "money": float(amount), "count": 0, "used": 0,
+                    "userid": str(user.get("id") or self.session.get("uid", "")),
+                    "notbudget": 0, "totalCateLimit": 0, "totalCateUsed": 0})
+            self.call("/budget/submitv2", {
+                "bookid": str(bookid), "flts": flts,
+                "changelist": json.dumps(changelist, ensure_ascii=False)})
             try:
-                if Decimal(str(new_target.get("money"))) != amount:
+                after = self._budget_raw_rows(bookid, flts)
+            except QianjiError as exc:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED",
+                    "预算写入已被上游接受，但后置回拉失败；请先核查，不要直接重试"
+                    f"（{exc.code}: {exc.message}）",
+                    bookid=str(bookid), flts=flts, retryable=False) from exc
+            problems = []
+            new_target = self._budget_target(after, cateid)
+            if new_target is None:
+                problems.append("回拉未找到目标预算行")
+            else:
+                try:
+                    if Decimal(str(new_target.get("money"))) != amount:
+                        problems.append(
+                            f"money 回拉 {new_target.get('money')} ≠ 提交 {amount}")
+                except InvalidOperation:
                     problems.append(
-                        f"money 回拉 {new_target.get('money')} ≠ 提交 {amount}")
-            except InvalidOperation:
-                problems.append(f"money 回拉值无效：{new_target.get('money')}")
-        others_after = {
-            str(r.get("budgetid")): str(r.get("money"))
-            for r in after if new_target is None
-            or str(r.get("budgetid")) != str(new_target.get("budgetid"))}
-        if others_after != others_before:
-            problems.append("其余预算行在提交后发生变化（全量替换可能误清）")
-        if problems:
-            raise QianjiError(
-                "WRITE_UNCONFIRMED", "预算回拉核验失败：" + "；".join(problems))
-        return {"bookid": str(bookid),
-                "cateid": str(cateid) if cateid is not None else None,
-                "money": format(amount, "f"),
-                "budgetid": str(new_target.get("budgetid")),
-                "rows": len(after), "verified": True}
+                        f"money 回拉值无效：{new_target.get('money')}")
+            others_after = {
+                str(r.get("budgetid")): str(r.get("money"))
+                for r in after if new_target is None
+                or str(r.get("budgetid")) != str(new_target.get("budgetid"))}
+            if others_after != others_before:
+                problems.append("其余预算行在提交后发生变化（全量替换可能误清）")
+            if problems:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED", "预算回拉核验失败：" + "；".join(problems))
+            return {"bookid": str(bookid),
+                    "cateid": str(cateid) if cateid is not None else None,
+                    "money": format(amount, "f"),
+                    "budgetid": str(new_target.get("budgetid")),
+                    "rows": len(after), "verified": True}
 
     def budget_delete(self, bookid="-1", cateid=None, kind="month",
                       year=None, month=None):
@@ -5052,29 +5092,53 @@ class QianjiClient:
         """
         self._require_member("预算")
         flts, _type, _info = self._budget_period(kind, year, month)
-        rows = self._budget_raw_rows(bookid, flts)
-        target = self._budget_target(rows, cateid)
-        if target is None:
-            raise QianjiError("BUDGET_NOT_FOUND", "该范围内没有这条预算可删")
-        rest = [r for r in rows if r is not target]
-        before = {str(r.get("budgetid")): str(r.get("money")) for r in rest}
-        changelist = [self._budget_api_row(r) for r in rest]
-        self.call("/budget/submitv2", {
-            "bookid": str(bookid), "flts": flts,
-            "changelist": json.dumps(changelist, ensure_ascii=False)})
-        after = self._budget_raw_rows(bookid, flts)
-        problems = []
-        if self._budget_target(after, cateid) is not None:
-            problems.append("删除后回拉仍能查到目标预算行")
-        after_map = {str(r.get("budgetid")): str(r.get("money")) for r in after}
-        if after_map != before:
-            problems.append("其余预算行在提交后发生变化（全量替换可能误清）")
-        if problems:
-            raise QianjiError(
-                "WRITE_UNCONFIRMED", "预算删除回拉核验失败：" + "；".join(problems))
-        return {"bookid": str(bookid),
-                "cateid": str(cateid) if cateid is not None else None,
-                "deleted": True, "verified": True, "remaining": len(after)}
+        with self._budget_scope_lock(bookid, flts):
+            rows = self._budget_raw_rows(bookid, flts)
+            initial_snapshot = self._budget_snapshot(rows)
+            target = self._budget_target(rows, cateid)
+            if target is None:
+                raise QianjiError("BUDGET_NOT_FOUND", "该范围内没有这条预算可删")
+            rest = [r for r in rows if r is not target]
+            before = {str(r.get("budgetid")): str(r.get("money")) for r in rest}
+            checked_rows = self._budget_raw_rows(bookid, flts)
+            if self._budget_snapshot(checked_rows) != initial_snapshot:
+                raise QianjiError(
+                    "BUDGET_CONCURRENT_MODIFICATION",
+                    "预算范围在读取后、提交前发生并发变化；已中止全量替换，"
+                    "请重新读取后再操作",
+                    bookid=str(bookid), flts=flts, retryable=True)
+            checked_target = self._budget_target(checked_rows, cateid)
+            if checked_target is None:
+                raise QianjiError(
+                    "BUDGET_CONCURRENT_MODIFICATION",
+                    "目标预算在提交前消失；已中止删除", retryable=True)
+            rest = [r for r in checked_rows if r is not checked_target]
+            changelist = [self._budget_api_row(r) for r in rest]
+            self.call("/budget/submitv2", {
+                "bookid": str(bookid), "flts": flts,
+                "changelist": json.dumps(changelist, ensure_ascii=False)})
+            try:
+                after = self._budget_raw_rows(bookid, flts)
+            except QianjiError as exc:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED",
+                    "预算删除已被上游接受，但后置回拉失败；请先核查，不要直接重试"
+                    f"（{exc.code}: {exc.message}）",
+                    bookid=str(bookid), flts=flts, retryable=False) from exc
+            problems = []
+            if self._budget_target(after, cateid) is not None:
+                problems.append("删除后回拉仍能查到目标预算行")
+            after_map = {str(r.get("budgetid")): str(r.get("money"))
+                         for r in after}
+            if after_map != before:
+                problems.append("其余预算行在提交后发生变化（全量替换可能误清）")
+            if problems:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED",
+                    "预算删除回拉核验失败：" + "；".join(problems))
+            return {"bookid": str(bookid),
+                    "cateid": str(cateid) if cateid is not None else None,
+                    "deleted": True, "verified": True, "remaining": len(after)}
 
 
 def require_list(data, field="list"):

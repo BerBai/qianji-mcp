@@ -156,6 +156,8 @@ class FakeServer:
         self.list_ignores_page = False
         self.installments = []
         self.budgets = {}
+        self.budget_reads = 0
+        self.budget_read_mutation = None
         self.deposits = {}
         self.cards = []
         self.user_name = "测试用户"
@@ -512,6 +514,9 @@ class FakeServer:
                 "install": receipt, "bills": bills}})
         if path == "/budget/list":
             key = (form["bookid"][0], form["flts"][0])
+            self.budget_reads += 1
+            if self.budget_reads == 2 and self.budget_read_mutation is not None:
+                self.budget_read_mutation(self, key)
             return json.dumps({"ec": 200, "data": {
                 "list": [dict(r) for r in self.budgets.get(key, [])],
                 "daystats": None}})
@@ -1841,6 +1846,52 @@ class BudgetWriteTest(unittest.TestCase):
             with self.assertRaises(QianjiError):
                 call()
         self.assertNotIn("/budget/submitv2", server.calls)
+
+    def test_set_aborts_when_budget_is_added_before_submit(self):
+        client, server = server_client([])
+        self._seed(server)
+
+        def add_concurrent(_server, key):
+            _server.budgets[key].append({
+                "budgetid": "b3", "bookid": "-1", "cateid": "20",
+                "flag": "2", "type": "1", "typeinfo": "2027,1",
+                "money": "200", "used": "0", "count": "0",
+                "userid": "u-test", "notbudget": "0",
+            })
+
+        server.budget_read_mutation = add_concurrent
+        with self.assertRaises(QianjiError) as ctx:
+            client.budget_set(bookid="-1", money="1200", cateid="10",
+                              kind="month", year=2027, month=1)
+        self.assertEqual(ctx.exception.code, "BUDGET_CONCURRENT_MODIFICATION")
+        self.assertTrue(ctx.exception.details["retryable"])
+        self.assertNotIn("/budget/submitv2", server.calls)
+
+    def test_delete_aborts_when_budget_is_removed_before_submit(self):
+        client, server = server_client([])
+        self._seed(server)
+
+        def remove_concurrent(_server, key):
+            _server.budgets[key] = [
+                row for row in _server.budgets[key]
+                if row["budgetid"] != "b2"]
+
+        server.budget_read_mutation = remove_concurrent
+        with self.assertRaises(QianjiError) as ctx:
+            client.budget_delete(bookid="-1", cateid="10",
+                                 kind="month", year=2027, month=1)
+        self.assertEqual(ctx.exception.code, "BUDGET_CONCURRENT_MODIFICATION")
+        self.assertNotIn("/budget/submitv2", server.calls)
+
+    def test_budget_scope_lock_is_shared_across_client_instances(self):
+        first, _ = server_client([])
+        second, _ = server_client([])
+        self.assertIs(
+            first._budget_scope_lock("-1", self.FLTS),
+            second._budget_scope_lock("-1", self.FLTS))
+        self.assertIsNot(
+            first._budget_scope_lock("-1", self.FLTS),
+            first._budget_scope_lock("-1", json.dumps({"month": "2027,2"})))
 
 
 class ReadonlyResearchTest(unittest.TestCase):
