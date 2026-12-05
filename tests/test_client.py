@@ -494,6 +494,21 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
         self.assertEqual(len(fake.calls), 1)
 
+    def test_paged_list_fails_closed_after_fifty_full_pages(self):
+        calls = {"n": 0}
+
+        def fetcher(_url, _headers, _body):
+            calls["n"] += 1
+            return envelope({"list": [{"id": str(calls["n"])}]})
+
+        client = QianjiClient(
+            session={"uid": "u", "utoken": "t", "devid": "d"},
+            fetcher=fetcher, sleeper=lambda _s: None)
+        with self.assertRaises(QianjiError) as ctx:
+            client._paged_list("/repeat_task/list")
+        self.assertEqual(ctx.exception.code, "PAGINATION_LIMIT")
+        self.assertEqual(calls["n"], 50)
+
 
 class SessionStoreSecurityTest(unittest.TestCase):
     def test_write_json_secures_directory_and_file(self):

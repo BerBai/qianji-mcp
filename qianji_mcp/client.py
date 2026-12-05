@@ -4675,6 +4675,11 @@ class QianjiClient:
             rows.extend(fresh)
             if not fresh:
                 break
+        else:
+            raise QianjiError(
+                "PAGINATION_LIMIT",
+                f"{path} 第 50 页仍有新数据，已中止以免返回不完整列表",
+                path=path, page=50, returned=len(rows))
         return rows
 
     def list_repeat_tasks(self):
