@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -47,6 +48,11 @@ class BuildToolPinTest(unittest.TestCase):
                 version_lookup=lambda name: "999" if name == "build" else "0",
             )
         self.assertIn("build: expected", str(caught.exception))
+
+    def test_python39_bootstrap_fallback_does_not_require_tomli(self):
+        with mock.patch.object(check_build_tools, "tomllib", None):
+            pins = check_build_tools.load_pinned_versions(ROOT / "pyproject.toml")
+        self.assertEqual(pins["setuptools"], "82.0.1")
 
     def test_missing_and_duplicate_pins_fail_closed(self):
         template = """\

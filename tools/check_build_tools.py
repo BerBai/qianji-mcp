@@ -8,6 +8,7 @@ map that can drift after a Dependabot update.
 """
 
 import argparse
+import ast
 import re
 import sys
 from importlib import metadata
@@ -15,14 +16,8 @@ from pathlib import Path
 
 try:  # Python 3.11+
     import tomllib
-except ImportError:  # pragma: no cover - exercised by the Python 3.9 job
-    try:
-        import tomli as tomllib
-    except ImportError as exc:  # pragma: no cover - environment error
-        raise SystemExit(
-            "check_build_tools.py requires tomllib (Python 3.11+) or tomli "
-            "(install the project's dev extra on Python 3.9/3.10)"
-        ) from exc
+except ImportError:  # Python 3.9/3.10: fallback parser below
+    tomllib = None
 
 
 BUILD_TOOLS = ("build", "twine", "setuptools")
@@ -40,14 +35,45 @@ def _normalize(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _fallback_dev_requirements(path):
+    """Parse the simple dev string-list used by this repository without TOML deps."""
+
+    text = path.read_text(encoding="utf-8")
+    section = re.search(
+        r"(?ms)^\[project\.optional-dependencies\]\s*$\n(.*?)(?=^\[|\Z)",
+        text,
+    )
+    if section is None:
+        raise BuildToolError(f"cannot find [project.optional-dependencies] in {path}")
+    dev = re.search(r"(?ms)^dev\s*=\s*\[(.*?)\]", section.group(1))
+    if dev is None:
+        raise BuildToolError(f"cannot find dev dependency list in {path}")
+    requirements = []
+    for raw_line in dev.group(1).splitlines():
+        line = raw_line.split("#", 1)[0].strip().rstrip(",").strip()
+        if not line:
+            continue
+        try:
+            value = ast.literal_eval(line)
+        except (SyntaxError, ValueError) as exc:
+            raise BuildToolError(f"invalid dev dependency line in {path}: {raw_line!r}") from exc
+        if not isinstance(value, str):
+            raise BuildToolError(f"dev dependency must be a string in {path}: {raw_line!r}")
+        requirements.append(value)
+    return requirements
+
+
 def load_pinned_versions(pyproject_path):
     """Return the exact build-tool pins from the dev dependency group."""
 
     path = Path(pyproject_path)
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        requirements = data["project"]["optional-dependencies"]["dev"]
-    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as exc:
+        if tomllib is None:
+            requirements = _fallback_dev_requirements(path)
+        else:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            requirements = data["project"]["optional-dependencies"]["dev"]
+    except (OSError, KeyError, TypeError, ValueError) as exc:
         raise BuildToolError(f"cannot read dev dependencies from {path}: {exc}") from exc
 
     wanted = {_normalize(name) for name in BUILD_TOOLS}
