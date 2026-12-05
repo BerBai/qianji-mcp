@@ -2960,6 +2960,27 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
         self.assertFalse(out["verified"])
         self.assertIn("仍存在", out["error"])
 
+    def test_saving_cancel_only_verifies_target_plan_transactions(self):
+        client, server = server_client([])
+        before = [
+            {"planid": "target", "transactions": [
+                {"transid": "dep1", "amount": "10"}]},
+            {"planid": "other", "transactions": [
+                {"transid": "dep2", "amount": "20"}]},
+        ]
+        after = [
+            {"planid": "target"},
+            {"planid": "other", "transactions": [
+                {"transid": "dep2", "amount": "20"}]},
+        ]
+        with mock.patch.object(
+                client, "list_saving_plans", side_effect=[before, after]):
+            out = client.saving_cancel_deposit("dep1")
+        self.assertTrue(out["confirmed"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["error_code"], "WRITE_UNCONFIRMED")
+        self.assertIn("原目标计划", out["error"])
+
     def test_saving_rule_missing_critical_field_rejected_before_submit(self):
         client, server = server_client([])
         with self.assertRaises(QianjiError) as ctx:

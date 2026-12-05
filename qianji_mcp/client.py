@@ -2925,6 +2925,7 @@ class QianjiClient:
         before = self.list_saving_plans()
         found = False
         saw_transactions = False
+        target_plan_id = None
         for plan in before:
             trans = plan.get("transactions")
             if not isinstance(trans, list):
@@ -2934,6 +2935,7 @@ class QianjiClient:
                    and str(t.get("transid") or t.get("id")) == str(deposit_id)
                    for t in trans):
                 found = True
+                target_plan_id = self._saving_plan_id(plan)
                 break
         if not saw_transactions:
             raise QianjiError(
@@ -2943,24 +2945,27 @@ class QianjiClient:
             raise QianjiError("SAVING_DEPOSIT_NOT_FOUND", "存入记录不存在")
         data = self.call("/saving/canceldeposit", {"did": str(deposit_id)})
         after = self.list_saving_plans()
-        after_trans_known = False
-        for plan in after:
-            trans = plan.get("transactions")
-            if not isinstance(trans, list):
-                continue
-            after_trans_known = True
-            if any(isinstance(t, dict)
-                   and str(t.get("transid") or t.get("id")) == str(deposit_id)
-                   for t in trans):
-                return {"deposit_id": str(deposit_id), "result": data,
-                        "verified": False, "confirmed": True,
-                        "error_code": "WRITE_UNCONFIRMED",
-                        "error": "取消已提交，但回拉 transactions 仍存在该记录"}
-        if not after_trans_known:
+        target_after = next(
+            (plan for plan in after
+             if self._saving_plan_id(plan) == str(target_plan_id)), None)
+        if target_after is None:
             return {"deposit_id": str(deposit_id), "result": data,
                     "verified": False, "confirmed": True,
                     "error_code": "WRITE_UNCONFIRMED",
-                    "error": "取消已提交，但回拉计划列表缺少 transactions，无法核验"}
+                    "error": "取消已提交，但回拉找不到原目标计划，无法核验"}
+        trans = target_after.get("transactions")
+        if not isinstance(trans, list):
+            return {"deposit_id": str(deposit_id), "result": data,
+                    "verified": False, "confirmed": True,
+                    "error_code": "WRITE_UNCONFIRMED",
+                    "error": "取消已提交，但原目标计划缺少 transactions，无法核验"}
+        if any(isinstance(t, dict)
+               and str(t.get("transid") or t.get("id")) == str(deposit_id)
+               for t in trans):
+            return {"deposit_id": str(deposit_id), "result": data,
+                    "verified": False, "confirmed": True,
+                    "error_code": "WRITE_UNCONFIRMED",
+                    "error": "取消已提交，但原目标计划 transactions 仍存在该记录"}
         return {"deposit_id": str(deposit_id), "result": data,
                 "verified": True, "status": "write_verified"}
 
