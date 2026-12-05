@@ -41,7 +41,10 @@ from .session_store import (
     load_session,
     save_session,
 )
-from .stats import compute_stats, bill_date, TYPE_LABELS
+from .stats import (
+    TYPE_LABELS, bill_date, compute_stats, _category_name, _category_names,
+    validate_date_range,
+)
 
 _ADVANCED_COMMANDS = frozenset({
     "budget-set", "budget-delete", "loan-add", "loan-finish",
@@ -468,7 +471,11 @@ def month_range(month_str):
 def resolve_range(args):
     if getattr(args, "month", None):
         return month_range(args.month)
-    return getattr(args, "from_date", None), getattr(args, "to_date", None)
+    try:
+        return validate_date_range(
+            getattr(args, "from_date", None), getattr(args, "to_date", None))
+    except ValueError as exc:
+        raise QianjiError("PERIOD", str(exc)) from exc
 
 
 def resolve_book(client, book_arg):
@@ -555,12 +562,13 @@ def _pull(client, args):
 
 
 def cmd_bills(client, args):
+    if args.limit < 0:
+        raise QianjiError("PARAM", "--limit 不能为负数")
     result, filter_id = _pull(client, args)
     date_from, date_to = resolve_range(args)
     # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
-    cats = {str(c.get("id")): c.get("name") for c in result["categories"]}
-    for c in client.list_categories(bookid=None):
-        cats[str(c.get("id"))] = c.get("name")
+    cats = _category_names(
+        list(result["categories"]) + list(client.list_categories(bookid=None)))
     rows = []
     for b in result["bills"]:
         if filter_id is not None and str(b.get("bookid")) != filter_id:
@@ -578,7 +586,7 @@ def cmd_bills(client, args):
     payload_list = []
     for b, d in shown:
         label = TYPE_LABELS.get(b["type"], f"类型{b['type']}")
-        cate = cats.get(str(b.get("cateid")), "")
+        cate = _category_name(cats, b.get("bookid"), b.get("cateid"))
         desc = b.get("desc") or b.get("remark") or ""
         lines.append(
             f"{d}  {_clean_for_terminal(label, 40):<6} "

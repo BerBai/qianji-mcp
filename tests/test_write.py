@@ -2,6 +2,8 @@
 """写入（新建账单）离线测试：假传输层捕获载荷，不连真实账号。"""
 import json
 import sys
+import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
@@ -209,6 +211,7 @@ class FakeServer:
         self.repeat_submit_ignore = set()
         self.asset_update_ignore = set()
         self.card_update_ignore = set()
+        self.card_create_ignore = set()
         self.tag_update_ignore = set()
         self.tag_archive_noop = False
         self.category_submitmultiple_skip = set()
@@ -679,6 +682,8 @@ class FakeServer:
             card["id"] = str(194000 + len(self.cards) + 1)
             card["cardno"] = " ".join(
                 card["cardno"][i:i + 4] for i in range(0, len(card["cardno"]), 4))
+            for key in self.card_create_ignore:
+                card[key] = "WRONG"
             self.cards.append(card)
             return json.dumps({"ec": 200, "data": dict(card)})
         if path == "/usercard/delete":
@@ -1227,6 +1232,25 @@ class CurrencyBatchTest(unittest.TestCase):
         assets = {x["id"]: x for x in client.list_assets()}
         self.assertEqual(Decimal(assets[a["id"]]["money"]), Decimal("100"))
         self.assertEqual(Decimal(assets[b["id"]]["money"]), Decimal("147.5"))
+
+    def test_transfer_post_accept_pull_failure_is_unconfirmed(self):
+        client, _server = server_client([])
+        a, b = self._two_assets(client)
+        original_call_once = client._call_once
+
+        def call_once(path, body=None):
+            if path == "/syncv2/pull":
+                raise QianjiError("UPSTREAM_UNCERTAIN", "pull timed out")
+            return original_call_once(path, body)
+
+        with mock.patch.object(client, "_call_once", side_effect=call_once):
+            with self.assertRaises(QianjiError) as ctx:
+                client.create_transfer("-1", a["id"], b["id"], "30")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_UNCONFIRMED")
+        self.assertEqual(exc.details["write_path"], "/bill/syncall")
+        self.assertEqual(exc.details["read_path"], "/syncv2/pull")
+        self.assertFalse(exc.details["retryable"])
 
     def test_transfer_fee_and_discount_conflict(self):
         client, _ = server_client([])
@@ -2012,12 +2036,30 @@ class BudgetWriteTest(unittest.TestCase):
     def test_budget_scope_lock_is_shared_across_client_instances(self):
         first, _ = server_client([])
         second, _ = server_client([])
-        self.assertIs(
-            first._budget_scope_lock("-1", self.FLTS),
-            second._budget_scope_lock("-1", self.FLTS))
-        self.assertIsNot(
-            first._budget_scope_lock("-1", self.FLTS),
-            first._budget_scope_lock("-1", json.dumps({"month": "2027,2"})))
+        entered = threading.Event()
+        release = threading.Event()
+        acquired = threading.Event()
+
+        def hold_first():
+            with first._budget_scope_lock("-1", self.FLTS):
+                entered.set()
+                release.wait(2)
+
+        def acquire_second():
+            with second._budget_scope_lock("-1", self.FLTS):
+                acquired.set()
+
+        holder = threading.Thread(target=hold_first)
+        waiter = threading.Thread(target=acquire_second)
+        holder.start()
+        self.assertTrue(entered.wait(1))
+        waiter.start()
+        time.sleep(0.05)
+        self.assertFalse(acquired.is_set())
+        release.set()
+        holder.join(2)
+        waiter.join(2)
+        self.assertTrue(acquired.is_set())
 
 
 class ReadonlyResearchTest(unittest.TestCase):
@@ -2251,6 +2293,17 @@ class V080Test(unittest.TestCase):
         out = client.delete_user_card(c1["id"])
         self.assertTrue(out["deleted"])
         self.assertEqual([c["id"] for c in client.list_user_cards()], [c2["id"]])
+
+    def test_usercard_create_verifies_bank_owner_remark_and_images(self):
+        client, server = server_client([])
+        server.card_create_ignore = {"bank", "owner", "remark", "images"}
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_user_card(
+                "6222020200112277", bank="测试银行", owner="张三",
+                remark="新卡", images=["card.png"])
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertFalse(ctx.exception.details["retryable"])
+        self.assertIn("bank", ctx.exception.message)
 
     def test_usercard_update_verifies_bank_owner_remark_and_images(self):
         client, server = server_client([])
@@ -2867,6 +2920,17 @@ class EntitlementGateTest(unittest.TestCase):
         self.assertTrue(out["verified"])
         self.assertIn("/saving/deposit", server.calls)
 
+    def test_saving_delete_bills_requires_scope_verification(self):
+        client, server = server_client([])
+        server.saving_plans = [{
+            "id": "sp1", "name": "计划一", "transactions": [
+                {"transid": "d1", "billid": "b1"}]}]
+        server.store["b1"] = dict(PLAIN_BILL, id="b1")
+        out = client.delete_saving_plan("sp1", delete_bills=True)
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["status"], "delete_accepted_unverified")
+        self.assertEqual(out["remaining_bill_ids"], ["b1"])
+
     def test_free_saving_and_installment_reach_server(self):
         # 2026-12-04 免费测试账号实测坐实：存钱/分期无会员门槛，
         # v0.11.1 摘除前端拦截——免费档位下两族操作应直达服务端。
@@ -3008,6 +3072,24 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
         self.assertEqual(exc.code, "IMPORT_SUBMIT_UNCONFIRMED")
         self.assertFalse(exc.details["retryable"])
         self.assertEqual(exc.details["key"], "importfile/key.csv")
+
+    def test_import_direct_response_without_key_fails_closed(self):
+        client, _server = self._import_client()
+        original_call = client.call
+
+        def call(path, body=None):
+            if path == "/import/submitfile":
+                return {"id": "p-other"}
+            return original_call(path, body)
+
+        with mock.patch.object(client, "call", side_effect=call):
+            with self.assertRaises(QianjiError) as ctx:
+                client.import_submit_file(
+                    "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "IMPORT_SUBMIT_UNCONFIRMED")
+        self.assertEqual(exc.details["candidate_pack_ids"], ["p-other"])
+        self.assertFalse(exc.details["retryable"])
 
     def test_import_async_candidate_without_key_fails_closed(self):
         client, server = self._import_client()

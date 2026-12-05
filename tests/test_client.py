@@ -754,8 +754,11 @@ class CsvExportSecurityTest(unittest.TestCase):
         rows = list(csv.reader(io.StringIO(bills_to_csv(bills, categories))))
         exported = {row[0]: row[5] for row in rows[1:]}
         self.assertEqual(exported, {"1": "A-food", "2": "global-food"})
-        stats = compute_stats(bills[:1], categories)
-        self.assertEqual(stats["by_category"][0]["name"], "A-food")
+        stats = compute_stats(bills, categories)
+        self.assertEqual(
+            sorted((row["bookid"], row["name"], row["expense"])
+                   for row in stats["by_category"]),
+            [("-1", "global-food", "2.00"), ("A", "A-food", "1.00")])
 
     def test_merged_categories_keeps_same_id_in_different_books(self):
         client = QianjiClient(

@@ -5,7 +5,6 @@
 import argparse
 import email.parser
 import hashlib
-import io
 import re
 import sys
 import tarfile

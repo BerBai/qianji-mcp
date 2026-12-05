@@ -442,6 +442,23 @@ class CliTest(unittest.TestCase):
         self.assertIn("共 3 笔", out)
         self.assertIn("午餐", out)
 
+    def test_bills_rejects_invalid_date_range(self):
+        for argv in (
+                ["bills", "--from", "not-a-date", "--json"],
+                ["bills", "--from", "2026-12-02", "--to", "2026-12-01", "--json"],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = run_cli(argv)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn("PERIOD", err)
+
+    def test_bills_rejects_negative_limit(self):
+        code, out, err = run_cli(["bills", "--limit", "-1", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("--limit", err)
+
     def test_human_output_strips_ansi_and_folds_newlines(self):
         class UnsafeClient(StubClient):
             def sync_pull_all(self, bookid="-1"):

@@ -10,6 +10,7 @@
 """
 from decimal import Decimal
 import datetime
+import re
 
 TZ = datetime.timezone(datetime.timedelta(hours=8))  # Asia/Shanghai
 
@@ -18,6 +19,26 @@ TYPE_LABELS = {0: "支出", 1: "收入", 2: "转账", 3: "信用卡还款", 5: "
 
 def bill_date(ts_seconds: int) -> str:
     return datetime.datetime.fromtimestamp(int(ts_seconds), tz=TZ).strftime("%Y-%m-%d")
+
+
+def validate_date_range(date_from=None, date_to=None):
+    """Validate strict YYYY-MM-DD bounds and return their canonical forms."""
+    parsed = []
+    for label, value in (("from", date_from), ("to", date_to)):
+        if value is None:
+            parsed.append(None)
+            continue
+        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError(f"{label} 必须是 YYYY-MM-DD 格式的真实日期")
+        try:
+            normalized = datetime.date.fromisoformat(value).isoformat()
+        except ValueError as exc:
+            raise ValueError(
+                f"{label} 必须是 YYYY-MM-DD 格式的真实日期") from exc
+        parsed.append(normalized)
+    if parsed[0] is not None and parsed[1] is not None and parsed[0] > parsed[1]:
+        raise ValueError("from 不能晚于 to")
+    return parsed[0], parsed[1]
 
 
 def _root_category(bill, categories_by_key, bills_by_id):
@@ -37,8 +58,16 @@ def _root_category(bill, categories_by_key, bills_by_id):
             break
         cate = parent
     if cate:
-        return {"id": str(cate["id"]), "name": cate.get("name", "未分类")}
-    return {"id": str(source.get("cateid", "-1")), "name": "未分类"}
+        return {
+            "bookid": str(cate.get("bookid", source.get("bookid", "-1"))),
+            "id": str(cate["id"]),
+            "name": cate.get("name", "未分类"),
+        }
+    return {
+        "bookid": str(source.get("bookid", "-1")),
+        "id": str(source.get("cateid", "-1")),
+        "name": "未分类",
+    }
 
 
 def _category_names(categories):
@@ -190,6 +219,7 @@ def find_duplicates_local(bills, bookid=None):
 
 def compute_stats(bills, categories, date_from=None, date_to=None, bookid=None):
     """date_from/date_to 为 YYYY-MM-DD（含两端），按账单发生日期过滤。"""
+    date_from, date_to = validate_date_range(date_from, date_to)
     cats_by_key = {}
     for c in categories:
         cats_by_key[(str(c.get("bookid")), str(c.get("id")))] = c
@@ -224,19 +254,31 @@ def compute_stats(bills, categories, date_from=None, date_to=None, bookid=None):
             total_expense += money
             m["expense"] += money
             root = _root_category(b, cats_by_key, bills_by_id)
-            c = by_category.setdefault(root["id"], {"id": root["id"], "name": root["name"], "expense": Decimal("0"), "income": Decimal("0")})
+            category_key = (root["bookid"], root["id"])
+            c = by_category.setdefault(category_key, {
+                "bookid": root["bookid"], "id": root["id"],
+                "name": root["name"], "expense": Decimal("0"),
+                "income": Decimal("0")})
             c["expense"] += money
         elif t == 1:
             total_income += money
             m["income"] += money
             root = _root_category(b, cats_by_key, bills_by_id)
-            c = by_category.setdefault(root["id"], {"id": root["id"], "name": root["name"], "expense": Decimal("0"), "income": Decimal("0")})
+            category_key = (root["bookid"], root["id"])
+            c = by_category.setdefault(category_key, {
+                "bookid": root["bookid"], "id": root["id"],
+                "name": root["name"], "expense": Decimal("0"),
+                "income": Decimal("0")})
             c["income"] += money
         elif t == 20:
             refund_offset += money
             m["refund_offset"] += money
             root = _root_category(b, cats_by_key, bills_by_id)
-            c = by_category.setdefault(root["id"], {"id": root["id"], "name": root["name"], "expense": Decimal("0"), "income": Decimal("0")})
+            category_key = (root["bookid"], root["id"])
+            c = by_category.setdefault(category_key, {
+                "bookid": root["bookid"], "id": root["id"],
+                "name": root["name"], "expense": Decimal("0"),
+                "income": Decimal("0")})
             c["expense"] -= money
         else:
             o = other.setdefault(str(t), {"type": t, "label": TYPE_LABELS.get(t, "未确认类型"), "count": 0, "money": Decimal("0")})
@@ -260,7 +302,8 @@ def compute_stats(bills, categories, date_from=None, date_to=None, bookid=None):
             for k, v in sorted(by_month.items())
         ],
         "by_category": [
-            {"id": v["id"], "name": v["name"], "expense": dec(v["expense"]), "income": dec(v["income"])}
+            {"bookid": v["bookid"], "id": v["id"], "name": v["name"],
+             "expense": dec(v["expense"]), "income": dec(v["income"])}
             for v in sorted(by_category.values(), key=lambda x: -x["expense"])
         ],
         "other_types": [

@@ -2618,15 +2618,18 @@ def make_result(payload):
     }
 
 
-def make_error(code, message):
+def make_error(code, message, details=None):
     stable_code = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(code)).strip("_")[:64]
     stable_code = stable_code or "ERROR"
     display = _safe_error_text(stable_code, message)
+    error = {
+        "code": stable_code,
+        "message": display,
+    }
+    if details:
+        error["details"] = _clean_output_value(details)
     payload = {
-        "error": {
-            "code": stable_code,
-            "message": display,
-        },
+        "error": error,
         "untrusted_data": True,
     }
     return {
@@ -2668,9 +2671,9 @@ def _rpc_error(rid, code, message):
     }
 
 
-def _tool_error(rid, code, message):
+def _tool_error(rid, code, message, details=None):
     return {"jsonrpc": "2.0", "id": _clean_request_id(rid),
-            "result": make_error(code, message)}
+            "result": make_error(code, message, details=details)}
 
 
 def _validate_value(value, schema, path):
@@ -2823,7 +2826,7 @@ def _handle_request(request):
             payload = tool["handler"](args)
             return {"jsonrpc": "2.0", "id": rid, "result": make_result(payload)}
         except QianjiError as e:
-            return _tool_error(rid, e.code, e.message)
+            return _tool_error(rid, e.code, e.message, details=e.details)
         except Exception:
             return _tool_error(
                 rid, "INTERNAL",

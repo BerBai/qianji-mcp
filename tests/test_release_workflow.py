@@ -3,8 +3,6 @@
 """Offline checks for release workflow and build-tool version consistency."""
 
 import io
-import os
-import shutil
 import sys
 import tarfile
 import tempfile
