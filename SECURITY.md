@@ -6,6 +6,27 @@ Security fixes are prioritized for the latest published release and the current
 `main` branch. Older releases may receive a fix only when the issue is critical
 and can be backported safely.
 
+Older tags, wheels, and sdists are **historical/unsupported**. They may contain
+pre-fix code, internal research references, or unresolved source/licensing
+issues. Maintainers should mark old releases as historical/unsupported and
+review whether their assets should be removed or replaced; users should prefer
+the latest reviewed release or a reviewed commit.
+
+## Release approval and source gate
+
+The `release` environment already exists and currently has a required-reviewer
+rule, but it must be hardened before it is used: self-review is still allowed
+(`prevent_self_review=false`) and admin bypass is enabled
+(`can_admins_bypass=true`). Configure:
+
+- `prevent_self_review=true`
+- `can_admins_bypass=false`
+
+The release workflow is manual-only while the source/licensing P0 is unresolved.
+It also requires the operator to set `confirm_source_review=true`. This is an
+engineering gate to prevent an accidental release without a source/license
+review; **it is not a legal conclusion or a substitute for legal advice**.
+
 ## Report a vulnerability privately
 
 Please **do not open a public issue** for a vulnerability that could expose
@@ -63,5 +84,15 @@ Out of scope for this security process:
 - the upstream service's terms, account restrictions, or availability;
 - reverse-engineering or protocol-compliance disputes;
 - requests for upstream API access or account recovery.
+
+## Repository automation
+
+Dependabot version updates are configured in `.github/dependabot.yml`.
+Dependabot **security updates** are a repository setting and must be enabled
+separately through GitHub settings or the API by a maintainer.
+
+CodeQL runs on `main` pushes, pull requests, a weekly schedule, and manual
+dispatch. CI also runs a pinned gitleaks scan against the checked-out tree; it
+does not send repository contents to an external service.
 
 The project is unofficial and is not affiliated with the upstream service.

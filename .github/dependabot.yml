@@ -1,13 +1,22 @@
 version: 2
+
+# Dependabot version updates are configured here. Dependabot security updates
+# must be enabled separately in repository settings or via the GitHub API.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    labels: ["dependencies", "github_actions"]
+    commit-message:
+      prefix: "ci"
 
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "deps"

@@ -133,7 +133,8 @@ def bills_to_csv(bills, categories):
         curr = extra.get("curr") if isinstance(extra, dict) else None
         writer.writerow([
             _csv_numeric_or_safe_text(b["id"]), bill_date(b["time"]),
-            type_words.get(b.get("type"), str(b.get("type"))),
+            _csv_numeric_or_safe_text(
+                type_words.get(b.get("type"), str(b.get("type")))),
             _csv_decimal_text(b["money"], "money"),
             _csv_decimal_text(b["money"], "base_money"),
             _csv_safe_text(names.get(str(b.get("cateid")), "")),

@@ -2060,6 +2060,16 @@ class QiniuUploadSecurityTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "IMPORT_UPLOAD")
         self.assertIn("最终地址", ctx.exception.message)
 
+    def test_upload_rejects_token_or_key_with_crlf_or_boundary(self):
+        client = QianjiClient(session={
+            "uid": "", "utoken": "", "devid": "mac-0123456789abcdef"})
+        for token, key in (("bad\r\ntoken", "importfile/k1"),
+                           ("upload-token", "bad\r\nkey")):
+            with self.assertRaises(QianjiError) as ctx:
+                client._qiniu_upload(
+                    token, key, b"date,type,money\n")
+            self.assertEqual(ctx.exception.code, "PARAM")
+
 
 class ImportUpgradeTest(unittest.TestCase):
     """v0.9.0：导入补全——平台名解析 / 13 列识别 / 重复文件翻译 / 删包警告 / 模板获取。"""
@@ -2199,15 +2209,18 @@ class ImportUpgradeTest(unittest.TestCase):
         import subprocess
         import qianji_mcp.client as client_mod
 
-        class Proc:
-            returncode = 0
-            stdout = client_mod.OFFICIAL_IMPORT_TEMPLATE_CSV.encode("utf-8")
-            stderr = b""
-
         seen = {}
 
         def fake_run(argv, **kwargs):
             seen["argv"] = argv
+            out_path = argv[argv.index("-o") + 1]
+            with open(out_path, "wb") as fh:
+                fh.write(client_mod.OFFICIAL_IMPORT_TEMPLATE_CSV.encode("utf-8"))
+
+            class Proc:
+                returncode = 0
+                stdout = b""
+                stderr = b""
             return Proc()
 
         with mock.patch.object(subprocess, "run", fake_run):
@@ -2218,6 +2231,27 @@ class ImportUpgradeTest(unittest.TestCase):
         self.assertIn("--proto", seen["argv"])
         self.assertIn("=https", seen["argv"])
         self.assertIn("--max-filesize", seen["argv"])
+
+    def test_template_download_rejects_oversized_temp_file(self):
+        import subprocess
+        import qianji_mcp.client as client_mod
+
+        def fake_run(argv, **kwargs):
+            out_path = argv[argv.index("-o") + 1]
+            with open(out_path, "wb") as fh:
+                fh.write(b"x" * 11)
+
+            class Proc:
+                returncode = 0
+                stdout = b""
+                stderr = b""
+            return Proc()
+
+        with mock.patch.object(client_mod, "IMPORT_MAX_BYTES", 10), \
+                mock.patch.object(subprocess, "run", fake_run):
+            with self.assertRaises(QianjiError) as ctx:
+                client_mod._download_text(client_mod.IMPORT_TEMPLATE_URL)
+        self.assertEqual(ctx.exception.code, "IMPORT_TOO_LARGE")
 
 
 class TagOnTest(unittest.TestCase):

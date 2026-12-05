@@ -1,6 +1,6 @@
 # qianji-mcp
 
-钱迹（Qianji）CLI 与 MCP 服务器：核心功能零第三方 Python 依赖。
+钱迹（Qianji）非官方 CLI 与只读 MCP 服务器：核心功能零第三方 Python 依赖。
 让支持 MCP 的客户端（Muse、Codex 等）查询你的钱迹账本、账单、分类、预算、做本地统计；CLI 同时支持常用记账与账本管理操作。
 
 > ⚠️ **非官方项目**，与钱迹官方无关，也未获其授权或背书。钱迹没有公开的云端 API；
@@ -13,20 +13,20 @@
 ## 特性
 
 - **CLI 查询 + 常用写操作**：记账（含外币与批量导入）、改账、删账、退款、报销/取消报销、转账、信用卡还款、资产增删改、分类增删改（含子分类）、标签全套。多数写入后自动回拉核验；无法回拉的少数场景会明确返回 `verified=false` 或“未确认”。使用标签功能时工具会自动开启账号标签开关（tagon），无需手动开启。
-- **MCP 只读**：MCP 仅暴露只读工具；默认 `core` 暴露 11 个只读核心工具，设置 `QIANJI_MCP_TOOLSET=full` 后暴露 16 个只读工具。所有写操作仅在 CLI 提供。MCP 不暴露卡包、登录记录、个人资料、成员、邀请码等专用工具；核心账单/资产查询仍可能返回业务明细。raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回，并标记为不可信数据。
+- **MCP 永久只读**：MCP 仅暴露只读工具；默认 `core` 暴露 11 个只读核心工具，设置 `QIANJI_MCP_TOOLSET=full` 后暴露 16 个只读工具。所有写操作仅在 CLI 提供。专用 PII 工具（卡包、登录记录、个人资料、成员、邀请码等）不暴露；分类/资产/账单等业务查询仍可能返回明细，字段白名单已在 round 3 收敛。raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回，并在结果中标记 `untrusted_data=true`。
 - **核心零依赖**：核心功能零第三方 Python 依赖，只使用 Python 3 标准库，需 Python 3.9+；模板在线刷新可能调用系统 `curl`，失败时回退内置模板。推荐用 pipx/uv 安装后使用 `qianji` 与 `qianji-mcp` 命令。
 - **金额无损**：ID 与金额全程按字符串 + Decimal 处理，不用 float。
 - **诚实报错**：上游返回未知结构时直接报错，绝不把异常说成「没有数据」；写入结果不明确时报「未确认」，绝不谎报成功。
 
 ## 工具一览
 
-> 下表是 CLI 能力与工具命名参考。MCP 只读：默认 `core` 暴露 11 个只读核心工具，`QIANJI_MCP_TOOLSET=full` 时暴露 16 个只读工具；所有新增、修改、删除、排序、隐藏、存入、开关、迁移等写操作均只在 CLI 提供。
+> 下表是 CLI 能力与工具命名参考。MCP 永久只读：默认 `core` 暴露 11 个只读核心工具，`QIANJI_MCP_TOOLSET=full` 时暴露 16 个只读工具；所有新增、修改、删除、排序、隐藏、存入、开关、迁移等写操作均只在 CLI 提供。
 >
-> MCP 不暴露卡包、登录记录、个人资料、成员、邀请码等专用工具，但核心账单/资产查询仍可能返回业务明细；查询结果中的 raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回，并标记为不可信数据。
+> 专用 PII 工具（卡包、登录记录、个人资料、成员、邀请码等）不暴露；分类/资产/账单等业务查询仍可能返回明细，字段白名单已在 round 3 收敛。raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回，并在结果中标记 `untrusted_data=true`。
 >
 > Core 11：`status`、`books`、`bills`、`categories`、`budget`、`stats`、`assets`、`tags`、`currencies`、`search_bills`、`find_duplicates`。Full 只读 16：在上述 11 个之外增加 `debts`、`saving_plans`、`repeat_tasks`、`installments`、`asset_info`。
 
-| 工具名 | CLI 作用（MCP 仅只读） |
+| 工具名 | CLI 作用（MCP 永久只读） |
 |---|---|
 | `qianji_status` | 登录态、主币种、账本列表 |
 | `qianji_books` | 账本列表（可含隐藏账本） |
@@ -95,7 +95,7 @@
 
 推荐用 [pipx](https://pipx.pypa.io/) 或 [uv](https://docs.astral.sh/uv/) 安装为独立命令。请区分已发布 tag 与 `main` 开发版：
 
-已发布 tag（`v0.11.1`，历史稳定版；当前来源/授权 P0 尚未解决，不建议用于生产）：
+已发布 tag（`v0.11.1`，历史版本；存在来源/授权问题，不建议使用）：
 
 ```bash
 pipx install "git+https://github.com/BerBai/qianji-mcp.git@v0.11.1"
@@ -103,7 +103,7 @@ pipx install "git+https://github.com/BerBai/qianji-mcp.git@v0.11.1"
 uv tool install "git+https://github.com/BerBai/qianji-mcp.git@v0.11.1"
 ```
 
-`main` 开发版（包含尚未发布的改动；同样未完成来源/授权审查）：
+`main` 开发版（不是正式 `v0.11.1`；包含尚未发布的改动，同样未完成来源/授权审查）：
 
 ```bash
 pipx install git+https://github.com/BerBai/qianji-mcp.git
@@ -114,7 +114,7 @@ uv tool install git+https://github.com/BerBai/qianji-mcp.git
 装好后得到两个命令：`qianji`（CLI）和 `qianji-mcp`（只读 MCP 服务器）。
 也可以克隆仓库后在仓库目录 `pip install .`。
 
-> 当前来源/第三方授权 P0 尚未解决，不应将本仓库视为完整的 MIT 授权声明；安装任一版本前请阅读「使用边界与免责声明」。
+> `v0.11.1` tag/release 是历史版本，存在来源/授权问题，不建议使用；当前 `main` 内容与正式 `v0.11.1` 不同，不是正式 `0.11.1`。当前来源/第三方授权 P0 尚未解决，不应将本仓库视为完整的 MIT 授权声明；安装任一版本前请阅读「使用边界与免责声明」。
 
 ## 快速开始
 
@@ -171,12 +171,12 @@ QIANJI_MCP_TOOLSET = "core"
 
 会话过期时重跑 `qianji login` 再重启客户端会话即可。
 
-### 4. MCP 安全默认值
+### 4. MCP 只读与输出边界
 
-- **只读 core / full**：MCP 仅提供只读工具。默认 `core` 暴露 11 个只读核心工具；设置 `QIANJI_MCP_TOOLSET=full` 后暴露 16 个只读工具。所有写操作仅在 CLI 提供。
-- **敏感工具边界**：MCP 不暴露卡包、登录记录、个人资料、成员、邀请码等专用工具，也不暴露删除、批量改删、账号迁移、结清等破坏性工具；CLI 危险命令仍需 `--yes`，或在交互终端中确认。
+- **永久只读 core / full**：MCP 永久只读，仅提供只读工具。默认 `core` 暴露 11 个只读核心工具；设置 `QIANJI_MCP_TOOLSET=full` 后暴露 16 个只读工具。所有写操作仅在 CLI 提供。
+- **专用 PII 工具边界**：卡包、登录记录、个人资料、成员、邀请码等专用 PII 工具不暴露；分类/资产/账单等业务查询仍可能返回明细，字段白名单已在 round 3 收敛。MCP 也不暴露删除、批量改删、账号迁移、结清等破坏性工具；CLI 危险命令仍需 `--yes`，或在交互终端中确认。
 - **敏感字段**：卡包查询与卡片写入仅在 CLI 提供；`cards`、`card-add`、`card-edit` 默认脱敏，只有显式 `--show-sensitive` 才显示完整卡号，且仅限可信终端。
-- **上下文边界**：MCP 返回的账单、资产、账本等数据仍会发送给 MCP 客户端，并可能进入模型上下文、客户端日志或会话历史；核心查询仍可能返回业务明细。raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回并标记为不可信数据。请只在可信客户端中使用，避免把输出粘贴到公开渠道。
+- **输出边界**：MCP 返回的分类/资产/账单等数据仍会发送给 MCP 客户端，并可能进入模型上下文、客户端日志或会话历史。raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回，并在结果中标记 `untrusted_data=true`。请只在可信客户端中使用，避免把输出粘贴到公开渠道。
 
 ## 命令行（CLI）
 
@@ -272,11 +272,11 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-278 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户目标写请求零提交断言（首次档位判断可能先发一次 `/client/init` 只读请求）、会员放行、8888 会员翻译兜底）。
+301 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户目标写请求零提交断言（首次档位判断可能先发一次 `/client/init` 只读请求）、会员放行、8888 会员翻译兜底）。
 
 ## 版本规范
 
-严格遵循 [SemVer](https://semver.org/lang/zh-CN/)：MAJOR 为不兼容的 API 修改，MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后兼容的问题修复。版本号写在 `pyproject.toml`，推送到 main 后 CI 仅当该版本未发布过时才发版（打 tag、构建、按 CHANGELOG 对应小节生成 Release 说明）；已发布过的版本不会重复发版。当前因来源/授权 P0 未解决处于发布冻结状态，不应触发新 release。
+严格遵循 [SemVer](https://semver.org/lang/zh-CN/)：MAJOR 为不兼容的 API 修改，MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后兼容的问题修复。版本号写在 `pyproject.toml`。当前来源/授权 P0 未解决，处于发布冻结状态：release 仅通过 GitHub Actions 的 `workflow_dispatch` 手动触发，运行前必须确认来源审查和独立审批，不会在 push main 时自动发版；已发布过的版本不会重复发版。
 
 ## 普通用户与会员权限边界
 

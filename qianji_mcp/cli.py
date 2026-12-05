@@ -21,6 +21,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -83,6 +84,24 @@ _DANGEROUS_COMMANDS = frozenset({
 })
 
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+_C0_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_for_terminal(value, limit=240):
+    """Make untrusted upstream text safe for human terminal output."""
+    text = "" if value is None else str(value)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\n", " ")
+    text = text.replace("\t", " ")
+    text = _C0_CONTROL_RE.sub("", text)
+    if len(text) > limit:
+        text = text[:max(0, limit - 1)] + "…"
+    return text
+
+
 def _confirm_dangerous(args):
     if getattr(args, "cmd", None) not in _DANGEROUS_COMMANDS:
         return True
@@ -100,7 +119,8 @@ def _confirm_dangerous(args):
         for key in ("id", "ids", "book", "category", "month", "year")
         if getattr(args, key, None) not in (None, "")
     }
-    suffix = f" {json.dumps(targets, ensure_ascii=False)}" if targets else ""
+    suffix = (f" {_clean_for_terminal(json.dumps(targets, ensure_ascii=False))}"
+              if targets else "")
     print(f"即将执行危险操作：{args.cmd}{suffix}。输入 y 继续：",
           end="", file=sys.stderr, flush=True)
     try:
@@ -108,6 +128,60 @@ def _confirm_dangerous(args):
     except EOFError:
         return False
     return answer.strip().lower() in ("y", "yes")
+
+
+class _LimitedTextReader:
+    """Text reader that enforces the import byte budget as the file grows."""
+
+    def __init__(self, fh, limit):
+        self._fh = fh
+        self._limit = limit
+        self._bytes = 0
+
+    def _count(self, text):
+        self._bytes += len(text.encode("utf-8"))
+        if self._bytes > self._limit:
+            raise QianjiError(
+                "IMPORT_TOO_LARGE",
+                f"导入文件超过 {self._limit // (1024 * 1024)}MB 上限")
+        return text
+
+    def readline(self, size=-1):
+        remaining = self._limit - self._bytes + 1
+        if size is None or size < 0 or size > remaining:
+            size = remaining
+        return self._count(self._fh.readline(size))
+
+    def read(self, size=-1):
+        remaining = self._limit - self._bytes + 1
+        if size is None or size < 0 or size > remaining:
+            size = remaining
+        return self._count(self._fh.read(size))
+
+    def readable(self):
+        return True
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self.readline()
+        if line == "":
+            raise StopIteration
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self._fh, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        self._fh.close()
 
 
 def _open_import_input(path, text=False):
@@ -142,7 +216,7 @@ def _open_import_input(path, text=False):
         else:
             fh = os.fdopen(fd, "rb")
         fd = None
-        return fh
+        return _LimitedTextReader(fh, IMPORT_MAX_BYTES) if text else fh
     finally:
         if fd is not None:
             os.close(fd)
@@ -265,28 +339,37 @@ def _card_type_arg(value):
         return value
 
 
-def emit(args, payload, human_text):
+def emit_json(args, payload):
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def emit_text(args, human_text):
+    lines = [_clean_for_terminal(line)
+             for line in str(human_text).splitlines()]
+    print("\n".join(lines))
+
+
+def emit(args, payload, human_text):
+    if getattr(args, "json", False):
+        emit_json(args, payload)
     else:
-        print(human_text)
+        emit_text(args, human_text)
 
 
 def cmd_status(client, args):
     init = client.client_init()
-    user = init.get("userinfo") or {}
     configs = init.get("userconfigs") or {}
     books = [
         {"bookid": str(b.get("bookid")), "name": b.get("name")}
         for b in init.get("books", []) if isinstance(b, dict)
     ]
     lines = [
-        f"账号：{user.get('name')}（uid={user.get('id')}）",
+        "已登录",
         f"主币种：{configs.get('mcurrency')}",
         f"账本 {len(books)} 个：",
     ] + [f" - {b['name']}（bookid={b['bookid']}）" for b in books]
-    emit(args, {"logged_in": True, "user_name": user.get("name"),
-                "uid": str(user.get("id")), "main_currency": configs.get("mcurrency"),
+    emit(args, {"logged_in": True, "main_currency": configs.get("mcurrency"),
                 "books": books, "book_count": len(books)}, "\n".join(lines))
     return 0
 
@@ -332,7 +415,10 @@ def cmd_bills(client, args):
         label = TYPE_LABELS.get(b["type"], f"类型{b['type']}")
         cate = cats.get(str(b.get("cateid")), "")
         desc = b.get("desc") or b.get("remark") or ""
-        lines.append(f"{d}  {label:<6} {cate:<10} {b['money']:>12}  {desc}")
+        lines.append(
+            f"{d}  {_clean_for_terminal(label, 40):<6} "
+            f"{_clean_for_terminal(cate, 60):<10} {b['money']:>12}  "
+            f"{_clean_for_terminal(desc)}")
         item = dict(b)
         item["date"] = d
         item["category_name"] = cate
@@ -349,7 +435,8 @@ def cmd_categories(client, args):
     # 顺序为目录树序：父分类后紧跟其子分类，不再按 (level, id) 平铺排序。
     cats = client.list_categories(bookid=filter_id)
     lines = [
-        f"{'  ' * ((c.get('level') or 1) - 1)}{c.get('name')}（id={c.get('id')}）"
+        f"{'  ' * ((c.get('level') or 1) - 1)}"
+        f"{_clean_for_terminal(c.get('name'))}（id={_clean_for_terminal(c.get('id'), 40)}）"
         for c in cats
     ]
     emit(args, {"list": cats, "count": len(cats)},
@@ -479,7 +566,10 @@ def cmd_assets(client, args):
         print("没有资产账户")
         return 0
     for a in assets:
-        print(f"{a.get('name', '')}｜{a.get('groupname', '')}｜余额 {a.get('money', '?')}｜ID {a['id']}")
+        print(f"{_clean_for_terminal(a.get('name'))}｜"
+              f"{_clean_for_terminal(a.get('groupname'))}｜"
+              f"余额 {_clean_for_terminal(a.get('money', '?'), 40)}｜"
+              f"ID {_clean_for_terminal(a['id'], 80)}")
     return 0
 
 
@@ -489,10 +579,12 @@ def cmd_currencies(client, args):
     if args.json:
         emit(args, {"base": base, "currencies": rows}, "")
         return 0
-    print(f"本位币：{base}")
+    print(f"本位币：{_clean_for_terminal(base, 20)}")
     for r in rows:
         mark = "（本位币）" if r["symbol"] == base else ""
-        print(f"{r['symbol']}｜{r.get('name', '')}｜baseprice {r.get('baseprice')}{mark}")
+        print(f"{_clean_for_terminal(r['symbol'], 20)}｜"
+              f"{_clean_for_terminal(r.get('name'))}｜"
+              f"baseprice {_clean_for_terminal(r.get('baseprice'), 40)}{mark}")
     return 0
 
 
@@ -746,7 +838,8 @@ def cmd_savings(client, args):
         if not plans:
             print("（暂无存钱计划）")
         for p in plans:
-            print(f"{p.get('name')}｜{p.get('id') or p.get('planId')}")
+            print(f"{_clean_for_terminal(p.get('name'))}｜"
+                  f"{_clean_for_terminal(p.get('id') or p.get('planId'), 80)}")
     return 0
 
 
@@ -757,7 +850,7 @@ def cmd_repeats(client, args):
         if not tasks:
             print("（暂无周期记账任务）")
         for t in tasks:
-            print(json.dumps(t, ensure_ascii=False)[:160])
+            print(_clean_for_terminal(json.dumps(t, ensure_ascii=False), 160))
     return 0
 
 
@@ -768,7 +861,7 @@ def cmd_installments(client, args):
         if not plans:
             print("（暂无分期计划）")
         for p in plans:
-            print(json.dumps(p, ensure_ascii=False)[:160])
+            print(_clean_for_terminal(json.dumps(p, ensure_ascii=False), 160))
     return 0
 
 
@@ -781,9 +874,12 @@ def cmd_tags(client, args):
         print("（暂无标签组）")
         return 0
     for g in groups:
-        print(f"组 {g.get('name')}（{g.get('id')}）")
+        print(f"组 {_clean_for_terminal(g.get('name'))}（"
+              f"{_clean_for_terminal(g.get('id'), 80)}）")
         for t in g.get("tags") or []:
-            print(f"  - {t.get('name')}（{t.get('id')}）{t.get('color') or ''}")
+            print(f"  - {_clean_for_terminal(t.get('name'))}（"
+                  f"{_clean_for_terminal(t.get('id'), 80)}）"
+                  f"{_clean_for_terminal(t.get('color'), 40)}")
     return 0
 
 
@@ -868,7 +964,11 @@ def cmd_debts(client, args):
         print("没有借入/借出记录")
         return 0
     for r in rows:
-        print(f"{r['direction']}｜{r.get('name', '')}｜金额 {r.get('money', '?')}｜状态 {r['loan_status']}｜ID {r['id']}")
+        print(f"{_clean_for_terminal(r['direction'], 40)}｜"
+              f"{_clean_for_terminal(r.get('name'))}｜"
+              f"金额 {_clean_for_terminal(r.get('money', '?'), 40)}｜"
+              f"状态 {_clean_for_terminal(r['loan_status'], 20)}｜"
+              f"ID {_clean_for_terminal(r['id'], 80)}")
     return 0
 
 
@@ -951,9 +1051,12 @@ def cmd_search(client, args):
     if args.json:
         emit(args, out, "")
         return 0
-    print(f"关键词「{args.keyword}」命中 {out['count']} 笔：")
+    print(f"关键词「{_clean_for_terminal(args.keyword, 80)}」命中 {out['count']} 笔：")
     for b in out["list"]:
-        print(f"{b['date']}  {b['money']:>12}  {b.get('category_name', '')}  {b.get('remark', '')}  ID {b['id']}")
+        print(f"{_clean_for_terminal(b['date'], 20)}  {b['money']:>12}  "
+              f"{_clean_for_terminal(b.get('category_name', ''), 60)}  "
+              f"{_clean_for_terminal(b.get('remark', ''))}  "
+              f"ID {_clean_for_terminal(b['id'], 80)}")
     return 0
 
 
@@ -964,7 +1067,8 @@ def cmd_export(client, args):
     out = client.export_bills_csv(bookid=bookid, date_from=date_from, date_to=date_to)
     if args.file:
         _atomic_write_private(args.file, out["csv"], newline="")
-        print(f"已导出 {out['count']} 笔账单到 {args.file}")
+        print(f"已导出 {out['count']} 笔账单到 "
+              f"{_clean_for_terminal(args.file)}")
     else:
         print(out["csv"], end="")
     return 0
@@ -979,7 +1083,10 @@ def cmd_duplicates(client, args):
         return 0
     print(f"疑似重复 {out['group_count']} 组 / {out['bill_count']} 笔：")
     for g in out["groups"]:
-        print(f"{g['date']}  {g['money']}  ×{g['count']}  {g['remark'] or '（无备注）'}  ID {','.join(g['ids'])}")
+        print(f"{_clean_for_terminal(g['date'], 20)}  "
+              f"{_clean_for_terminal(g['money'], 40)}  ×{g['count']}  "
+              f"{_clean_for_terminal(g['remark'] or '（无备注）')}  "
+              f"ID {_clean_for_terminal(','.join(g['ids']), 200)}")
     return 0
 
 
@@ -1558,18 +1665,19 @@ def cmd_login(_client, args):
     try:
         info = client.login(email, password, devid)
     except QianjiError as e:
-        print(f"登录失败 [{e.code}] {e.message}")
+        print(f"登录失败 [{e.code}] {_clean_for_terminal(e.message)}")
         return 1
     finally:
         password = None  # 明文尽早释放
     save_session(client.session)
-    print(f"登录成功：{info.get('name') or ''}（uid={info['uid']}）")
+    print("登录成功并已保存本机会话")
     try:
         init = client.client_init()
         print(f"自检通过：共 {len(init.get('books', []))} 个账本，"
               f"主币种 {(init.get('userconfigs') or {}).get('mcurrency')}")
     except QianjiError as e:
-        print(f"登录已保存，但自检失败 [{e.code}] {e.message}")
+        print(f"登录已保存，但自检失败 [{e.code}] "
+              f"{_clean_for_terminal(e.message)}")
         return 1
     return 0
 
@@ -2226,7 +2334,7 @@ def main(argv=None, client_factory=get_client):
         client = None if getattr(args, "no_client", False) else client_factory()
         return args.fn(client, args)
     except QianjiError as e:
-        print(f"[{e.code}] {e.message}", file=sys.stderr)
+        print(f"[{e.code}] {_clean_for_terminal(e.message)}", file=sys.stderr)
         return 1
 
 

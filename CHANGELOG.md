@@ -3,33 +3,39 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 版本号严格遵循语义化版本（SemVer）：MAJOR 为不兼容的 API 修改，
 MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后兼容的问题修复。
-版本号由开发者按变更类型写入 pyproject.toml，CI 只在该版本未发布过时发版，
-Release 说明取自本文件对应版本的小节（缺失时 CI 按提交摘要补写）。
+版本号由开发者按变更类型写入 pyproject.toml；Release workflow 仅在手动 `workflow_dispatch` 且该版本未发布过时发版，
+Release 说明必须来自本文件对应版本的小节（缺失时 release workflow 失败，不再按提交摘要补写）。
 
 ## [Unreleased]
 
-> 本小节包含不兼容的 MCP 工具面变更。为避免在来源/授权 P0 未解决前触发 release，`pyproject.toml` 暂保持 `0.11.1`；当前发布冻结，待来源/授权与第三方 notice 审查完成后再按 SemVer 选择新版本号。
+> 本小节包含不兼容的 MCP 工具面变更。为避免在来源/授权 P0 未解决前触发 release，`pyproject.toml` 暂保持 `0.11.1`；当前发布冻结，release 仅允许通过 GitHub Actions `workflow_dispatch` 手动触发，运行前必须确认来源审查与独立审批。
 
 ### Changed
 
-- MCP 改为只读：默认 `core` 暴露 11 个只读工具，`QIANJI_MCP_TOOLSET=full` 暴露 16 个只读工具；所有写操作仅在 CLI 提供。
-- MCP 不暴露卡包、登录记录、个人资料、成员、邀请码等专用工具；核心账单/资产查询仍可能返回业务明细。raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回，并标记为不可信数据。
+- MCP 永久只读：默认 `core` 暴露 11 个只读工具，`QIANJI_MCP_TOOLSET=full` 暴露 16 个只读工具；所有写操作仅在 CLI 提供。
+- MCP 输出边界：专用 PII 工具不暴露；分类/资产/账单等业务查询仍可能返回明细，字段白名单已在 round 3 收敛。raw text 默认隐藏，只有显式 `include_raw_text=true` 才返回，并在结果中标记 `untrusted_data=true`。
 - 第三方账单导入链路仅保留在 CLI `advanced`；MCP 不再暴露导入、导入模板和导入包管理工具。`advanced` 只是命名空间别名，不是权限或隐藏边界。
 
 ### Removed
 
 - 从 MCP 移除 6 个第三方导入工具：`qianji_import_file`、`qianji_import_template`、`qianji_import_delete_pack`、`qianji_import_platforms`、`qianji_import_packs`、`qianji_import_pack_bills`。
-- 从 MCP 移除破坏性、PII 和未验证能力，包括删除/批量改删/账号迁移/结清、卡包、登录记录、个人资料、成员与邀请码、完整 CSV 导出、提前还款等；CLI 继续保留。
+- 从 MCP 移除破坏性、专用 PII 工具和未验证能力，包括删除/批量改删/账号迁移/结清、卡包、登录记录、个人资料、成员与邀请码、完整 CSV 导出、提前还款等；CLI 继续保留。
 
 ### Security
 
+- **MCP 字段白名单 / untrusted_data**：查询输出收敛到字段白名单；专用 PII 工具不暴露，但分类/资产/账单等业务查询仍可能返回明细。raw text 默认隐藏，显式 `include_raw_text=true` 才返回，结果标记 `untrusted_data=true`。
+- **session 权限**：会话/设备文件读取拒绝符号链接和权限过宽的旧版文件；目录 0700、文件 0600，使用随机临时文件 + 原子替换，并清理残留 `.tmp`。
+- **CLI terminal 注入**：终端输出清洗控制字符，避免备注/名称中的 ANSI/控制序列注入终端。
+- **client 同步预算**：同步分页与响应设置预算上限，避免无界拉取和内存放大。
+- **release asset SHA256 / release gate**：release 构建生成并校验 `SHA256SUMS`；draft release 上传并校验资产后才发布；发布仅 `workflow_dispatch` 手动触发，P0 来源/授权未解决前需来源审查和独立审批。
+- **治理文件**：补充 `CODEOWNERS`、`SECURITY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、issue/PR 模板和 Dependabot。
 - CLI 导入加固：第三方 CSV 导入在读取/上传前校验普通文件、拒绝 symlink、限制大小/行数/表头，上传使用固定 HTTPS 与固定 multipart 文件名；危险命令需要确认。
 - CLI 安全加固（P1/P2）：批量改删补本人账单 ownership 检查，写/删除目标改为 ID 优先并对名称歧义拒绝，卡号默认脱敏，危险命令确认与导出文件权限同步加固。
-- 文档/元数据 P1/P2 修复：补充官方用户协议、风控与封禁风险说明；修正 MCP 只读工具面、`--json`、`statedate`、周期任务和导入链路等文档口径。
+- 文档/元数据 P1/P2 修复：补充官方用户协议、风控与封禁风险说明；修正 MCP 永久只读、字段白名单、`untrusted_data`、`--json`、`statedate`、周期任务和导入链路等文档口径。
 
 ### Fixed
 
-- 修正 README 默认工具数、MCP 只读/PII/raw text 边界、`--json` 适用范围、v0.8.0 发版状态、`statedate` 范围和 pyproject 描述。
+- 修正 README 默认工具数、MCP 永久只读/专用 PII/字段白名单/`untrusted_data` 边界、`--json` 适用范围、v0.8.0 发版状态、`statedate` 范围和 pyproject 描述。
 - 清理公开文档中不可访问的资料编号与脚本引用，避免读者依赖仓库外材料。
 - 发布前重新运行全量离线测试并更新测试数量；本小节不固化测试数。
 

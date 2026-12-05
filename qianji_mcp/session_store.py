@@ -55,8 +55,8 @@ def _read_json(path, require_private=False):
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
-    if require_private and stat.S_IMODE(st.st_mode) & 0o077:
-        _warn(f"拒绝读取权限过宽的旧版会话文件（应为 0600）：{path}")
+    if require_private and stat.S_IMODE(st.st_mode) != 0o600:
+        _warn(f"拒绝读取权限不是 0600 的会话文件：{path}")
         return None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -67,14 +67,15 @@ def _read_json(path, require_private=False):
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             return None
-        if require_private and stat.S_IMODE(fst.st_mode) & 0o077:
-            _warn(f"拒绝读取权限过宽的旧版会话文件（应为 0600）：{path}")
+        if require_private and stat.S_IMODE(fst.st_mode) != 0o600:
+            _warn(f"拒绝读取权限不是 0600 的会话文件：{path}")
             return None
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = None
             data = json.load(f)
         return data if isinstance(data, dict) else None
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeError, OSError):
+        _warn(f"会话文件损坏或不是有效 UTF-8，已忽略：{path}")
         return None
     finally:
         if fd is not None:
@@ -102,6 +103,16 @@ def _write_json(path, data):
             os.chmod(path, 0o600)
         except OSError as exc:
             _warn(f"无法将会话文件权限设为 0600：{path}（{exc}）")
+        try:
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+        except OSError as exc:
+            raise OSError(f"无法校验会话文件权限：{path}（{exc}）") from exc
+        if mode != 0o600:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise OSError(f"会话文件权限不是 0600，拒绝保留：{path}")
     except Exception:
         try:
             os.close(fd)
@@ -115,7 +126,7 @@ def _write_json(path, data):
 
 
 def load_session(path=None):
-    data = _read_json(path or SESSION_PATH) or _read_json(
+    data = _read_json(path or SESSION_PATH, require_private=True) or _read_json(
         _legacy_path("session.json"), require_private=True)
     if not data:
         return None
@@ -149,7 +160,7 @@ def delete_session():
 
 
 def load_or_create_devid(new_devid_fn):
-    data = _read_json(DEVICE_PATH) or _read_json(
+    data = _read_json(DEVICE_PATH, require_private=True) or _read_json(
         _legacy_path("device.json"), require_private=True)
     if data and data.get("devid"):
         return str(data["devid"])

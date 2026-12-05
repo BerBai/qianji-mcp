@@ -168,6 +168,81 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(cat["expense"], "10.00")  # 12.50 - 退款 2.50
 
 
+class SyncBudgetTest(unittest.TestCase):
+    def _client(self, pages):
+        from urllib.parse import parse_qs
+
+        def fetcher(url, headers, body_str):
+            path = url.replace("https://api.qianjiapp.com", "")
+            if path != "/syncv2/pull":
+                raise AssertionError(path)
+            form = parse_qs(body_str)
+            offset = int(form["pageoffset"][0])
+            return envelope(pages[offset])
+
+        return QianjiClient(
+            session={"uid": "", "utoken": "", "devid": "mac-0123456789abcdef"},
+            fetcher=fetcher, now_ms=lambda: 1700000000000,
+            sleeper=lambda s: None)
+
+    @staticmethod
+    def _page(hasmore, offset, changes=None):
+        return {
+            "hasmore": hasmore, "bookid": "-1", "pageoffset": offset,
+            "pagesign": f"s{offset}", "deletes": [], "categories": [],
+            "changes": changes or [],
+        }
+
+    def test_sync_rejects_page_record_and_byte_budgets(self):
+        pages = {
+            0: self._page(1, 1),
+            1: self._page(1, 2),
+        }
+        client = self._client(pages)
+        with mock.patch.object(client_mod, "SYNC_MAX_PAGES", 2):
+            with self.assertRaises(QianjiError) as ctx:
+                client.sync_pull_all("-1")
+        self.assertEqual(ctx.exception.code, "PAGINATION_LIMIT")
+
+        one = {0: self._page(0, 1, [
+            {"id": "1", "bookid": "-1", "cateid": "10", "type": 0,
+             "time": "1700000000", "money": "1"},
+            {"id": "2", "bookid": "-1", "cateid": "10", "type": 0,
+             "time": "1700000001", "money": "2"},
+        ])}
+        client = self._client(one)
+        with mock.patch.object(client_mod, "SYNC_MAX_RECORDS", 1):
+            with self.assertRaises(QianjiError) as ctx:
+                client.sync_pull_all("-1")
+        self.assertEqual(ctx.exception.code, "PAGINATION_LIMIT")
+
+        client = self._client(one)
+        with mock.patch.object(client_mod, "SYNC_MAX_BYTES", 1):
+            with self.assertRaises(QianjiError) as ctx:
+                client.sync_pull_raw("-1")
+        self.assertEqual(ctx.exception.code, "PAGINATION_LIMIT")
+
+    def test_search_and_duplicate_client_limits_return_metadata(self):
+        client = make_client(FakeTransport())
+        bills = [
+            {"id": "1", "bookid": "-1", "cateid": "10", "type": 0,
+             "money": "1", "time": 1700000000, "remark": "午餐"},
+            {"id": "2", "bookid": "-1", "cateid": "10", "type": 0,
+             "money": "1", "time": 1700000000, "remark": "午餐"},
+        ]
+        client.sync_pull_all = lambda bookid="-1": {
+            "bills": bills, "categories": [], "deletes": [], "cursors": {}}
+        client._merged_categories = lambda categories: []
+        out = client.search_bills("午餐", limit=1)
+        self.assertEqual(out["total"], 2)
+        self.assertEqual(out["returned"], 1)
+        self.assertTrue(out["truncated"])
+        out = client.find_duplicate_bills(limit=1)
+        self.assertEqual(out["group_count"], 1)
+        self.assertEqual(out["returned_group_count"], 1)
+        self.assertFalse(out["truncated"])
+
+
 class BudgetTest(unittest.TestCase):
     def test_budget_flts_and_remaining(self):
         fake = FakeTransport()
@@ -439,6 +514,20 @@ class SessionStoreSecurityTest(unittest.TestCase):
                     session_store._write_json(path, {"uid": "u1"})
             self.assertTrue(os.path.exists(path))
 
+    def test_write_json_removes_file_when_final_mode_is_not_0600(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "session.json")
+            real_chmod = os.chmod
+
+            def insecure_chmod(target, mode):
+                real_chmod(target, 0o644)
+
+            with mock.patch.object(session_store.os, "chmod",
+                                   side_effect=insecure_chmod):
+                with self.assertRaises(OSError):
+                    session_store._write_json(path, {"uid": "u1"})
+            self.assertFalse(os.path.exists(path))
+
     def test_read_json_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as td:
             target = os.path.join(td, "target.json")
@@ -460,6 +549,94 @@ class SessionStoreSecurityTest(unittest.TestCase):
                                    return_value=legacy):
                 with self.assertWarns(RuntimeWarning):
                     self.assertIsNone(session_store.load_session(path=missing))
+
+    def test_current_session_0640_and_0644_are_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            session = os.path.join(td, "session.json")
+            missing = os.path.join(td, "missing.json")
+            with open(session, "w", encoding="utf-8") as fh:
+                fh.write('{"uid":"u1","utoken":"t","devid":"d"}')
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "_legacy_path",
+                                      return_value=missing):
+                for mode in (0o640, 0o644):
+                    os.chmod(session, mode)
+                    with self.assertWarns(RuntimeWarning):
+                        self.assertIsNone(session_store.load_session())
+
+    def test_current_session_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "target.json")
+            link = os.path.join(td, "session.json")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write('{"uid":"u1","utoken":"t","devid":"d"}')
+            os.symlink(target, link)
+            with mock.patch.object(session_store, "SESSION_PATH", link), \
+                    mock.patch.object(session_store, "_legacy_path",
+                                      return_value=os.path.join(td, "missing.json")):
+                with self.assertWarns(RuntimeWarning):
+                    self.assertIsNone(session_store.load_session())
+
+    def test_current_session_0600_loads(self):
+        with tempfile.TemporaryDirectory() as td:
+            session = os.path.join(td, "session.json")
+            missing = os.path.join(td, "missing.json")
+            with open(session, "w", encoding="utf-8") as fh:
+                fh.write('{"uid":"u1","utoken":"t","devid":"d"}')
+            os.chmod(session, 0o600)
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "_legacy_path",
+                                      return_value=missing):
+                self.assertEqual(session_store.load_session()["uid"], "u1")
+
+    def test_device_with_wide_permissions_is_not_loaded(self):
+        with tempfile.TemporaryDirectory() as td:
+            device = os.path.join(td, "device.json")
+            missing = os.path.join(td, "missing.json")
+            with open(device, "w", encoding="utf-8") as fh:
+                fh.write('{"devid":"old"}')
+            os.chmod(device, 0o644)
+            with mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_legacy_path",
+                                      return_value=missing):
+                with self.assertWarns(RuntimeWarning):
+                    self.assertEqual(
+                        session_store.load_or_create_devid(lambda: "new"), "new")
+            self.assertEqual(stat.S_IMODE(os.stat(device).st_mode), 0o600)
+
+    def test_device_symlink_is_not_loaded(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "target.json")
+            link = os.path.join(td, "device.json")
+            missing = os.path.join(td, "missing.json")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write('{"devid":"old"}')
+            os.symlink(target, link)
+            with mock.patch.object(session_store, "DEVICE_PATH", link), \
+                    mock.patch.object(session_store, "_legacy_path",
+                                      return_value=missing):
+                with self.assertWarns(RuntimeWarning):
+                    self.assertEqual(
+                        session_store.load_or_create_devid(lambda: "new"), "new")
+
+    def test_invalid_utf8_session_and_device_are_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            session = os.path.join(td, "session.json")
+            device = os.path.join(td, "device.json")
+            missing = os.path.join(td, "missing.json")
+            for path in (session, device):
+                with open(path, "wb") as fh:
+                    fh.write(b"\xff\xfe")
+                os.chmod(path, 0o600)
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_legacy_path",
+                                      return_value=missing):
+                with self.assertWarns(RuntimeWarning):
+                    self.assertIsNone(session_store.load_session())
+                with self.assertWarns(RuntimeWarning):
+                    self.assertEqual(
+                        session_store.load_or_create_devid(lambda: "new"), "new")
 
     def test_delete_session_cleans_tmp_files(self):
         with tempfile.TemporaryDirectory() as td:
@@ -531,6 +708,21 @@ class CsvExportSecurityTest(unittest.TestCase):
         self.assertEqual(data["remark"], "' \n=HYPERLINK(\"https://example.invalid\")")
         self.assertEqual(data["bookid"], "'=1+1")
         self.assertEqual(data["source_money"], "-12.34")
+
+    def test_non_numeric_ids_and_type_are_formula_escaped(self):
+        bills = [{
+            "id": "001000", "bookid": "-01", "cateid": "=2+2", "type": "=3+3",
+            "money": "1.2300", "time": 1700000000, "remark": "",
+            "extra": {"curr": {"ss": "CNY", "sv": "1.2300"}},
+        }]
+        rows = list(csv.reader(io.StringIO(bills_to_csv(bills, []))))
+        data = dict(zip(rows[0], rows[1]))
+        self.assertEqual(data["id"], "001000")
+        self.assertEqual(data["bookid"], "-01")
+        self.assertEqual(data["category_id"], "'=2+2")
+        self.assertEqual(data["type"], "'=3+3")
+        self.assertEqual(data["money"], "1.2300")
+        self.assertEqual(data["source_money"], "1.2300")
 
     def test_numeric_identifiers_keep_original_text(self):
         bills = [{
