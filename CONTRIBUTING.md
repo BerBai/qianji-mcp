@@ -133,9 +133,9 @@ must not be described as complete until implemented.
 
 ## Repository protection runbook
 
-The commands below are intentionally **not executed by this repository**. A
-repository administrator must apply them after the code changes are merged.
-They use GitHub's classic branch protection API and repository rulesets API.
+As of 2026-12-05, `main` branch protection and the `Protect release tags`
+ruleset are applied. The commands below are kept for audit and recovery; they
+use GitHub's classic branch protection API and repository rulesets API.
 
 Prerequisites:
 
@@ -187,9 +187,9 @@ Prerequisites:
      "enforce_admins": true,
      "required_pull_request_reviews": {
        "dismiss_stale_reviews": true,
-       "require_code_owner_reviews": true,
-       "required_approving_review_count": 1,
-       "require_last_push_approval": true
+       "require_code_owner_reviews": false,
+       "required_approving_review_count": 0,
+       "require_last_push_approval": false
      },
      "restrictions": null,
      "allow_force_pushes": false,
@@ -206,7 +206,7 @@ Prerequisites:
    ```bash
    gh api --method POST repos/BerBai/qianji-mcp/rulesets --input - <<'JSON'
    {
-     "name": "protect-release-tags",
+     "name": "Protect release tags",
      "target": "tag",
      "enforcement": "active",
      "conditions": {
@@ -216,9 +216,10 @@ Prerequisites:
        }
      },
      "rules": [
-       {"type": "update"},
-       {"type": "deletion"}
-     ]
+       {"type": "deletion"},
+       {"type": "non_fast_forward"}
+     ],
+     "bypass_actors": []
    }
    JSON
    ```
@@ -232,7 +233,10 @@ Prerequisites:
      --jq '{protection_rules:.protection_rules,deployment_branch_policy:.deployment_branch_policy}'
    ```
 
-If a tag-creation restriction is added later, configure an explicit authorized
+The current branch protection deliberately uses `required_approving_review_count=0`
+because there is only one collaborator; this enforces PR + checks without a
+self-approval deadlock. Once a second reviewer exists, switch to at least one
+approval and require CODEOWNER review. If a tag-creation restriction is added later, configure an explicit authorized
 bypass for the release workflow owner and test it. Do not assume an unprotected
 tag can never be created while creation is intentionally delegated to the
 approved release job.

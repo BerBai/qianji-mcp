@@ -37,23 +37,27 @@ review; **it is not a legal conclusion or a substitute for legal advice**.
 
 ## Repository governance baseline
 
-Current GitHub settings still have material gaps:
+Current GitHub settings and remaining gaps:
 
 | Control | Current state | Required status |
 |---|---|---|
-| `main` branch protection | `protected=false` | Enable PR review, CODEOWNER review, required checks, and admin enforcement |
-| Repository rulesets | none | Add branch/tag rulesets |
+| `main` branch protection | enabled: PR + required checks, admin enforcement, no force push/deletion, linear history | Keep enabled; add independent approval when a second collaborator exists |
+| Repository rulesets | `Protect release tags` active for `refs/tags/v*`; deletion and non-fast-forward mutation blocked | Keep enabled; creation remains allowed for approved releases |
 | Release environment reviewer | only `BerBai` | Add an independent reviewer/team |
 | Dependabot security updates | enabled | Keep enabled |
 | Secret scanning / push protection | enabled | Keep enabled |
 | Secret scanning non-provider patterns | disabled | Recommended hardening |
 | Secret scanning validity checks | disabled | Recommended hardening |
 | CodeQL trigger | PR to `main`, push to `main`, weekly, manual | Configured in `.github/workflows/codeql.yml` |
-| Required CodeQL/CI checks | not enforced until branch protection is enabled | Make `Analyze Python`, `actionlint`, `Secret scan`, and every `Python 3.x` job required |
+| Required CodeQL/CI checks | enforced: `Analyze Python`, `actionlint`, `Secret scan`, and every `Python 3.x` job | Keep all checks required |
 | Actions allowed policy | `all`; `sha_pinning_required=false` | Restrict to approved actions and enforce SHA pinning |
 | Build tools | exact `build`/`twine`/`setuptools` pins; no hash lock | Add hash-locked constraints; sdist smoke already uses `--no-build-isolation` |
 
-The exact `gh api` commands for branch and tag protection are maintained in
+`main` currently enforces PR + required checks but does **not** require an
+independent human approval because the repository has only one collaborator.
+Add a second independent reviewer/team before treating the release approval
+gate as usable. The exact `gh api` commands for auditing or re-applying branch
+and tag protection are maintained in
 [`CONTRIBUTING.md`](CONTRIBUTING.md#repository-protection-runbook). They are
 operational guidance only; this repository does not apply GitHub organization or
 repository settings from code.
