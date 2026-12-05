@@ -1158,7 +1158,6 @@ class QianjiClient:
             raise QianjiError("WRITE_UNCONFIRMED", "钱迹未返回明确的写入结果，请先核查账本再重试")
         new_ids = [str(x) for x in result.get("new_ids") or []]
         conf_ids = [str(x) for x in result.get("conf_ids") or []]
-        submitted = set(ids)
         accepted_ids = [bid for bid in ids if bid in set(new_ids)]
         missing_ids = [bid for bid in ids if bid not in set(new_ids)]
         conflicted_ids = [bid for bid in ids if bid in set(conf_ids)]
@@ -3469,10 +3468,10 @@ class QianjiClient:
                 problems.append(
                     f"starttime 回执无效：{install.get('starttime')}")
         idata = install.get("data")
-        if isinstance(idata, dict) and idata.get("cateid") is not None:
-            if str(idata.get("cateid")) != str(cateid):
-                problems.append(
-                    f"data.cateid 回执 {idata.get('cateid')} ≠ 提交 {cateid}")
+        if isinstance(idata, dict) and idata.get("cateid") is not None \
+                and str(idata.get("cateid")) != str(cateid):
+            problems.append(
+                f"data.cateid 回执 {idata.get('cateid')} ≠ 提交 {cateid}")
         bills = data.get("bills")
         # 每期分摊额判据：(总额 + 总手续费) / 期数，HALF_UP 两位小数。
         from decimal import ROUND_HALF_UP
@@ -4578,9 +4577,9 @@ class QianjiClient:
                 got_tags = [str(t) for t in ((after.get("extra") or {}).get("tags") or [])]
                 if got_tags != [str(t) for t in tags]:
                     raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的标签未改到位")
-            if flag is not None:
-                if str((after.get("extra") or {}).get("flag")) != str(int(flag)):
-                    raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的 flag 未改到位")
+            if flag is not None and \
+                    str((after.get("extra") or {}).get("flag")) != str(int(flag)):
+                raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的 flag 未改到位")
         return {"ids": ids, "values": values, "modified": len(ids), "verified": True}
 
     def batch_delete_bills(self, bill_ids):
