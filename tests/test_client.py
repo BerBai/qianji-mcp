@@ -474,6 +474,26 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
         self.assertEqual(len(fake.calls), 3)
 
+    def test_core_list_read_paths_retry_on_9002(self):
+        for path in ("/syncv2/pull", "/repeat_task/list",
+                     "/installment/list"):
+            with self.subTest(path=path):
+                fake = FakeTransport()
+                state = {"n": 0}
+
+                def flaky(_h, _b, state=state):
+                    state["n"] += 1
+                    if state["n"] == 1:
+                        return envelope(None, ec=9002)
+                    return envelope({"list": []})
+
+                fake.add(path, flaky)
+                client = self._client(
+                    fake, min_interval=0, sleeper=lambda _s: None,
+                    clock=lambda: 0.0)
+                self.assertEqual(client.call(path), {"list": []})
+                self.assertEqual(state["n"], 2)
+
     def test_asset_statend_is_write_path_and_not_retried(self):
         fake = FakeTransport()
         fake.add("/asset/statend", lambda h, b: envelope(None, ec=9002))

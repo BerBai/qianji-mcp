@@ -614,7 +614,8 @@ _READ_PATHS = frozenset({
     "/book/typelist", "/budget/list", "/category/deletecheckv2",
     "/category/iconlist", "/category/listv2", "/client/init",
     "/currency/listv2", "/import/packs", "/import/platforms",
-    "/saving/list", "/tag/list", "/usercard/listv2",
+    "/installment/list", "/repeat_task/list", "/saving/list",
+    "/syncv2/pull", "/tag/list", "/usercard/listv2",
 })
 
 # ec=9002（疑似服务端按频率限流）时纯读接口的退避秒数：最多重试 2 次。
