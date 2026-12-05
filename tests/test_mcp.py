@@ -670,6 +670,25 @@ class McpOpaqueFieldSanitizationTest(unittest.TestCase):
         self.assertIn("CNY 31m", encoded)
         self.assertIn('"kind": "daily"', encoded)
 
+    def test_unicode_format_and_line_separators_are_replaced(self):
+        raw = "safe\u202eevil\u2066\u200b\u2028line\u2029para"
+        cleaned = mcp_server._clean_untrusted_text(raw)
+        for char in ("\u202e", "\u2066", "\u200b", "\u2028", "\u2029"):
+            self.assertNotIn(char, cleaned)
+        self.assertIn("safe", cleaned)
+        self.assertIn("line", cleaned)
+
+        safe_payload = mcp_server._clean_output_value({
+            "value": raw,
+            "nested": [{"value": raw}],
+            "untrusted_data": True,
+        })
+        payload = json.loads(mcp_server.make_result(
+            safe_payload)["content"][0]["text"])
+        for value in (payload["value"], payload["nested"][0]["value"]):
+            for char in ("\u202e", "\u2066", "\u200b", "\u2028", "\u2029"):
+                self.assertNotIn(char, value)
+
 
 class RepeatStubClient:
     def __init__(self):

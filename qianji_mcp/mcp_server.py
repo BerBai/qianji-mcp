@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import datetime
+import unicodedata
 from copy import deepcopy
 
 from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
@@ -105,6 +106,7 @@ _UNTRUSTED_TEXT_LIMIT = 500
 _ERROR_TEXT_LIMIT = 240
 _MAX_RESULT_CHARS = 200_000
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_UNSAFE_UNICODE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 _SAFE_BILL_FIELDS = (
     "id", "bookid", "cateid", "type", "money", "time", "date",
     "category_name",
@@ -144,10 +146,14 @@ _SAFE_INSTALLMENT_FIELDS = (
 
 
 def _clean_untrusted_text(value, limit=_UNTRUSTED_TEXT_LIMIT):
-    """清洗控制字符/孤立代理项并截断用户可控文本。"""
+    """清洗控制/格式字符与代理项并截断用户可控文本。"""
     if value is None:
         return ""
     text = _CONTROL_CHARS.sub(" ", str(value))
+    text = "".join(
+        " " if unicodedata.category(char) in _UNSAFE_UNICODE_CATEGORIES else char
+        for char in text
+    )
     # 孤立 surrogate 在 ensure_ascii=False 输出时可能触发编码错误。
     text = text.encode("utf-8", "replace").decode("utf-8").strip()
     if len(text) > limit:
