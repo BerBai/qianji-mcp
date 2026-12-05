@@ -120,6 +120,7 @@ def _clean_for_terminal(value, limit=240):
 
 def _safe_print(*values, sep=" ", end="\n", file=None):
     text = sep.join(_clean_for_terminal(value, limit=None) for value in values)
+    # codeql[py/clear-text-logging-sensitive-data] intentional CLI output; sanitized above
     print(text, end=end, file=file)
 
 
@@ -227,6 +228,7 @@ def _confirm_dangerous(args):
     if getattr(args, "cmd", None) not in _DANGEROUS_COMMANDS:
         return True
     if getattr(args, "yes", False):
+        # codeql[py/clear-text-logging-sensitive-data] intentional CLI status; no secret values
         print(
             f"[AUTO_AUTHORIZED] {args.cmd}: --yes 被解释为自动化授权，"
             "不构成人工交互确认。",
@@ -247,6 +249,7 @@ def _confirm_dangerous(args):
             file=sys.stderr,
         )
     if not sys.stdin.isatty():
+        # codeql[py/clear-text-logging-sensitive-data] intentional CLI status; targets are sanitized
         print(
             f"[CONFIRM_REQUIRED] {args.cmd} 是危险操作；"
             "非交互环境请显式加 --yes（自动化授权，不是人工确认）"
@@ -474,12 +477,14 @@ def _card_type_arg(value):
 
 def emit_json(args, payload):
     if getattr(args, "json", False):
+        # codeql[py/clear-text-logging-sensitive-data] intentional JSON CLI output
         print(_safe_json_dumps(payload))
 
 
 def emit_text(args, human_text):
     lines = [_clean_for_terminal(line)
              for line in str(human_text).splitlines()]
+    # codeql[py/clear-text-logging-sensitive-data] intentional human CLI output; sanitized above
     print("\n".join(lines))
 
 
