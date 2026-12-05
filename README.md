@@ -287,7 +287,7 @@ python3 -m unittest discover -s tests -v
 - CodeQL 现在覆盖 `main` 的 pull request、push、每周 schedule 和手动触发；但仓库尚未启用 branch protection，因此 CodeQL、actionlint、secret scan 和 Python 矩阵测试目前还不是强制 required checks。
 - Dependabot security updates 已启用；Actions 当前仍使用 SHA pin，但仓库级 `sha_pinning_required` 尚未强制，允许的 Actions 范围也仍需收紧。
 - `release` environment 当前为 `prevent_self_review=true`、`can_admins_bypass=false`，但 reviewer 只有 `BerBai`，无法形成独立审批；`main` 尚无 branch protection，`v*` tag 也尚无 ruleset。精确的 `gh api` 加固命令见 [CONTRIBUTING.md](CONTRIBUTING.md#repository-protection-runbook)。
-- 构建工具已精确固定到 `build==1.3.0`、`twine==6.1.0`、`setuptools==82.0.0`，sdist smoke 使用 `--no-build-isolation`；但仍没有 hash lock/`--require-hashes`，这是已知剩余硬化项。
+- 构建工具已精确固定到 `build==1.3.0`、`twine==6.1.0`、`setuptools==82.0.1`，sdist smoke 使用 `--no-build-isolation`；但仍没有 hash lock/`--require-hashes`，这是已知剩余硬化项。Dependabot 当前建议的 `setuptools==84.1.0` 在 2026-12-05 的 PyPI 尚不可安装，因此两个 setuptools 告警继续按上游补丁待发布跟踪，不擅自固定到无法构建的版本。
 
 ## 普通用户与会员权限边界
 

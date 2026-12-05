@@ -122,7 +122,10 @@ checks the `qianji-mcp` metadata version in both the wheel and sdist before any
 GitHub release is created or changed.
 
 Build tools are exact-version pinned in `pyproject.toml` and visible to
-Dependabot: `build==1.3.0`, `twine==6.1.0`, and `setuptools==82.0.0`. The build
+Dependabot: `build==1.3.0`, `twine==6.1.0`, and `setuptools==82.0.1`. The
+Dependabot-suggested patched `setuptools==84.1.0` was not installable from PyPI
+as of 2026-12-05, so the two open setuptools alerts remain tracked as an
+upstream-patch gap rather than being hidden with an unbuildable pin. The build
 and sdist smoke use `--no-build-isolation`. This is **not** a full hash lock:
 transitive dependencies can still be resolved from PyPI. A hash-locked
 constraints file plus `pip install --require-hashes` remains a hardening gap and
