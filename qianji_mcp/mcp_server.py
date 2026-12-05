@@ -14,6 +14,7 @@ import math
 import os
 import re
 import sys
+import datetime
 from copy import deepcopy
 
 from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
@@ -211,6 +212,31 @@ def _page_args(args, default=200):
     return max(1, min(limit, 1000)), max(0, offset)
 
 
+_DATE_ARG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _date_range(args):
+    """Validate and normalize MCP date-range arguments as ISO dates."""
+    parsed = {}
+    for name in ("from", "to"):
+        value = args.get(name)
+        if value is None:
+            parsed[name] = None
+            continue
+        if not isinstance(value, str) or not _DATE_ARG_RE.fullmatch(value):
+            raise QianjiError(
+                "PARAM", f"{name} 必须是 YYYY-MM-DD 格式的真实日期")
+        try:
+            parsed[name] = datetime.date.fromisoformat(value).isoformat()
+        except ValueError as exc:
+            raise QianjiError(
+                "PARAM", f"{name} 必须是 YYYY-MM-DD 格式的真实日期") from exc
+    if (parsed["from"] is not None and parsed["to"] is not None
+            and parsed["from"] > parsed["to"]):
+        raise QianjiError("PARAM", "from 不能晚于 to")
+    return parsed["from"], parsed["to"]
+
+
 def _page_meta(total, returned, offset, limit):
     end = offset + returned
     truncated = end < total
@@ -358,10 +384,9 @@ def _fetch_bills(client, bookid):
 
 
 def tool_bills(args):
+    date_from, date_to = _date_range(args)
     client = get_client()
     bookid = str(args.get("bookid", "-1"))
-    date_from = args.get("from")
-    date_to = args.get("to")
     limit = int(args.get("limit", 200))
     offset = int(args.get("offset", 0))
     include_raw_text = args.get("include_raw_text") is True
@@ -909,6 +934,7 @@ def tool_cancel_reimbursement(args):
 
 
 def tool_search_bills(args):
+    date_from, date_to = _date_range(args)
     client = get_client()
     if not args.get("keyword"):
         raise QianjiError("PARAM", "搜索需要 keyword")
@@ -918,7 +944,7 @@ def tool_search_bills(args):
     offset = int(args.get("offset", 0))
     keyword = _clean_untrusted_text(args["keyword"], 200)
     result = client.search_bills(str(args["keyword"]), bookid=bookid,
-                                 date_from=args.get("from"), date_to=args.get("to"))
+                                 date_from=date_from, date_to=date_to)
     rows = []
     for raw in result.get("list", []):
         item = _safe_bill_summary(raw, raw.get("category_name", ""))
@@ -936,6 +962,7 @@ def tool_search_bills(args):
         "truncated": truncated,
         "next_offset": offset + len(page) if truncated else None,
         "list": page,
+        "range": {"from": date_from, "to": date_to},
         "untrusted_data": True,
     }
 
@@ -1337,6 +1364,7 @@ def tool_user_profile(args):
 
 
 def tool_stats(args):
+    date_from, date_to = _date_range(args)
     client = get_client()
     # 口径与 CLI/验收一致：不传 bookid = 全部账本合计；传了（含 "-1" 主账本）才按账本过滤。
     bookid_arg = args.get("bookid")
@@ -1349,8 +1377,8 @@ def tool_stats(args):
     stats = compute_stats(
         result["bills"],
         list(cats.values()),
-        date_from=args.get("from"),
-        date_to=args.get("to"),
+        date_from=date_from,
+        date_to=date_to,
         bookid=str(bookid_arg) if bookid_arg is not None else None,
     )
     for item in stats.get("by_category", []):

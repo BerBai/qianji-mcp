@@ -1063,6 +1063,56 @@ class McpValidationTest(unittest.TestCase):
         self.assertTrue(response["result"]["isError"])
         self.assertIn("arguments 必须是对象", self._error_text(response))
 
+    def test_invalid_date_ranges_return_param_before_upstream_access(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=AssertionError("date validation must run first")):
+            for tool in ("qianji_bills", "qianji_search_bills", "qianji_stats"):
+                arguments = {"from": "not-a-date"}
+                if tool == "qianji_search_bills":
+                    arguments["keyword"] = "x"
+                response = self._call(tool, arguments)
+                self.assertTrue(response["result"]["isError"], tool)
+                self.assertIn("[PARAM]", self._error_text(response), tool)
+                self.assertIn("YYYY-MM-DD", self._error_text(response), tool)
+            response = self._call(
+                "qianji_bills", {"from": "2026-11-02", "to": "2026-11-01"})
+            self.assertIn("from 不能晚于 to", self._error_text(response))
+
+    def test_valid_date_ranges_are_normalized_in_outputs(self):
+        class DateRangeStub:
+            def sync_pull_all(self, bookid="-1"):
+                return {
+                    "bills": [{
+                        "id": "1", "bookid": "-1", "cateid": "10",
+                        "type": 0, "money": "1.00", "time": TS_NOV,
+                    }],
+                    "categories": [], "deletes": [], "cursors": {},
+                }
+
+            def list_categories(self, bookid=None):
+                return []
+
+            def search_bills(self, keyword, bookid="-1", date_from=None,
+                             date_to=None):
+                return {"count": 0, "list": []}
+
+        with mock.patch.object(mcp_server, "get_client", lambda: DateRangeStub()):
+            bills = mcp_server.tool_bills({
+                "from": "2026-11-01", "to": "2026-11-30"})
+            search = mcp_server.tool_search_bills({
+                "keyword": "x", "from": "2026-11-01", "to": "2026-11-30"})
+            stats = mcp_server.tool_stats({
+                "from": "2026-11-01", "to": "2026-11-30"})
+        self.assertEqual(
+            bills["range"], {"from": "2026-11-01", "to": "2026-11-30",
+                             "bookid": "-1"})
+        self.assertEqual(
+            search["range"], {"from": "2026-11-01", "to": "2026-11-30"})
+        self.assertEqual(
+            stats["range"]["from"], "2026-11-01")
+        self.assertEqual(stats["range"]["to"], "2026-11-30")
+
 
 class McpProtocolTest(unittest.TestCase):
     def test_initialize_marks_server_unofficial(self):
