@@ -221,7 +221,7 @@ jobs:
         if: steps.plan.outputs.should_release == 'true'
         run: |
           cd dist
-          sha256sum *.whl *.tar.gz > SHA256SUMS
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Install wheel and smoke test entry points
