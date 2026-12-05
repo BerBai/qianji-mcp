@@ -1577,6 +1577,13 @@ class QianjiClient:
             new_extra["flag"] = str(int(flag))
         updated["extra"] = new_extra
         updated["tags"] = list(new_extra.get("tags") or [])
+        sent_tags = [str(t) for t in updated["tags"]]
+        sent_flag = (str(new_extra.get("flag"))
+                     if "flag" in new_extra else None)
+        # 即使调用方没有显式传 tags，原账单的多标签也会随全量回填再次提交。
+        # 普通用户提交多标签会触发服务端丢弃整段 extra，因此必须对“实际
+        # 发送值”检查，而不是只检查本次显式参数。
+        self._check_tag_count(sent_tags)
         updated["updatetime"] = str(int(time.time()))
         # status=2 是「本地已变更待同步」标记：回拉到的账单 status=1，
         # 原样回填会被服务端当作无变更跳过（change_total=1 但 update_ids 为空，
@@ -1585,7 +1592,15 @@ class QianjiClient:
         payload = '{"bills":{"changelist":[' + self._encode_bill(updated) + "]}}"
         data = self.call("/bill/syncall", {"v": payload})
         self._check_sync_result(data, "update_ids", bill_id)
-        pulled = self.sync_pull_all(str(raw.get("bookid")))
+        try:
+            pulled = self.sync_pull_all(str(raw.get("bookid")))
+        except QianjiError as exc:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                "改账已被上游接受，但后置回拉失败；请先核查，不要直接重试"
+                f"（{exc.code}: {exc.message}）",
+                accepted_ids=[bill_id], verified=False, retryable=False,
+            ) from exc
         for b in pulled["bills"]:
             if b["id"] == bill_id:
                 if money is not None and Decimal(b["money"]) != Decimal(str(money)):
@@ -1596,13 +1611,17 @@ class QianjiClient:
                     raise QianjiError("WRITE_UNCONFIRMED", "回拉到的类型与修改不一致")
                 if remark is not None and b["remark"] != remark:
                     raise QianjiError("WRITE_UNCONFIRMED", "回拉到的备注与修改不一致")
-                if tags is not None:
-                    got_tags = [str(t) for t in ((b.get("extra") or {}).get("tags") or [])]
-                    if got_tags != [str(t) for t in tags]:
-                        raise QianjiError("WRITE_UNCONFIRMED", "回拉到的标签与修改不一致")
-                if flag is not None:
-                    if str((b.get("extra") or {}).get("flag")) != str(int(flag)):
-                        raise QianjiError("WRITE_UNCONFIRMED", "回拉到的 flag 与修改不一致")
+                got_tags = [
+                    str(t) for t in ((b.get("extra") or {}).get("tags") or [])]
+                if got_tags != sent_tags:
+                    raise QianjiError(
+                        "WRITE_UNCONFIRMED", "回拉到的标签与修改不一致",
+                        accepted_ids=[bill_id], retryable=False)
+                if sent_flag is not None and \
+                        str((b.get("extra") or {}).get("flag")) != sent_flag:
+                    raise QianjiError(
+                        "WRITE_UNCONFIRMED", "回拉到的 flag 与修改不一致",
+                        accepted_ids=[bill_id], retryable=False)
                 return {
                     "id": bill_id, "bookid": str(raw.get("bookid")),
                     "money": b["money"], "cateid": b["cateid"], "type": b["type"],

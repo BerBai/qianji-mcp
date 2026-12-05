@@ -929,6 +929,18 @@ class EditDeleteTest(unittest.TestCase):
             client.update_bill(bill["id"], money="1.00")
         self.assertEqual(ctx.exception.code, "WRITE_SCENARIO")
 
+    def test_update_post_accept_pull_failure_is_unconfirmed(self):
+        client, _server = server_client([PLAIN_BILL])
+        with mock.patch.object(
+                client, "sync_pull_all",
+                side_effect=QianjiError("UPSTREAM_UNCERTAIN", "pull timed out")):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(PLAIN_BILL["id"], remark="新备注")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(exc.details["accepted_ids"], [PLAIN_BILL["id"]])
+
 
 class RefundReimburseTest(unittest.TestCase):
     def test_refund_partial_and_limit(self):
@@ -1900,6 +1912,41 @@ class V080Test(unittest.TestCase):
         client.update_bill(bill["id"], money="21.00")
         self.assertEqual(server.store[bill["id"]]["extra"]["tags"], ["t5"])
         self.assertEqual(server.store[bill["id"]]["tags"], ["t5"])
+
+    def test_update_inherited_multi_tags_rejected_for_free_user(self):
+        bill = dict(PLAIN_BILL, extra={
+            "flag": 3, "tags": ["t1", "t2"], "transfee": 0})
+        client, server = server_client([bill])
+        server.viptype, server.vipend = "-1", "-1"
+        with self.assertRaises(QianjiError) as ctx:
+            client.update_bill(bill["id"], remark="只改备注")
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        self.assertNotIn("/bill/syncall", server.calls)
+        self.assertEqual(server.store[bill["id"]]["extra"]["tags"], ["t1", "t2"])
+
+    def test_update_verifies_inherited_tags(self):
+        bill = dict(PLAIN_BILL, extra={
+            "flag": 0, "tags": ["t5"], "transfee": 0})
+        client, _server = server_client([bill])
+        returned = dict(bill, money="21.00", extra={})
+        with mock.patch.object(client, "sync_pull_all", return_value={
+                "bills": [returned], "categories": [], "deletes": []}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(bill["id"], money="21.00")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("标签", ctx.exception.message)
+
+    def test_update_verifies_inherited_flag(self):
+        bill = dict(PLAIN_BILL, extra={
+            "flag": 3, "tags": [], "transfee": 0})
+        client, _server = server_client([bill])
+        returned = dict(bill, remark="只改备注", extra={"tags": []})
+        with mock.patch.object(client, "sync_pull_all", return_value={
+                "bills": [returned], "categories": [], "deletes": []}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(bill["id"], remark="只改备注")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("flag", ctx.exception.message)
 
     def test_batch_modify_tags_and_flag(self):
         b1 = dict(PLAIN_BILL, id="1700000000000100001")
