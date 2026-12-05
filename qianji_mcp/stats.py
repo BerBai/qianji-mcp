@@ -42,7 +42,16 @@ def _root_category(bill, categories_by_key, bills_by_id):
 
 
 def _category_names(categories):
-    return {str(c.get("id")): c.get("name", "") for c in categories}
+    """分类名索引：以 (bookid, id) 为键，禁止跨账本同 ID 互相覆盖。"""
+    return {
+        (str(c.get("bookid", "-1")), str(c.get("id"))): c.get("name", "")
+        for c in categories
+    }
+
+
+def _category_name(names, bookid, cateid):
+    key = (str(bookid), str(cateid))
+    return names.get(key, names.get(("-1", str(cateid)), ""))
 
 
 def search_bills_local(bills, categories, keyword, bookid=None,
@@ -64,7 +73,8 @@ def search_bills_local(bills, categories, keyword, bookid=None,
             continue
         if date_to and d > date_to:
             continue
-        cate_name = names.get(str(b.get("cateid")), "")
+        cate_name = _category_name(
+            names, b.get("bookid"), b.get("cateid"))
         haystack = " ".join(
             str(b.get(k) or "") for k in ("remark", "desc", "descinfo")
         ).lower()
@@ -137,7 +147,8 @@ def bills_to_csv(bills, categories):
                 type_words.get(b.get("type"), str(b.get("type")))),
             _csv_decimal_text(b["money"], "money"),
             _csv_decimal_text(b["money"], "base_money"),
-            _csv_safe_text(names.get(str(b.get("cateid")), "")),
+            _csv_safe_text(_category_name(
+                names, b.get("bookid"), b.get("cateid"))),
             _csv_numeric_or_safe_text(b.get("cateid", "")),
             _csv_safe_text(b.get("remark", "")),
             _csv_safe_text((curr or {}).get("ss", "") if curr else ""),
@@ -182,7 +193,8 @@ def compute_stats(bills, categories, date_from=None, date_to=None, bookid=None):
     cats_by_key = {}
     for c in categories:
         cats_by_key[(str(c.get("bookid")), str(c.get("id")))] = c
-        cats_by_key.setdefault(("*", str(c.get("id"))), c)
+        if str(c.get("bookid")) == "-1":
+            cats_by_key.setdefault(("*", str(c.get("id"))), c)
     bills_by_id = {str(b["id"]): b for b in bills}
 
     total_expense = Decimal("0")

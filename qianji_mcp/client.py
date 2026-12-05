@@ -2181,16 +2181,18 @@ class QianjiClient:
         return [c for c in cats if str(c.get("bookid")) in (want, "-1")]
 
     def _merged_categories(self, sync_categories):
-        """sync 分类 ∪ 全量目录（同 id 以全量为准）：分类名/层级解析专用。
+        """sync 分类 ∪ 全量目录（同 (bookid,id) 以全量为准）。
 
         sync 只带子集，挂在新子分类下的账单在 sync 里查不到分类名；
         全量目录兜底，sync 里独有的（目录已删但旧账单仍引用）也保留。
         """
         merged = {}
         for c in sync_categories or []:
-            merged[str(c.get("id"))] = c
+            key = (str(c.get("bookid", "-1")), str(c.get("id")))
+            merged[key] = c
         for c in self.list_categories(bookid=None):
-            merged[str(c.get("id"))] = c
+            key = (str(c.get("bookid", "-1")), str(c.get("id")))
+            merged[key] = c
         return list(merged.values())
 
     def create_category(self, name, cate_type=0, bookid="-1", icon=None,
