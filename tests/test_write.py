@@ -1985,7 +1985,10 @@ class QiniuUploadSecurityTest(unittest.TestCase):
             def read(self, size=-1):
                 return json.dumps({"key": "importfile/k1"}).encode("utf-8")
 
-        def fake_urlopen(request, timeout=None, context=None):
+            def geturl(self):
+                return "https://up-z2.qiniu.com"
+
+        def fake_open(request, timeout=None, context=None):
             captured["url"] = request.full_url
             captured["body"] = request.data
             captured["timeout"] = timeout
@@ -1993,8 +1996,7 @@ class QiniuUploadSecurityTest(unittest.TestCase):
 
         client = QianjiClient(session={
             "uid": "", "utoken": "", "devid": "mac-0123456789abcdef"})
-        with mock.patch("qianji_mcp.client.urllib.request.urlopen",
-                        fake_urlopen):
+        with mock.patch("qianji_mcp.client._open_no_redirect", fake_open):
             out = client._qiniu_upload(
                 "upload-token", "importfile/k1", b"date,type,money\n",
                 filename="x;headers=@/etc/hosts")
@@ -2019,18 +2021,44 @@ class QiniuUploadSecurityTest(unittest.TestCase):
             def read(self, size=-1):
                 return b"x" * (UPLOAD_MAX_RESPONSE_BYTES + 1)
 
-        def fake_urlopen(request, timeout=None, context=None):
+            def geturl(self):
+                return "https://up-z2.qiniu.com"
+
+        def fake_open(request, timeout=None, context=None):
             return Response()
 
         client = QianjiClient(session={
             "uid": "", "utoken": "", "devid": "mac-0123456789abcdef"})
-        with mock.patch("qianji_mcp.client.urllib.request.urlopen",
-                        fake_urlopen):
+        with mock.patch("qianji_mcp.client._open_no_redirect", fake_open):
             with self.assertRaises(QianjiError) as ctx:
                 client._qiniu_upload(
                     "upload-token", "importfile/k1", b"date,type,money\n")
         self.assertEqual(ctx.exception.code, "IMPORT_UPLOAD")
         self.assertIn("过长", ctx.exception.message)
+
+    def test_upload_rejects_unexpected_final_url(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def geturl(self):
+                return "https://evil.example/upload"
+
+            def read(self, size=-1):
+                return b"{}"
+
+        client = QianjiClient(session={
+            "uid": "", "utoken": "", "devid": "mac-0123456789abcdef"})
+        with mock.patch("qianji_mcp.client._open_no_redirect",
+                        lambda request, timeout=None, context=None: Response()):
+            with self.assertRaises(QianjiError) as ctx:
+                client._qiniu_upload(
+                    "upload-token", "importfile/k1", b"date,type,money\n")
+        self.assertEqual(ctx.exception.code, "IMPORT_UPLOAD")
+        self.assertIn("最终地址", ctx.exception.message)
 
 
 class ImportUpgradeTest(unittest.TestCase):
@@ -2119,6 +2147,24 @@ class ImportUpgradeTest(unittest.TestCase):
         self.assertIn("重复导入", str(ctx.exception))
         self.assertIn("连带删除", str(ctx.exception))  # 指引里带删包警告
 
+    def test_import_filename_is_basename_and_strict_allowlist(self):
+        import qianji_mcp.client as client_mod
+        self.assertEqual(
+            client_mod._validate_import_filename("../alipay-export_2026.csv"),
+            "alipay-export_2026.csv")
+        self.assertEqual(
+            client_mod._validate_import_filename("x;headers=@/etc/hosts"),
+            "hosts")
+        for bad in ("账单.csv", "a b.csv", "..", "."):
+            with self.assertRaises(QianjiError):
+                client_mod._validate_import_filename(bad)
+
+    def test_import_submit_file_validates_filename_internally(self):
+        client, server = self._client()
+        client.import_submit_file(
+            "importfile/k.csv", 77, "-1", "-1", "x;headers=@/etc/hosts")
+        self.assertEqual(server.last_submitfile_form["filename"], ["hosts"])
+
     def test_delete_pack_carries_warning(self):
         client, _ = self._client()
         client.import_template_file(self.LEGACY7)
@@ -2148,6 +2194,30 @@ class ImportUpgradeTest(unittest.TestCase):
                 client_mod.detect_import_csv_format(out["csv_text"]), "official13")
         finally:
             client_mod._download_text = orig
+
+    def test_template_download_curl_is_https_redirect_and_size_bounded(self):
+        import subprocess
+        import qianji_mcp.client as client_mod
+
+        class Proc:
+            returncode = 0
+            stdout = client_mod.OFFICIAL_IMPORT_TEMPLATE_CSV.encode("utf-8")
+            stderr = b""
+
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            return Proc()
+
+        with mock.patch.object(subprocess, "run", fake_run):
+            text = client_mod._download_text(client_mod.IMPORT_TEMPLATE_URL)
+        self.assertTrue(text.startswith("时间,分类"))
+        self.assertIn("--max-redirs", seen["argv"])
+        self.assertIn("0", seen["argv"])
+        self.assertIn("--proto", seen["argv"])
+        self.assertIn("=https", seen["argv"])
+        self.assertIn("--max-filesize", seen["argv"])
 
 
 class TagOnTest(unittest.TestCase):

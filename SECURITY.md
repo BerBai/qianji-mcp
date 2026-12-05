@@ -11,13 +11,16 @@ and can be backported safely.
 Please **do not open a public issue** for a vulnerability that could expose
 credentials, account data, local files, or allow destructive actions.
 
-Use GitHub's private vulnerability reporting:
+### Private vulnerability reporting
+
+GitHub private vulnerability reporting is **enabled** for this repository. Send
+the full report through:
 
 <https://github.com/BerBai/qianji-mcp/security/advisories/new>
 
-If private reporting is unavailable, open a minimal public issue asking the
-maintainer for a private contact channel, without including exploit details or
-sensitive data.
+If you cannot access that endpoint, open a public issue titled **“Security
+contact request”** containing only a request for a private channel. Do not
+include exploit details, credentials, account data, or reproduction steps.
 
 Please include, when possible:
 

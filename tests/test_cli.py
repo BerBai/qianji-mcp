@@ -22,6 +22,7 @@ MASKED_CARDNO = "**** **** **** 7890"
 class StubClient:
     last_include_sensitive = None
     last_import_call = None
+    last_bulk_import = None
 
     def client_init(self):
         return {
@@ -111,6 +112,16 @@ class StubClient:
     def delete_installment(self, plan_id):
         return {"plan_id": str(plan_id), "deleted": True, "verified": False,
                 "note": "无法回拉核验"}
+
+    def prepay_installment(self, payload):
+        return {"plan_id": payload.get("id"), "verified": False,
+                "note": "字段口径尚未确证，请到 App 查看"}
+
+    def create_bills(self, specs):
+        type(self).last_bulk_import = list(specs)
+        return [{"id": str(i + 1), "money": spec["money"],
+                 "remark": spec.get("remark", "")}
+                for i, spec in enumerate(specs)]
 
     def list_tags(self):
         return [{"id": "g1", "name": "标签组一", "tags": []}]
@@ -361,6 +372,54 @@ class CliTest(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["id"], "in9")
         self.assertTrue(payload["verified"])
+
+    def test_installment_prepay_unverified_message(self):
+        code, out, _ = run_cli([
+            "--yes", "installment-prepay", "--payload", '{"id":"in1","money":"100"}'])
+        self.assertEqual(code, 0)
+        self.assertIn("无法回拉核验", out)
+        self.assertIn("App", out)
+
+    def test_legacy_import_requires_confirmation(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category,remark,currency,base_money,book\n"
+                         "2026-11-01,支出,1.00,餐饮,导入,,,\n")
+            with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+                code, out, err = run_cli(["import", "--file", path])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("CONFIRM_REQUIRED", err)
+
+    def test_legacy_import_streams_rows_with_safe_reader(self):
+        StubClient.last_bulk_import = None
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category,remark,currency,base_money,book\n"
+                         "2026-11-01,支出,1.00,餐饮,第一笔,,,\n"
+                         "2026-11-02,收入,2.00,工资,第二笔,,,\n")
+            code, out, err = run_cli(["--yes", "import", "--file", path, "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["count"], 2)
+        self.assertEqual([r["money"] for r in StubClient.last_bulk_import],
+                         ["1.00", "2.00"])
+
+    def test_legacy_import_rejects_symlink(self):
+        StubClient.last_bulk_import = None
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "target.csv")
+            link = os.path.join(td, "link.csv")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category,remark,currency,base_money,book\n"
+                         "2026-11-01,支出,1.00,餐饮,导入,,,\n")
+            os.symlink(target, link)
+            code, out, err = run_cli(["--yes", "import", "--file", link])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("IMPORT_FILE_SYMLINK", err)
+        self.assertIsNone(StubClient.last_bulk_import)
 
     def test_budget_set_and_delete(self):
         code, out, _ = run_cli(["budget-set", "--money", "500",

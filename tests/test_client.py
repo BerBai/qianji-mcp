@@ -10,6 +10,7 @@ import os
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -429,6 +430,64 @@ class SessionStoreSecurityTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
+    def test_write_json_warns_when_chmod_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "session.json")
+            with mock.patch.object(session_store.os, "chmod",
+                                   side_effect=OSError("denied")):
+                with self.assertWarns(RuntimeWarning):
+                    session_store._write_json(path, {"uid": "u1"})
+            self.assertTrue(os.path.exists(path))
+
+    def test_read_json_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "target.json")
+            link = os.path.join(td, "session.json")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write('{"uid":"u1"}')
+            os.symlink(target, link)
+            with self.assertWarns(RuntimeWarning):
+                self.assertIsNone(session_store._read_json(link))
+
+    def test_legacy_session_with_wide_permissions_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            legacy = os.path.join(td, "session.json")
+            with open(legacy, "w", encoding="utf-8") as fh:
+                fh.write('{"uid":"u1","utoken":"t","devid":"d"}')
+            os.chmod(legacy, 0o644)
+            missing = os.path.join(td, "missing.json")
+            with mock.patch.object(session_store, "_legacy_path",
+                                   return_value=legacy):
+                with self.assertWarns(RuntimeWarning):
+                    self.assertIsNone(session_store.load_session(path=missing))
+
+    def test_delete_session_cleans_tmp_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            legacy = os.path.join(td, "legacy")
+            os.makedirs(legacy)
+            session = os.path.join(td, "session.json")
+            device = os.path.join(td, "device.json")
+            paths = [
+                session, os.path.join(td, "session.json.abc.tmp"),
+                os.path.join(td, "device.json.abc.tmp"),
+                os.path.join(legacy, "session.json"),
+                os.path.join(legacy, "session.json.abc.tmp"),
+                os.path.join(legacy, "device.json.abc.tmp"),
+            ]
+            for path in paths:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_LEGACY_DIR", legacy):
+                self.assertTrue(session_store.delete_session())
+            self.assertFalse(os.path.exists(session))
+            self.assertFalse(os.path.exists(paths[1]))
+            self.assertFalse(os.path.exists(paths[2]))
+            self.assertFalse(os.path.exists(paths[3]))
+            self.assertFalse(os.path.exists(paths[4]))
+            self.assertFalse(os.path.exists(paths[5]))
+
 
 class NormalizeBillTest(unittest.TestCase):
     def test_missing_remark_defaults_empty(self):
@@ -458,6 +517,132 @@ class CsvExportSecurityTest(unittest.TestCase):
         self.assertEqual(data["remark"], "'=HYPERLINK(\"https://example.invalid\")")
         self.assertEqual(data["category"], "'@危险分类")
         self.assertEqual(data["currency"], "'+CNY")
+
+    def test_formula_injection_after_leading_whitespace_and_bookid(self):
+        bills = [{
+            "id": "1", "bookid": "=1+1", "cateid": "10", "type": 0,
+            "money": "12.34", "time": 1700000000,
+            "remark": " \n=HYPERLINK(\"https://example.invalid\")",
+            "extra": {"curr": {"ss": "CNY", "sv": " -12.34"}},
+        }]
+        categories = [{"id": "10", "name": "餐饮"}]
+        rows = list(csv.reader(io.StringIO(bills_to_csv(bills, categories))))
+        data = dict(zip(rows[0], rows[1]))
+        self.assertEqual(data["remark"], "' \n=HYPERLINK(\"https://example.invalid\")")
+        self.assertEqual(data["bookid"], "'=1+1")
+        self.assertEqual(data["source_money"], "-12.34")
+
+    def test_numeric_identifiers_keep_original_text(self):
+        bills = [{
+            "id": "001000", "bookid": "-01", "cateid": "00010", "type": 0,
+            "money": "1.00", "time": 1700000000, "remark": "",
+        }]
+        rows = list(csv.reader(io.StringIO(bills_to_csv(bills, []))))
+        data = dict(zip(rows[0], rows[1]))
+        self.assertEqual(data["id"], "001000")
+        self.assertEqual(data["bookid"], "-01")
+        self.assertEqual(data["category_id"], "00010")
+
+    def test_invalid_money_is_rejected_before_csv_write(self):
+        bills = [{
+            "id": "1", "bookid": "-1", "cateid": "10", "type": 0,
+            "money": "=1+1", "time": 1700000000, "remark": "",
+        }]
+        with self.assertRaises(ValueError):
+            bills_to_csv(bills, [])
+
+
+class RawPostSecurityTest(unittest.TestCase):
+    class Response:
+        status = 200
+
+        def __init__(self, payload=b"{}"):
+            self.payload = payload
+
+        def read(self, size=-1):
+            return self.payload[:size] if size >= 0 else self.payload
+
+        def getheader(self, name):
+            return None
+
+    class Connection:
+        instances = []
+
+        def __init__(self, host, port, timeout=None, context=None):
+            self.host = host
+            self.port = port
+            self.tunnel = None
+            self.closed = False
+            self.response = RawPostSecurityTest.Response()
+            type(self).instances.append(self)
+
+        def set_tunnel(self, host, port, headers=None):
+            self.tunnel = (host, port, headers)
+
+        def putrequest(self, *args, **kwargs):
+            pass
+
+        def putheader(self, *args, **kwargs):
+            pass
+
+        def endheaders(self, body=None):
+            pass
+
+        def getresponse(self):
+            return self.response
+
+        def close(self):
+            self.closed = True
+
+    def test_no_proxy_bypasses_configured_proxy(self):
+        self.Connection.instances = []
+        with mock.patch.dict(os.environ, {
+                "HTTPS_PROXY": "http://proxy.invalid:8080",
+                "NO_PROXY": "api.qianjiapp.com"}, clear=False), \
+                mock.patch.object(client_mod.http.client, "HTTPSConnection",
+                                  self.Connection):
+            self.assertEqual(client_mod._raw_post(
+                "https://api.qianjiapp.com/client/init", {}, "a=1"), "{}")
+        self.assertIsNone(self.Connection.instances[0].tunnel)
+
+    def test_http_proxy_uses_connect_tunnel(self):
+        self.Connection.instances = []
+        with mock.patch.dict(os.environ, {
+                "HTTPS_PROXY": "http://proxy.invalid:8080",
+                "NO_PROXY": ""}, clear=False), \
+                mock.patch.object(client_mod.http.client, "HTTPSConnection",
+                                  self.Connection):
+            self.assertEqual(client_mod._raw_post(
+                "https://api.qianjiapp.com/client/init", {}, "a=1"), "{}")
+        self.assertEqual(self.Connection.instances[0].host, "proxy.invalid")
+        self.assertEqual(self.Connection.instances[0].port, 8080)
+        self.assertEqual(self.Connection.instances[0].tunnel[:2],
+                         ("api.qianjiapp.com", 443))
+
+    def test_https_proxy_is_rejected_instead_of_misused(self):
+        with mock.patch.dict(os.environ, {
+                "HTTPS_PROXY": "https://proxy.invalid:8443",
+                "NO_PROXY": ""}, clear=False):
+            with self.assertRaises(QianjiError) as ctx:
+                client_mod._raw_post(
+                    "https://api.qianjiapp.com/client/init", {}, "a=1")
+        self.assertEqual(ctx.exception.code, "PROXY_CONFIG")
+
+    def test_api_response_size_limit(self):
+        self.Connection.instances = []
+
+        class TooLarge(self.Connection):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.response = RawPostSecurityTest.Response(b"12345")
+
+        with mock.patch.object(client_mod, "API_MAX_RESPONSE_BYTES", 4), \
+                mock.patch.object(client_mod.http.client, "HTTPSConnection",
+                                  TooLarge):
+            with self.assertRaises(QianjiError) as ctx:
+                client_mod._raw_post(
+                    "https://api.qianjiapp.com/client/init", {}, "a=1")
+        self.assertEqual(ctx.exception.code, "UPSTREAM_TOO_LARGE")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install and run actionlint
+        run: |
+          ACTIONLINT_VERSION=1.7.12
+          ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o /tmp/actionlint.tar.gz
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color
+
   test:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-24.04
@@ -20,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.12", "3.13"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -49,6 +67,7 @@ jobs:
         run: |
           python -m venv .smoke-venv
           .smoke-venv/bin/python -m pip install --disable-pip-version-check dist/*.whl
+          .smoke-venv/bin/python -m pip check
           .smoke-venv/bin/qianji --help >/dev/null
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"0"}}}' \
             | .smoke-venv/bin/qianji-mcp > /tmp/qianji-mcp-initialize.json
@@ -61,4 +80,23 @@ jobs:
           assert response["id"] == 1
           assert response["result"]["serverInfo"]["name"] == "qianji"
           print("MCP initialize smoke test passed")
+          PY
+
+      - name: Install sdist and smoke test entry points
+        run: |
+          python -m venv .sdist-smoke-venv
+          .sdist-smoke-venv/bin/python -m pip install --disable-pip-version-check dist/*.tar.gz
+          .sdist-smoke-venv/bin/python -m pip check
+          .sdist-smoke-venv/bin/qianji --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-sdist-smoke","version":"0"}}}' \
+            | .sdist-smoke-venv/bin/qianji-mcp > /tmp/qianji-mcp-sdist-initialize.json
+          .sdist-smoke-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          response = json.loads(Path("/tmp/qianji-mcp-sdist-initialize.json").read_text(encoding="utf-8"))
+          assert response["jsonrpc"] == "2.0"
+          assert response["id"] == 1
+          assert response["result"]["serverInfo"]["name"] == "qianji"
+          print("MCP sdist initialize smoke test passed")
           PY

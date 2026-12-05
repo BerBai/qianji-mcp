@@ -1,6 +1,7 @@
 # 敏感会话文件：绝不提交
 session.json
 device.json
+*.tmp
 
 __pycache__/
 *.pyc
