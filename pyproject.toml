@@ -17,8 +17,8 @@ keywords = ["qianji", "mcp", "bookkeeping", "cli"]
 # Keep CI/release build tooling visible to Dependabot. These are exact-version
 # pins, not a full hash lock; see CONTRIBUTING.md for the remaining gap.
 dev = [
-    "build==1.3.0",
-    "twine==6.1.0",
+    "build==1.4.4",
+    "twine==6.2.0",
     "setuptools==82.0.1",
 ]
 
