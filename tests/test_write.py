@@ -1825,6 +1825,20 @@ class InstallmentCreateTest(unittest.TestCase):
         self.assertTrue(out_del["verified"])
         self.assertEqual(client.list_installments(), [])
 
+    def test_hidden_credit_card_installments_are_listed_and_verified(self):
+        client, server = server_client([])
+        _seed_credit_asset(server)
+        server.assets["1711207576673"]["status"] = "2"
+        server.installments.append({
+            "id": "hidden-plan", "assetid": "1711207576673",
+            "status": "1", "money": "10.00", "totalmoney": "20.00",
+            "totalcount": "2", "count": "1",
+        })
+        self.assertEqual(
+            [p["id"] for p in client.list_installments()], ["hidden-plan"])
+        out = client.delete_installment("hidden-plan")
+        self.assertTrue(out["verified"])
+
     def test_create_param_validation_zero_submit(self):
         client, server = server_client([])
         _seed_global_category(server)

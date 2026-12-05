@@ -4690,7 +4690,7 @@ class QianjiClient:
         """
         rows = []
         seen = set()
-        for asset in self.list_assets():
+        for asset in self.list_assets(include_hidden=True):
             if str(asset.get("type")) != "2":
                 continue
             for row in self._paged_list("/installment/list",
