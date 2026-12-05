@@ -1662,8 +1662,7 @@ def cmd_login(_client, args):
     finally:
         password = None  # 明文尽早释放
     save_session(client.session)
-    print(f"登录成功：{_clean_for_terminal(info.get('name'))}（"
-          f"uid={_clean_for_terminal(info['uid'], 80)}）")
+    print("登录成功并已保存本机会话")
     try:
         init = client.client_init()
         print(f"自检通过：共 {len(init.get('books', []))} 个账本，"
