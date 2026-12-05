@@ -21,12 +21,14 @@ vs 就按版本 0 处理，一切已认证接口统一回 ec=8888「当前版本
 - 密码只在 login() 调用处以明文传入并立即 MD5，明文不落盘、不进日志。
 """
 import base64
+import csv
 import hashlib
 import http.client
 import json
 import os
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -344,6 +346,15 @@ OFFICIAL_IMPORT_TEMPLATE_CSV = (
 )
 # 旧 7 列简化表头（v0.8.x 工具口径，服务端按表头名解析、至今兼容）。
 LEGACY_IMPORT_TEMPLATE_COLUMNS = ["日期", "类型", "金额", "分类", "子分类", "账户", "备注"]
+IMPORT_MAX_BYTES = 10 * 1024 * 1024
+IMPORT_MAX_LINES = 50000
+IMPORT_MAX_FILENAME = 255
+UPLOAD_MAX_RESPONSE_BYTES = 64 * 1024
+
+# 进程级限速状态：MCP 每次 tools/call 都会新建 QianjiClient，实例级
+# _last_request_at 无法覆盖这种调用方式，因此按 (BASE_URL, uid) 共享。
+_PROCESS_PACE_LOCK = threading.Lock()
+_PROCESS_PACE_LAST = {}
 
 
 def _download_text(url, timeout=30):
@@ -371,23 +382,71 @@ def _download_text(url, timeout=30):
 
 
 def detect_import_csv_format(csv_text):
-    """按首行表头识别导入 CSV 的格式：official13 / legacy7 / unknown。
-
-    服务端按表头名解析，两种已知表头都是子集/全集关系；unknown 只做
-    标注、照常透传提交（服务端能认多少算多少），不在客户端拦。
-    """
+    """按首行表头识别导入 CSV 的格式：official13 / legacy7 / unknown。"""
     first = ""
     for line in str(csv_text or "").splitlines():
         if line.strip():
             first = line
             break
     first = first.lstrip("﻿")
-    cells = [c.strip() for c in first.split(",")]
+    if not first:
+        return "unknown"
+    try:
+        cells = [c.strip() for c in next(csv.reader([first], strict=True))]
+    except (csv.Error, StopIteration):
+        return "unknown"
     if cells[:len(IMPORT_TEMPLATE_COLUMNS)] == IMPORT_TEMPLATE_COLUMNS:
         return "official13"
     if cells[:len(LEGACY_IMPORT_TEMPLATE_COLUMNS)] == LEGACY_IMPORT_TEMPLATE_COLUMNS:
         return "legacy7"
     return "unknown"
+
+
+def validate_import_csv(csv_text):
+    """校验第三方账单 CSV 的内容边界，返回识别出的表头格式。
+
+    只接受官方 13 列或旧 7 列表头；unknown 在上传前直接拒绝，避免把
+    任意文本先传到七牛再由上游处理。大小/行数限制是防止误传大文件
+    或恶意输入造成内存/带宽放大的低成本防线。
+    """
+    if not isinstance(csv_text, str):
+        raise QianjiError("PARAM", "导入内容必须是 UTF-8 文本")
+    text = csv_text
+    if not text.strip():
+        raise QianjiError("PARAM", "导入内容不能为空")
+    try:
+        encoded_size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise QianjiError("IMPORT_FORMAT", "导入内容不是有效的 UTF-8 文本") from exc
+    if encoded_size > IMPORT_MAX_BYTES:
+        raise QianjiError(
+            "IMPORT_TOO_LARGE",
+            f"导入文件超过 {IMPORT_MAX_BYTES // (1024 * 1024)}MB 上限")
+    if len(text.splitlines()) > IMPORT_MAX_LINES:
+        raise QianjiError(
+            "IMPORT_TOO_MANY_LINES",
+            f"导入文件超过 {IMPORT_MAX_LINES} 行上限")
+    fmt = detect_import_csv_format(text)
+    if fmt == "unknown":
+        expected = "、".join(IMPORT_TEMPLATE_COLUMNS)
+        legacy = "、".join(LEGACY_IMPORT_TEMPLATE_COLUMNS)
+        raise QianjiError(
+            "IMPORT_FORMAT",
+            f"无法识别导入表头；仅支持官方 13 列（{expected}）"
+            f"或旧 7 列（{legacy}）CSV")
+    return fmt
+
+
+def _validate_import_filename(filename):
+    if filename is None:
+        return "import.csv"
+    if not isinstance(filename, str) or not filename.strip():
+        raise QianjiError("PARAM", "导入文件名不能为空")
+    if len(filename) > IMPORT_MAX_FILENAME:
+        raise QianjiError("PARAM", f"导入文件名不能超过 {IMPORT_MAX_FILENAME} 字符")
+    if any(ch in filename for ch in "\r\n\x00"):
+        raise QianjiError("PARAM", "导入文件名包含非法控制字符")
+    return filename
 
 
 # 纯读接口（无状态变更）：只有这些路径在 ec=9002 时才允许自动退避重试；
@@ -421,7 +480,7 @@ def _default_min_interval():
 
 class QianjiClient:
     def __init__(self, session=None, fetcher=None, now_ms=None,
-                 min_interval=None, sleeper=None, clock=None):
+                 min_interval=None, sleeper=None, clock=None, pace_key=None):
         # session: {"uid": str, "utoken": str, "devid": str}
         self.session = session or {"uid": "", "utoken": "", "devid": ""}
         self._fetcher = fetcher  # 可注入的假传输层（测试用）：fn(url, headers, body_str) -> text
@@ -438,7 +497,10 @@ class QianjiClient:
         self._min_interval = max(0.0, float(min_interval))
         self._sleeper = sleeper or time.sleep
         self._clock = clock or time.monotonic
-        self._last_request_at = None
+        # 测试可传独立 pace_key；生产默认按账号共享，确保 MCP 每次新建
+        # client 时仍然遵守进程级请求间隔。
+        self._pace_key = pace_key if pace_key is not None else (
+            BASE_URL, str(self.session.get("uid") or ""))
 
     # ---------- 传输层 ----------
     def _http_post(self, url, headers, body_str):
@@ -447,16 +509,21 @@ class QianjiClient:
         return _raw_post(url, headers, body_str)
 
     def _pace(self):
-        """相邻请求之间补足最小间隔（频率优化，防触发服务端 9002 限流）。"""
+        """补足进程级最小请求间隔，防触发服务端 9002 限流。
+
+        在锁内预留下一次可发送时间，再在锁外 sleep；并发调用会排队，
+        不会因为多个 client 实例各自持有 _last_request_at 而绕过节流。
+        """
         if self._min_interval <= 0:
             return
         now = self._clock()
-        if self._last_request_at is not None:
-            deficit = self._min_interval - (now - self._last_request_at)
-            if deficit > 0:
-                self._sleeper(deficit)
-                now = self._clock()
-        self._last_request_at = now
+        with _PROCESS_PACE_LOCK:
+            last = _PROCESS_PACE_LAST.get(self._pace_key)
+            target = max(now, last + self._min_interval) if last is not None else now
+            _PROCESS_PACE_LAST[self._pace_key] = target
+        deficit = target - now
+        if deficit > 0:
+            self._sleeper(deficit)
 
     def call(self, path, body=None):
         """统一请求入口：先限速，再发请求。
@@ -3069,7 +3136,7 @@ class QianjiClient:
         实测形状（2026-12-04 测试账号只读拉取）：{"list": [{"id": "77",
         "name": "模板导入", "icon": ..., "guide": ""}, ...]}——平台码在
         id 字段（字符串数字），共 16 家，完全由服务端下发（服务端未下发
-        写死码表，App 也是拉表后按 code 传 pt）。全表见接口文档 3.14。
+        写死码表，App 也是拉表后按 code 传 pt）。全表以服务端下发为准。
         """
         return self.call("/import/platforms", {})
 
@@ -3166,6 +3233,12 @@ class QianjiClient:
         """
         import secrets
 
+        if not isinstance(file_bytes, (bytes, bytearray)):
+            raise QianjiError("PARAM", "上传内容必须是字节串")
+        if len(file_bytes) > IMPORT_MAX_BYTES:
+            raise QianjiError(
+                "IMPORT_TOO_LARGE",
+                f"导入文件超过 {IMPORT_MAX_BYTES // (1024 * 1024)}MB 上限")
         boundary = "----qianji-" + secrets.token_hex(16)
 
         def field(name, value):
@@ -3200,7 +3273,10 @@ class QianjiClient:
             with urllib.request.urlopen(
                     request, timeout=120,
                     context=ssl.create_default_context()) as response:
-                out = response.read().decode("utf-8", "replace")
+                raw = response.read(UPLOAD_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > UPLOAD_MAX_RESPONSE_BYTES:
+                    raise QianjiError("IMPORT_UPLOAD", "七牛返回内容过长")
+                out = raw.decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             raise QianjiError(
                 "IMPORT_UPLOAD", f"七牛上传失败 HTTP {e.code}")
@@ -3300,7 +3376,7 @@ class QianjiClient:
           金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片
           ——双账户转账/还款、手续费、优惠券、账单标记只有这套表头
           表达得了（标签与账单图片是会员相关，免费账号的服务端行为
-          见接口文档 3.14 的逐列实测表）；
+          见内部接口笔记（未随仓库发布）的逐列实测表）；
         - 旧 7 列简化表头（日期,类型,金额,分类,子分类,账户,备注）继续
           兼容，老文件照常能导。
         pt 可传平台码（77）或平台名（"模板导入"/"支付宝"），经
@@ -3310,10 +3386,9 @@ class QianjiClient:
         """
         import secrets
 
-        if not csv_text or not str(csv_text).strip():
-            raise QianjiError("PARAM", "导入内容不能为空")
+        fmt = validate_import_csv(csv_text)
+        filename = _validate_import_filename(filename)
         pt_code = self.resolve_import_platform(pt)
-        fmt = detect_import_csv_format(csv_text)
         token_info = self.import_upload_token()
         uid = str(self.session.get("uid") or "u")
         key = (f"importfile/{uid}_"

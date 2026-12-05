@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """离线测试：假传输层，不连真实钱迹、不碰真实账号。
 运行：python3 -m unittest discover -s tests -v"""
+import csv
+import io
 import json
 import sys
 import os
@@ -11,10 +13,11 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+from qianji_mcp import client as client_mod  # noqa: E402
 from qianji_mcp.client import QianjiClient, QianjiError, signature, md5  # noqa: E402
 from qianji_mcp.client import membership_from_userinfo  # noqa: E402
 from qianji_mcp import session_store  # noqa: E402
-from qianji_mcp.stats import compute_stats  # noqa: E402
+from qianji_mcp.stats import bills_to_csv, compute_stats  # noqa: E402
 
 
 def envelope(data, ec=200):
@@ -316,6 +319,7 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
 
     def _client(self, fake, **kw):
         kw.setdefault("now_ms", lambda: 1700000000000)
+        kw.setdefault("pace_key", ("test", id(self)))
         return QianjiClient(
             session={"uid": "", "utoken": "", "devid": "mac-0123456789abcdef"},
             fetcher=fake, **kw)
@@ -324,7 +328,7 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
         fake = FakeTransport()
         fake.add("/asset/list", lambda h, b: envelope({"list": [], "groups": []}))
         sleeps = []
-        ticks = iter([100.0, 100.25, 100.25, 101.5, 101.5])
+        ticks = iter([100.0, 100.25, 102.0])
         client = self._client(fake, min_interval=1.0,
                               sleeper=sleeps.append,
                               clock=lambda: next(ticks))
@@ -334,6 +338,26 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
         # 第 2 次调用时只过了 0.25s，须补 0.75s；第 3 次已过 1.25s，不睡。
         self.assertEqual(len(sleeps), 1)
         self.assertAlmostEqual(sleeps[0], 0.75)
+
+    def test_pacing_is_shared_across_client_instances(self):
+        fake = FakeTransport()
+        fake.add("/asset/list", lambda h, b: envelope({"list": [], "groups": []}))
+        sleeps = []
+        ticks = iter([200.0, 200.25])
+        key = ("test", id(self), "shared")
+        client_mod._PROCESS_PACE_LAST.pop(key, None)
+        try:
+            c1 = self._client(fake, min_interval=1.0,
+                              sleeper=sleeps.append,
+                              clock=lambda: next(ticks), pace_key=key)
+            c2 = self._client(fake, min_interval=1.0,
+                              sleeper=sleeps.append,
+                              clock=lambda: next(ticks), pace_key=key)
+            c1.call("/asset/list")
+            c2.call("/asset/list")
+        finally:
+            client_mod._PROCESS_PACE_LAST.pop(key, None)
+        self.assertEqual(sleeps, [0.75])
 
     def test_pacing_disabled_with_zero_interval(self):
         fake = FakeTransport()
@@ -414,6 +438,26 @@ class NormalizeBillTest(unittest.TestCase):
                                "time": "1700000000", "type": "20"})
         self.assertEqual(bill["remark"], "")
         self.assertEqual(bill["money"], "4")
+
+
+class CsvExportSecurityTest(unittest.TestCase):
+    def test_formula_injection_is_escaped_without_changing_money(self):
+        bills = [{
+            "id": "1", "bookid": "-1", "cateid": "10", "type": 0,
+            "money": "-12.34", "time": 1700000000,
+            "remark": "=HYPERLINK(\"https://example.invalid\")",
+            "extra": {"curr": {"ss": "+CNY", "sv": "-12.34"}},
+        }]
+        categories = [{"id": "10", "name": "@危险分类"}]
+        rows = list(csv.reader(io.StringIO(bills_to_csv(bills, categories))))
+        header, row = rows[0], rows[1]
+        data = dict(zip(header, row))
+        self.assertEqual(data["money"], "-12.34")
+        self.assertEqual(data["base_money"], "-12.34")
+        self.assertEqual(data["source_money"], "-12.34")
+        self.assertEqual(data["remark"], "'=HYPERLINK(\"https://example.invalid\")")
+        self.assertEqual(data["category"], "'@危险分类")
+        self.assertEqual(data["currency"], "'+CNY")
 
 
 if __name__ == "__main__":

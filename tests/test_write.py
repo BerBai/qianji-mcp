@@ -7,7 +7,13 @@ import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
-from qianji_mcp.client import QianjiClient, QianjiError  # noqa: E402
+from qianji_mcp.client import (
+    IMPORT_MAX_BYTES,
+    IMPORT_MAX_LINES,
+    UPLOAD_MAX_RESPONSE_BYTES,
+    QianjiClient,
+    QianjiError,
+)  # noqa: E402
 
 
 def make_client(behavior):
@@ -1976,7 +1982,7 @@ class QiniuUploadSecurityTest(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            def read(self):
+            def read(self, size=-1):
                 return json.dumps({"key": "importfile/k1"}).encode("utf-8")
 
         def fake_urlopen(request, timeout=None, context=None):
@@ -2001,6 +2007,30 @@ class QiniuUploadSecurityTest(unittest.TestCase):
         self.assertNotIn(b"x;headers", body)
         self.assertIn(b"upload-token", body)
         self.assertIn(b"date,type,money", body)
+
+    def test_upload_rejects_oversized_response(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size=-1):
+                return b"x" * (UPLOAD_MAX_RESPONSE_BYTES + 1)
+
+        def fake_urlopen(request, timeout=None, context=None):
+            return Response()
+
+        client = QianjiClient(session={
+            "uid": "", "utoken": "", "devid": "mac-0123456789abcdef"})
+        with mock.patch("qianji_mcp.client.urllib.request.urlopen",
+                        fake_urlopen):
+            with self.assertRaises(QianjiError) as ctx:
+                client._qiniu_upload(
+                    "upload-token", "importfile/k1", b"date,type,money\n")
+        self.assertEqual(ctx.exception.code, "IMPORT_UPLOAD")
+        self.assertIn("过长", ctx.exception.message)
 
 
 class ImportUpgradeTest(unittest.TestCase):
@@ -2052,6 +2082,33 @@ class ImportUpgradeTest(unittest.TestCase):
         out = client.import_template_file(self.OFFICIAL13)
         self.assertEqual(out["format"], "official13")
         self.assertEqual(out["pt"], 77)
+
+    def test_import_file_rejects_unknown_before_token_or_upload(self):
+        client, server = self._client()
+        before = list(server.calls)
+        with self.assertRaises(QianjiError) as ctx:
+            client.import_template_file("foo,bar\n1,2\n")
+        self.assertEqual(ctx.exception.code, "IMPORT_FORMAT")
+        self.assertEqual(server.calls, before)
+        self.assertNotIn("/common/uploadtoken", server.calls)
+
+    def test_import_file_rejects_oversize_before_token(self):
+        client, server = self._client()
+        text = "日期,类型,金额,分类,子分类,账户,备注\n" + "x" * (IMPORT_MAX_BYTES + 1)
+        before = list(server.calls)
+        with self.assertRaises(QianjiError) as ctx:
+            client.import_template_file(text)
+        self.assertEqual(ctx.exception.code, "IMPORT_TOO_LARGE")
+        self.assertEqual(server.calls, before)
+
+    def test_import_file_rejects_too_many_lines_before_token(self):
+        client, server = self._client()
+        text = "日期,类型,金额,分类,子分类,账户,备注\n" + "x\n" * IMPORT_MAX_LINES
+        before = list(server.calls)
+        with self.assertRaises(QianjiError) as ctx:
+            client.import_template_file(text)
+        self.assertEqual(ctx.exception.code, "IMPORT_TOO_MANY_LINES")
+        self.assertEqual(server.calls, before)
 
     def test_import_repeat_file_translation(self):
         client, server = self._client()

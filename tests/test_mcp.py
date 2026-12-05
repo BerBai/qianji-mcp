@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """MCP 工具离线测试：桩客户端替换 get_client，不连真实账号。"""
 import os
+import io
+import json
 import sys
 import unittest
 from unittest import mock
@@ -116,6 +118,12 @@ class McpRepeatCreateTest(unittest.TestCase):
             set(tool["inputSchema"]["required"]),
             {"money", "category", "repeat_type", "repeat_values",
              "start_date"})
+
+    def test_toggle_repeat_task_description_points_to_create_tool(self):
+        tool = next(t for t in mcp_server.TOOLS
+                    if t["name"] == "qianji_toggle_repeat_task")
+        self.assertIn("qianji_create_repeat_task", tool["description"])
+        self.assertNotIn("须先在 App 里创建", tool["description"])
 
     def test_create_repeat_task_handler_passes_args(self):
         out = mcp_server.tool_create_repeat_task({
@@ -238,8 +246,58 @@ class McpImportRemovedTest(unittest.TestCase):
             "qianji_import_pack_bills",
         }
         self.assertTrue(removed.isdisjoint(names))
+        self.assertTrue(removed.issubset(mcp_server.CLI_ONLY_TOOLS))
         self.assertTrue(removed.isdisjoint(mcp_server.READ_ONLY_TOOLS))
         self.assertTrue(removed.isdisjoint(mcp_server.DESTRUCTIVE_TOOLS))
+
+
+class McpCliOnlyTest(unittest.TestCase):
+    def test_cli_only_tools_are_disjoint_from_mcp_sets(self):
+        self.assertTrue(mcp_server.CLI_ONLY_TOOLS.isdisjoint(mcp_server.CORE_TOOLS))
+        self.assertTrue(mcp_server.CLI_ONLY_TOOLS.isdisjoint(mcp_server.READ_ONLY_TOOLS))
+        self.assertTrue(mcp_server.CLI_ONLY_TOOLS.isdisjoint(mcp_server.DESTRUCTIVE_TOOLS))
+        self.assertTrue({
+            "qianji_delete_bill",
+            "qianji_finish_loan",
+            "qianji_batch_delete_bills",
+            "qianji_user_cards",
+            "qianji_login_records",
+            "qianji_user_profile",
+            "qianji_book_members",
+            "qianji_book_invite_code",
+            "qianji_export_bills_csv",
+            "qianji_prepay_installment",
+            "qianji_category_icons",
+            "qianji_asset_types",
+            "qianji_banks",
+            "qianji_book_types",
+            "qianji_category_delete_check",
+            "qianji_asset_delete_check",
+        }.issubset(mcp_server.CLI_ONLY_TOOLS))
+
+    def test_cli_only_tools_are_never_listed_or_called(self):
+        with mock.patch.dict(os.environ, {
+                "QIANJI_MCP_TOOLSET": "full", "QIANJI_MCP_READ_ONLY": "0"}):
+            listed = mcp_server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        names = {tool["name"] for tool in listed["result"]["tools"]}
+        self.assertTrue(names.isdisjoint(mcp_server.CLI_ONLY_TOOLS))
+        with mock.patch.dict(os.environ, {
+                "QIANJI_MCP_TOOLSET": "full", "QIANJI_MCP_READ_ONLY": "0"}):
+            with mock.patch.object(
+                    mcp_server, "get_client",
+                    side_effect=AssertionError("CLI_ONLY gate must run first")):
+                for name in mcp_server.CLI_ONLY_TOOLS:
+                    response = mcp_server.handle({
+                        "jsonrpc": "2.0", "id": name, "method": "tools/call",
+                        "params": {"name": name, "arguments": {}},
+                    })
+                    self.assertTrue(response["result"]["isError"], name)
+                    self.assertIn(
+                        "[CLI_ONLY]",
+                        response["result"]["content"][0]["text"],
+                        name,
+                    )
 
 
 class McpAccessControlTest(unittest.TestCase):
@@ -258,7 +316,10 @@ class McpAccessControlTest(unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": name, "arguments": arguments or {}},
+            "params": {
+                "name": name,
+                "arguments": {} if arguments is None else arguments,
+            },
         })
 
     @staticmethod
@@ -287,11 +348,7 @@ class McpAccessControlTest(unittest.TestCase):
         self.assertIn("qianji_add_bill", tools)
         self.assertFalse(tools["qianji_add_bill"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["qianji_add_bill"]["annotations"]["destructiveHint"])
-        self.assertTrue(tools["qianji_delete_bill"]["annotations"]["destructiveHint"])
-        self.assertIn(
-            "confirm",
-            tools["qianji_delete_bill"]["inputSchema"]["properties"],
-        )
+        self.assertNotIn("qianji_delete_bill", tools)
 
     def test_full_toolset_read_only(self):
         with mock.patch.dict(os.environ, {"QIANJI_MCP_TOOLSET": "full"}):
@@ -305,8 +362,17 @@ class McpAccessControlTest(unittest.TestCase):
                 "QIANJI_MCP_TOOLSET": "full", "QIANJI_MCP_READ_ONLY": "0"}):
             response = mcp_server.handle({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        names = {tool["name"] for tool in response["result"]["tools"]}
-        self.assertEqual(names, {tool["name"] for tool in mcp_server.TOOLS})
+        tools = response["result"]["tools"]
+        names = {tool["name"] for tool in tools}
+        self.assertEqual(names, {tool["name"] for tool in mcp_server.MCP_TOOLS})
+        self.assertEqual(len(tools), len(mcp_server.MCP_TOOLS))
+        self.assertTrue(names.isdisjoint(mcp_server.CLI_ONLY_TOOLS))
+        for tool in tools:
+            self.assertFalse(tool["annotations"]["destructiveHint"])
+            self.assertEqual(
+                tool["annotations"]["readOnlyHint"],
+                tool["name"] in mcp_server.READ_ONLY_TOOLS,
+            )
 
     def test_non_core_tool_rejected_by_toolset(self):
         with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
@@ -326,26 +392,171 @@ class McpAccessControlTest(unittest.TestCase):
         self.assertTrue(response["result"]["isError"])
         self.assertIn("[READ_ONLY]", self._error_text(response))
 
-    def test_destructive_tool_requires_confirm(self):
+    def test_destructive_tool_is_rejected_as_cli_only(self):
         with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
             with mock.patch.object(
                     mcp_server, "get_client",
-                    side_effect=AssertionError("confirm gate must run first")):
+                    side_effect=AssertionError("CLI_ONLY gate must run first")):
                 response = self._call("qianji_delete_bill", {"id": "b1"})
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("[CONFIRM_REQUIRED]", self._error_text(response))
+        self.assertIn("[CLI_ONLY]", self._error_text(response))
 
-    def test_destructive_tool_runs_with_confirm(self):
-        class Stub:
-            def delete_bill(self, bill_id):
-                return {"id": bill_id, "deleted": True}
 
+class McpValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ.pop("QIANJI_MCP_READ_ONLY", None)
+        os.environ.pop("QIANJI_MCP_TOOLSET", None)
+
+    def tearDown(self):
+        self.env.stop()
+
+    @staticmethod
+    def _call(name, arguments=None):
+        return mcp_server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": {} if arguments is None else arguments,
+            },
+        })
+
+    @staticmethod
+    def _error_text(response):
+        return response["result"]["content"][0]["text"]
+
+    def test_boolean_strings_and_numbers_are_rejected(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=AssertionError("validation must run first")):
+            for value in ("false", 0, 1):
+                response = self._call("qianji_books", {"include_hidden": value})
+                self.assertTrue(response["result"]["isError"], value)
+                self.assertIn("[PARAM]", self._error_text(response))
+
+    def test_integer_and_limit_bounds_are_enforced(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=AssertionError("validation must run first")):
+            for value in ("200", True, 1.5, 0, 5001):
+                response = self._call("qianji_bills", {"limit": value})
+                self.assertTrue(response["result"]["isError"], value)
+                self.assertIn("[PARAM]", self._error_text(response))
+
+    def test_required_and_nested_types_are_enforced(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=AssertionError("validation must run first")):
+            response = self._call("qianji_search_bills", {})
+            self.assertIn("keyword", self._error_text(response))
         with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
-            with mock.patch.object(mcp_server, "get_client", lambda: Stub()):
-                response = self._call(
-                    "qianji_delete_bill", {"id": "b1", "confirm": True})
-        self.assertFalse(response["result"]["isError"])
-        self.assertIn('"deleted": true', self._error_text(response))
+            with mock.patch.object(
+                    mcp_server, "get_client",
+                    side_effect=AssertionError("validation must run first")):
+                response = self._call("qianji_add_bills", {
+                    "bills": [{"money": 1, "category": "餐饮"}],
+                })
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("arguments.bills[0].money", self._error_text(response))
+
+    def test_array_size_is_capped(self):
+        bills = [{"money": "1", "category": "餐饮"}] * 1001
+        with mock.patch.dict(os.environ, {"QIANJI_MCP_READ_ONLY": "0"}):
+            with mock.patch.object(
+                    mcp_server, "get_client",
+                    side_effect=AssertionError("validation must run first")):
+                response = self._call("qianji_add_bills", {"bills": bills})
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("最多允许 1000 项", self._error_text(response))
+
+    def test_number_and_string_types_are_strict(self):
+        base = {
+            "name": "测试卡", "money": "1", "statedate": 5,
+            "paydate": "5", "statein": 0,
+        }
+        with mock.patch.dict(os.environ, {
+                "QIANJI_MCP_TOOLSET": "full", "QIANJI_MCP_READ_ONLY": "0"}):
+            with mock.patch.object(
+                    mcp_server, "get_client",
+                    side_effect=AssertionError("validation must run first")):
+                for limit in (True, "100"):
+                    response = self._call(
+                        "qianji_create_credit_asset",
+                        dict(base, limit=limit),
+                    )
+                    self.assertTrue(response["result"]["isError"], limit)
+                    self.assertIn("[PARAM]", self._error_text(response))
+                response = self._call("qianji_search_bills", {"keyword": 123})
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("keyword 必须是字符串", self._error_text(response))
+
+    def test_arguments_must_be_object(self):
+        response = self._call("qianji_books", [])
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("arguments 必须是对象", self._error_text(response))
+
+
+class McpProtocolTest(unittest.TestCase):
+    def test_handle_rejects_invalid_request_shapes(self):
+        for request in ([], None, "ping"):
+            response = mcp_server.handle(request)
+            self.assertEqual(response["error"]["code"], -32600)
+        response = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": 1})
+        self.assertEqual(response["error"]["code"], -32600)
+        response = mcp_server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "ping", "params": []})
+        self.assertEqual(response["error"]["code"], -32602)
+
+    def test_tools_call_name_must_be_string(self):
+        response = mcp_server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": 123, "arguments": {}},
+        })
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("name 必须是字符串", response["result"]["content"][0]["text"])
+
+    def test_main_reports_parse_and_invalid_request_and_continues(self):
+        stdin = io.StringIO(
+            '{bad json\n'
+            '[]\n'
+            '{"jsonrpc":"2.0","id":3,"method":"ping"}\n'
+        )
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", stdin):
+            with mock.patch.object(sys, "stdout", stdout):
+                mcp_server.main()
+        responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(len(responses), 3)
+        self.assertEqual(responses[0]["error"]["code"], -32700)
+        self.assertEqual(responses[1]["error"]["code"], -32600)
+        self.assertEqual(responses[2]["result"], {})
+
+    def test_main_catches_handler_exception(self):
+        stdin = io.StringIO('{"jsonrpc":"2.0","id":9,"method":"ping"}\n')
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", stdin):
+            with mock.patch.object(sys, "stdout", stdout):
+                with mock.patch.object(
+                        mcp_server, "handle", side_effect=RuntimeError("boom")):
+                    mcp_server.main()
+        response = json.loads(stdout.getvalue())
+        self.assertEqual(response["id"], 9)
+        self.assertEqual(response["error"]["code"], -32603)
+
+    def test_main_rejects_oversized_line_and_continues(self):
+        oversized = '{"x":"' + ("a" * mcp_server._MAX_REQUEST_BYTES) + '"}\n'
+        stdin = io.StringIO(
+            oversized + '{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", stdin):
+            with mock.patch.object(sys, "stdout", stdout):
+                mcp_server.main()
+        responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(responses[0]["error"]["code"], -32600)
+        self.assertIn("1 MiB", responses[0]["error"]["message"])
+        self.assertEqual(responses[1]["result"], {})
 
 
 class AmbiguousBookAssetStub:
@@ -380,6 +591,23 @@ class DuplicateDebtStub:
         raise AssertionError("ambiguous debt must not be deleted")
 
 
+class AmbiguousLoanStub:
+    def __init__(self):
+        self.finished = []
+
+    def list_debts(self):
+        return [
+            {"id": "cash", "name": "现金"},
+            {"id": "L1", "name": "同名借贷"},
+            {"id": "L2", "name": "同名借贷"},
+            {"id": "L3", "name": "cash"},
+        ]
+
+    def finish_loan(self, loan_id):
+        self.finished.append(loan_id)
+        return {"id": loan_id, "loan_status": "1"}
+
+
 class McpTargetResolutionTest(unittest.TestCase):
     def test_book_name_ambiguity_rejected_and_id_wins(self):
         client = AmbiguousBookAssetStub()
@@ -401,6 +629,16 @@ class McpTargetResolutionTest(unittest.TestCase):
             with self.assertRaises(mcp_server.QianjiError) as ctx:
                 mcp_server.tool_delete_asset({"asset": "同名借贷"})
         self.assertEqual(ctx.exception.code, "ASSET_AMBIGUOUS")
+
+    def test_finish_loan_id_wins_and_name_ambiguity_rejected(self):
+        stub = AmbiguousLoanStub()
+        with mock.patch.object(mcp_server, "get_client", lambda: stub):
+            out = mcp_server.tool_finish_loan({"loan": "cash"})
+            self.assertEqual(out["id"], "cash")
+            with self.assertRaises(mcp_server.QianjiError) as ctx:
+                mcp_server.tool_finish_loan({"loan": "同名借贷"})
+        self.assertEqual(ctx.exception.code, "LOAN_AMBIGUOUS")
+        self.assertEqual(stub.finished, ["cash"])
 
 
 class CardSensitiveStub:

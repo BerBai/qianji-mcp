@@ -21,9 +21,17 @@ import argparse
 import getpass
 import json
 import os
+import stat
 import sys
+import tempfile
 
-from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
+from .client import (
+    CATEGORY_SYNC_NOTE,
+    IMPORT_MAX_BYTES,
+    QianjiClient,
+    QianjiError,
+    validate_import_csv,
+)
 from .session_store import (
     delete_session,
     load_or_create_devid,
@@ -69,7 +77,7 @@ _DANGEROUS_COMMANDS = frozenset({
     "tag-archive", "upgrade-reimbursement", "cancel-reimburse",
     "saving-cancel-deposit", "saving-delete", "repeat-delete",
     "repeat-reset", "installment-delete", "installment-prepay",
-    "card-delete", "import-delete-pack", "finish-loan",
+    "card-delete", "import-delete-pack", "import-file", "loan-finish",
 })
 
 
@@ -98,6 +106,91 @@ def _confirm_dangerous(args):
     except EOFError:
         return False
     return answer.strip().lower() in ("y", "yes")
+
+
+def _read_import_csv_file(path):
+    """读取并校验 CLI 导入文件；必须在任何上传/业务请求前调用。"""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise QianjiError("IMPORT_FILE", f"无法读取导入文件：{e.strerror or e}")
+    if stat.S_ISLNK(st.st_mode):
+        raise QianjiError("IMPORT_FILE_SYMLINK", "拒绝读取符号链接导入文件")
+    if not stat.S_ISREG(st.st_mode):
+        raise QianjiError("IMPORT_FILE_TYPE", "导入路径必须是普通文件")
+    if st.st_size > IMPORT_MAX_BYTES:
+        raise QianjiError(
+            "IMPORT_TOO_LARGE",
+            f"导入文件超过 {IMPORT_MAX_BYTES // (1024 * 1024)}MB 上限")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as e:
+        raise QianjiError("IMPORT_FILE", f"无法打开导入文件：{e.strerror or e}")
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise QianjiError("IMPORT_FILE_TYPE", "导入路径必须是普通文件")
+        if fst.st_size > IMPORT_MAX_BYTES:
+            raise QianjiError(
+                "IMPORT_TOO_LARGE",
+                f"导入文件超过 {IMPORT_MAX_BYTES // (1024 * 1024)}MB 上限")
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            raw = fh.read(IMPORT_MAX_BYTES + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw) > IMPORT_MAX_BYTES:
+        raise QianjiError(
+            "IMPORT_TOO_LARGE",
+            f"导入文件超过 {IMPORT_MAX_BYTES // (1024 * 1024)}MB 上限")
+    try:
+        csv_text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise QianjiError("IMPORT_FORMAT", "导入文件必须是 UTF-8 编码的 CSV") from e
+    validate_import_csv(csv_text)
+    return csv_text
+
+
+def _atomic_write_private(path, text, encoding="utf-8", newline=""):
+    """原子写私有文件：mkstemp -> 0600 -> fsync -> replace。"""
+    path = os.fspath(path)
+    if os.path.islink(path):
+        raise QianjiError("OUTPUT_SYMLINK", "拒绝写入符号链接输出文件")
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    base = os.path.basename(path)
+    tmp = None
+    fd = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError as e:
+            raise QianjiError(
+                "OUTPUT_PERMISSION",
+                f"无法将输出文件权限设为 0600：{e.strerror or e}") from e
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.islink(path):
+            raise QianjiError("OUTPUT_SYMLINK", "拒绝写入符号链接输出文件")
+        os.replace(tmp, path)
+        tmp = None
+    except QianjiError:
+        raise
+    except OSError as e:
+        raise QianjiError("OUTPUT_WRITE", f"写入输出文件失败：{e.strerror or e}") from e
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def get_client():
@@ -670,9 +763,19 @@ def cmd_tags(client, args):
 
 
 def _resolve_tag_group(client, arg):
-    for g in client.list_tags():
-        if str(g.get("id")) == str(arg) or g.get("name") == arg:
-            return g
+    groups = client.list_tags()
+    by_id = [g for g in groups if str(g.get("id")) == str(arg)]
+    if by_id:
+        return by_id[0]
+    named = [g for g in groups if g.get("name") == arg]
+    if len(named) == 1:
+        return named[0]
+    if len(named) > 1:
+        candidates = "；".join(
+            f"id={g.get('id')}，name={g.get('name')}" for g in named)
+        raise QianjiError(
+            "TAG_GROUP_AMBIGUOUS",
+            f"标签组名称「{arg}」不唯一，请改用标签组 ID。候选：{candidates}")
     raise QianjiError("TAG", f"找不到标签组「{arg}」")
 
 
@@ -835,12 +938,7 @@ def cmd_export(client, args):
     date_from, date_to = resolve_range(args)
     out = client.export_bills_csv(bookid=bookid, date_from=date_from, date_to=date_to)
     if args.file:
-        with open(args.file, "w", encoding="utf-8", newline="") as fh:
-            fh.write(out["csv"])
-        try:
-            os.chmod(args.file, 0o600)
-        except OSError:
-            pass
+        _atomic_write_private(args.file, out["csv"], newline="")
         print(f"已导出 {out['count']} 笔账单到 {args.file}")
     else:
         print(out["csv"], end="")
@@ -1088,7 +1186,11 @@ def cmd_repeat_reset(client, args):
 
 def cmd_installment_delete(client, args):
     out = client.delete_installment(args.id)
-    emit(args, out, f"已删除分期计划并核验通过：{out['plan_id']}")
+    if out.get("verified") is True:
+        human = f"已删除分期计划并核验通过：{out['plan_id']}"
+    else:
+        human = f"删除请求已提交，但无法回拉核验：{out['plan_id']}（请到 App 确认）"
+    emit(args, out, human)
     return 0
 
 
@@ -1285,8 +1387,8 @@ def cmd_category_reorder(client, args):
 
 
 def cmd_import_file(client, args):
-    with open(args.file, encoding="utf-8-sig") as fh:
-        csv_text = fh.read()
+    # 先做本地内容/路径校验，unknown 表头绝不进入上传链路。
+    csv_text = _read_import_csv_file(args.file)
     _pull_id, filter_id = resolve_book(client, args.book)
     bookid = filter_id if filter_id is not None else "-1"
     assetid = "-1"
@@ -1294,7 +1396,7 @@ def cmd_import_file(client, args):
         assetid = _resolve_asset(client, args.asset)["id"]
     out = client.import_template_file(
         csv_text, bookid=bookid, assetid=assetid,
-        filename=args.file.rsplit("/", 1)[-1], pt=args.pt,
+        filename=os.path.basename(args.file), pt=args.pt,
     )
     human = (f"已导入并核验落账：导入包 {out['pack_id']}｜"
              f"平台 {out.get('platform') or out.get('pt')}｜表头格式 {out.get('format')}｜"
@@ -1306,8 +1408,9 @@ def cmd_import_file(client, args):
 def cmd_import_template(client, args):
     out = client.download_import_template()
     if args.out:
-        with open(args.out, "w", encoding="utf-8-sig", newline="") as fh:
-            fh.write(out["csv_text"].replace("\r\n", "\n"))
+        _atomic_write_private(
+            args.out, out["csv_text"].replace("\r\n", "\n"),
+            encoding="utf-8-sig", newline="")
         human = (f"官方导入模板已保存到 {args.out}"
                  f"（来源：{'官方直拉' if out['source'] == 'live' else '内置官方原文'}，"
                  f"13 列：{','.join(out['columns'])}）")
