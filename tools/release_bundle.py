@@ -67,7 +67,10 @@ def _verify_dist_files(bundle):
     dist = Path(bundle) / "dist"
     if not dist.is_dir() or dist.is_symlink():
         raise BundleError("bundle/dist must be a real directory")
-    direct = {path.name: path for path in dist.iterdir() if path.is_file() and not path.is_symlink()}
+    entries = list(dist.iterdir())
+    if any(not path.is_file() or path.is_symlink() for path in entries):
+        raise BundleError(f"dist may contain only regular files: {[p.name for p in entries]}")
+    direct = {path.name: path for path in entries}
     wheels = sorted(name for name in direct if name.endswith(".whl"))
     sdists = sorted(name for name in direct if name.endswith(".tar.gz"))
     if len(wheels) != 1 or len(sdists) != 1:

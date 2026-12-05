@@ -129,6 +129,14 @@ class ReleaseBundleTest(unittest.TestCase):
             self.assertIn(".whl", manifest)
             self.assertIn(".tar.gz", manifest)
 
+    def test_dist_directories_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle, source = self._make_bundle(root)
+            (bundle / "dist" / "nested").mkdir()
+            with self.assertRaisesRegex(release_bundle.BundleError, "regular files"):
+                release_bundle.verify(bundle, self.commit, self.version, source)
+
     def test_tampering_and_extra_files_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle, source = self._make_bundle(Path(tmp))
