@@ -2838,6 +2838,29 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
         self.assertEqual(exc.details["candidate_pack_ids"], ["p-other"])
         self.assertFalse(exc.details["retryable"])
 
+    def test_import_async_candidate_requires_exact_key(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        calls = {"n": 0}
+
+        def pack_ids():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {}
+            common = {"filename": "x.csv", "pt": "77",
+                      "bookid": "-1", "assetid": "-1"}
+            return {
+                "p-other": dict(common, id="p-other",
+                                v="importfile/other.csv"),
+                "p-expected": dict(common, id="p-expected",
+                                   v="importfile/key.csv"),
+            }
+
+        with mock.patch.object(client, "_pack_ids", side_effect=pack_ids):
+            pack = client.import_submit_file(
+                "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        self.assertEqual(pack["id"], "p-expected")
+
     def test_import_delete_residual_data_is_unverified(self):
         client, server = self._import_client()
         client.import_template_file(self.CSV)
