@@ -76,6 +76,21 @@ class WorkflowVersionSourceTest(unittest.TestCase):
         self.assertIn("python tools/check_build_tools.py", workflow)
         self.assertNotRegex(workflow, r'"(?:build|twine|setuptools)==\d')
 
+    def test_release_workflow_runs_only_from_main_for_all_modes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "if: github.ref_type == 'branch' && github.ref_name == 'main'", workflow
+        )
+        self.assertIn(
+            "release workflow 必须从 main 分支触发；恢复模式也必须从 main 运行", workflow
+        )
+
+        recovery_block = workflow.split("if recovery:", 1)[1]
+        self.assertIn("annotated tag", recovery_block)
+        self.assertIn("origin/main 的祖先提交", recovery_block)
+        self.assertIn("Published release", workflow)
+        self.assertIn("--json isDraft", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

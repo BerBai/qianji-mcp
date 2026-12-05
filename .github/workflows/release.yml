@@ -45,6 +45,7 @@ concurrency:
 jobs:
   build:
     name: Test and build release
+    if: github.ref_type == 'branch' && github.ref_name == 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -154,6 +155,8 @@ jobs:
 
           if not semver.fullmatch(version):
               raise SystemExit(f"pyproject/tag 版本不是严格 SemVer：{version!r}")
+          if os.environ.get("GITHUB_REF_TYPE") != "branch" or os.environ.get("GITHUB_REF_NAME") != "main":
+              raise SystemExit("release workflow 必须从 main 分支触发；恢复模式也必须从 main 运行")
           if project_version != init_version:
               raise SystemExit(
                   "版本不一致：pyproject.toml="
@@ -195,8 +198,6 @@ jobs:
               signature_note = "verified" if signature.returncode == 0 else "not signed/verified"
               print(f"Recovery tag {tag}: annotated, signature {signature_note}")
           else:
-              if os.environ.get("GITHUB_REF_TYPE") != "branch" or os.environ.get("GITHUB_REF_NAME") != "main":
-                  raise SystemExit("正常发版必须从 main 分支手动触发；恢复模式请填写已有 annotated tag")
               if git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0:
                   raise SystemExit(f"tag 已存在，拒绝重复发布：{tag}")
               head_commit = git_text("rev-parse", "HEAD")
