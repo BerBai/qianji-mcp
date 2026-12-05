@@ -28,6 +28,7 @@ import tempfile
 from .client import (
     CATEGORY_SYNC_NOTE,
     IMPORT_MAX_BYTES,
+    IMPORT_MAX_LINES,
     QianjiClient,
     QianjiError,
     validate_import_csv,
@@ -77,7 +78,8 @@ _DANGEROUS_COMMANDS = frozenset({
     "tag-archive", "upgrade-reimbursement", "cancel-reimburse",
     "saving-cancel-deposit", "saving-delete", "repeat-delete",
     "repeat-reset", "installment-delete", "installment-prepay",
-    "card-delete", "import-delete-pack", "import-file", "loan-finish",
+    "card-delete", "import-delete-pack", "import-file", "import",
+    "loan-finish",
 })
 
 
@@ -108,8 +110,8 @@ def _confirm_dangerous(args):
     return answer.strip().lower() in ("y", "yes")
 
 
-def _read_import_csv_file(path):
-    """读取并校验 CLI 导入文件；必须在任何上传/业务请求前调用。"""
+def _open_import_input(path, text=False):
+    """Open a regular, non-symlink CSV input after size checks."""
     try:
         st = os.lstat(path)
     except OSError as e:
@@ -135,12 +137,21 @@ def _read_import_csv_file(path):
             raise QianjiError(
                 "IMPORT_TOO_LARGE",
                 f"导入文件超过 {IMPORT_MAX_BYTES // (1024 * 1024)}MB 上限")
-        with os.fdopen(fd, "rb") as fh:
-            fd = None
-            raw = fh.read(IMPORT_MAX_BYTES + 1)
+        if text:
+            fh = os.fdopen(fd, "r", encoding="utf-8-sig", newline="")
+        else:
+            fh = os.fdopen(fd, "rb")
+        fd = None
+        return fh
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _read_import_csv_file(path):
+    """读取并校验 CLI 导入文件；必须在任何上传/业务请求前调用。"""
+    with _open_import_input(path) as fh:
+        raw = fh.read(IMPORT_MAX_BYTES + 1)
     if len(raw) > IMPORT_MAX_BYTES:
         raise QianjiError(
             "IMPORT_TOO_LARGE",
@@ -493,44 +504,58 @@ def cmd_import(client, args):
     import csv as csv_mod
 
     try:
-        with open(args.file, newline="", encoding="utf-8-sig") as fh:
-            rows = list(csv_mod.DictReader(fh))
-    except OSError as exc:
-        raise QianjiError("FILE", f"读不到 CSV 文件：{exc}")
-    if not rows:
+        specs, errors = [], []
+        with _open_import_input(args.file, text=True) as fh:
+            reader = csv_mod.DictReader(fh)
+            fields = set(reader.fieldnames or [])
+            required = {"date", "type", "money", "category"}
+            missing = sorted(required - fields)
+            if missing:
+                raise QianjiError(
+                    "IMPORT_FORMAT",
+                    "CSV 缺少必需列：" + "、".join(missing))
+            for i, row in enumerate(reader, start=2):
+                if i > IMPORT_MAX_LINES + 1:
+                    raise QianjiError(
+                        "IMPORT_TOO_MANY_LINES",
+                        f"导入文件超过 {IMPORT_MAX_LINES} 行上限")
+                try:
+                    raw_type = str(row.get("type") or "支出").strip()
+                    if raw_type not in _TYPE_WORDS:
+                        raise QianjiError("TYPE", f"类型无法识别：{raw_type}")
+                    bill_type = _TYPE_WORDS[raw_type]
+                    book_arg = (row.get("book") or "").strip() or args.book
+                    _pull_id, filter_id = resolve_book(client, book_arg)
+                    bookid = filter_id if filter_id is not None else "-1"
+                    category = str(row.get("category") or "").strip()
+                    if not category:
+                        raise QianjiError("CATEGORY", "缺少 category 列值")
+                    cate = client.resolve_category(bookid, category, bill_type)
+                    money = str(row.get("money") or "").strip()
+                    if not money:
+                        raise QianjiError("MONEY", "缺少 money 列值")
+                    currency = str(row.get("currency") or "").strip() or None
+                    base_money = str(row.get("base_money") or "").strip() or None
+                    specs.append({
+                        "bookid": bookid, "cateid": str(cate["id"]), "money": money,
+                        "bill_type": bill_type,
+                        "remark": str(row.get("remark") or "").strip(),
+                        "when": _date_when(str(row.get("date") or "").strip() or None),
+                        "currency": currency, "base_money": base_money,
+                    })
+                except QianjiError as exc:
+                    errors.append(f"第 {i} 行：{exc}")
+    except UnicodeDecodeError as exc:
+        raise QianjiError("IMPORT_FORMAT", "导入文件必须是 UTF-8 编码的 CSV") from exc
+    except csv_mod.Error as exc:
+        raise QianjiError("IMPORT_FORMAT", f"CSV 解析失败：{exc}") from exc
+    if not specs and not errors:
         raise QianjiError("FILE", "CSV 没有数据行")
-    specs, errors = [], []
-    for i, row in enumerate(rows, start=2):
-        try:
-            raw_type = str(row.get("type") or "支出").strip()
-            if raw_type not in _TYPE_WORDS:
-                raise QianjiError("TYPE", f"类型无法识别：{raw_type}")
-            bill_type = _TYPE_WORDS[raw_type]
-            book_arg = (row.get("book") or "").strip() or args.book
-            _pull_id, filter_id = resolve_book(client, book_arg)
-            bookid = filter_id if filter_id is not None else "-1"
-            category = str(row.get("category") or "").strip()
-            if not category:
-                raise QianjiError("CATEGORY", "缺少 category 列值")
-            cate = client.resolve_category(bookid, category, bill_type)
-            money = str(row.get("money") or "").strip()
-            if not money:
-                raise QianjiError("MONEY", "缺少 money 列值")
-            currency = str(row.get("currency") or "").strip() or None
-            base_money = str(row.get("base_money") or "").strip() or None
-            specs.append({
-                "bookid": bookid, "cateid": str(cate["id"]), "money": money,
-                "bill_type": bill_type,
-                "remark": str(row.get("remark") or "").strip(),
-                "when": _date_when(str(row.get("date") or "").strip() or None),
-                "currency": currency, "base_money": base_money,
-            })
-        except QianjiError as exc:
-            errors.append(f"第 {i} 行：{exc}")
     if errors:
         raise QianjiError("IMPORT", "导入前校验未通过，已整体放弃：\n" + "\n".join(errors))
     created = client.create_bills(specs)
-    total = sum(float(b["money"]) for b in created)
+    from decimal import Decimal
+    total = sum(Decimal(str(b["money"])) for b in created)
     human = (f"已批量导入并逐笔核验通过：{len(created)} 笔｜本位币金额合计 {total:.2f}\n"
              + "\n".join(f"  账单 ID {b['id']}｜{b['money']}｜{b['remark'] or '（无备注）'}"
                          for b in created))
@@ -1200,7 +1225,11 @@ def cmd_installment_prepay(client, args):
     except json.JSONDecodeError:
         raise QianjiError("PARAM", "--payload 必须是 JSON 对象字符串")
     out = client.prepay_installment(payload)
-    emit(args, out, "已提交分期提前还款")
+    if out.get("verified") is True:
+        human = "已提交分期提前还款并核验通过"
+    else:
+        human = "提前还款请求已提交，但无法回拉核验；请到 App 查看计划与余额"
+    emit(args, out, human)
     return 0
 
 
@@ -1980,7 +2009,7 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_book_types)
 
-    sp = sub.add_parser("saving-deposit", help="向存钱计划存入一笔（需先在 App 建计划）")
+    sp = sub.add_parser("saving-deposit", help="向存钱计划存入一笔（计划可先用 saving-create 创建，也可在 App 创建）")
     sp.add_argument("--id", required=True, help="存钱计划 ID")
     sp.add_argument("--money", required=True, help="存入金额")
     sp.add_argument("--remark", help="备注")

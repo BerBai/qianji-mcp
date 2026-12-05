@@ -1,7 +1,8 @@
 # Contributing
 
 Thanks for helping improve `qianji-mcp`. Please keep changes small, auditable,
-and safe for users who run this project against a real account.
+and safe for users who run this project against a real account. By participating,
+you agree to follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## Development setup
 
@@ -19,13 +20,16 @@ python -m unittest discover -s tests -v
 python -m compileall -q qianji_mcp
 python -m build
 python -m twine check dist/*
+python -m pip check
 ```
 
-If you have `git diff --check` available, also run it.
+If you have `git diff --check` available, also run it. CI also runs
+`actionlint` on workflow changes.
 
-CI runs the offline suite on Python 3.9, 3.12, and 3.13, builds the wheel and
-sdist, checks metadata, installs the wheel in a temporary environment, and
-smoke-tests `qianji --help` plus MCP `initialize`.
+CI runs the offline suite on Python 3.9, 3.10, 3.11, 3.12, 3.13, and 3.14,
+builds the wheel and sdist, checks metadata, installs both distributions in
+temporary environments, runs `pip check`, and smoke-tests `qianji --help` plus
+MCP `initialize`.
 
 ## Never commit or paste sensitive data
 
@@ -67,12 +71,16 @@ that a write was verified when the implementation could only submit the request.
 
 ## Releases
 
-Versions follow SemVer. A release workflow reads the version from
-`pyproject.toml`; do not reuse an existing tag or move a published tag. Release
-notes should call out removed tools, changed defaults, and security-sensitive
-behavior.
+Versions follow SemVer. Release is **manual-only** while the source/licensing
+P0 is unresolved: a push to `main` must not create a tag or publish a release.
+The release workflow reads the version from `pyproject.toml`; do not reuse an
+existing tag or move a published tag. Release notes are taken from the matching
+`## [version]` section in `CHANGELOG.md`, and `[Unreleased]` is promoted to that
+section during a normal release. The workflow must build and verify wheel, sdist,
+and `SHA256SUMS` before publishing a draft release.
 
 ## Security reports
 
 Do not open a public issue for a suspected vulnerability. Follow
-[SECURITY.md](SECURITY.md) and use GitHub private vulnerability reporting.
+[SECURITY.md](SECURITY.md). GitHub private vulnerability reporting is enabled;
+use the private advisory form and do not include exploit details in public.

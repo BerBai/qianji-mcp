@@ -1,25 +1,26 @@
-name: Auto release
+name: Manual release
 
-# 发版规则（严格遵循 SemVer，版本号由开发者按变更类型决定，CI 不再自动递增）：
+# 发版规则（严格遵循 SemVer，版本号由开发者按变更类型决定，CI 不自动递增）：
 # - MAJOR：不兼容的 API 修改（删除/重命名公开函数等破坏性变更）
 # - MINOR：向后兼容的新功能（递增时 PATCH 归零）
 # - PATCH：向后兼容的问题修复
 #
-# 正常流程：main 的 pyproject.toml 版本未打过 tag 时，先完成测试、构建、
-# twine check 和 wheel 安装 smoke test，再提交 __init__/CHANGELOG、打 tag、
-# 推送并创建 GitHub Release。
+# 重要：在来源/授权 P0 解决前，本 workflow 不再由 push main 自动触发。
+# 只能在 Actions 页面手动运行。正常发版时 pyproject.toml 版本必须尚未打过 tag；
+# 恢复发布时填写已存在的 tag，workflow 会从该 tag 重建并补齐缺失资产。
 #
-# 恢复流程：如果 tag 已推送但 Release 创建失败，可在 Actions 中手动运行本
-# workflow，并填写已存在的 tag（例如 v0.11.1）。恢复模式会从 tag 重新构建、
-# 校验并只补建 Release，不会改写 tag 或 main。
+# 正常流程：手动运行（tag 留空）→ 测试/构建/校验 → 将 [Unreleased] 转为
+# 目标版本并插入新的空 [Unreleased] → 提交 __init__/CHANGELOG、打 tag、推送
+# → 创建 draft release → 上传并校验资产 → 发布 Release。
+#
+# 恢复流程：手动运行并填写已存在的 tag（例如 v0.11.1）→ 从 tag 重建、校验
+# → 补建 draft/release 并补传缺失资产，不会改写 tag 或 main。
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: "恢复模式：已存在、待补建 Release 的 tag（如 v0.11.1）；正常发版留空"
+        description: "恢复模式：已存在、待补建或补传资产的 tag（如 v0.11.1）；正常发版留空"
         required: false
         type: string
 
@@ -27,13 +28,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: auto-release
+  group: manual-release
   cancel-in-progress: false
 
 jobs:
   build:
     name: Test and build release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
@@ -50,7 +52,7 @@ jobs:
           fetch-depth: 0
 
       - name: Checkout recovery tag
-        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        if: inputs.tag != ''
         env:
           RECOVERY_TAG: ${{ inputs.tag }}
         run: |
@@ -58,10 +60,16 @@ jobs:
           git rev-parse --verify "refs/tags/$RECOVERY_TAG^{commit}" >/dev/null
           git checkout --detach "refs/tags/$RECOVERY_TAG"
 
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
       - name: Plan release
         id: plan
         env:
           RECOVERY_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           python - <<'PY'
           import os
@@ -97,6 +105,8 @@ jobs:
           if recovery and tag != recovery_tag:
               raise SystemExit("恢复 tag 与版本不一致")
           if not recovery:
+              if os.environ.get("GITHUB_REF_NAME") != "main":
+                  raise SystemExit("正常发版必须从 main 分支手动触发；恢复模式请填写已有 tag")
               exists = subprocess.run(
                   ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
                   stdout=subprocess.DEVNULL,
@@ -137,12 +147,6 @@ jobs:
           RELEASE_TAG: ${{ steps.plan.outputs.tag }}
         run: git check-ref-format "refs/tags/$RELEASE_TAG"
 
-      - name: Set up Python
-        if: steps.plan.outputs.should_release == 'true'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
-
       - name: Sync __init__ version
         if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.recovery != 'true'
         env:
@@ -162,37 +166,36 @@ jobs:
           print(f"__version__ synced to {expected}")
           PY
 
-      - name: Update CHANGELOG for this release
+      - name: Promote [Unreleased] in CHANGELOG
         if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.recovery != 'true'
         env:
           NEXT_VERSION: ${{ steps.plan.outputs.version }}
         run: |
-          if grep -Fq "## [$NEXT_VERSION]" CHANGELOG.md; then
-            echo "CHANGELOG already has a section for $NEXT_VERSION, keeping it."
-            exit 0
-          fi
-          LATEST=$(git tag -l 'v*' --sort=-v:refname | head -n1)
-          if [ -n "$LATEST" ]; then
-            git check-ref-format "refs/tags/$LATEST"
-            RANGE="$LATEST..HEAD"
-          else
-            RANGE="HEAD"
-          fi
-          ITEMS=$(git log "$RANGE" --pretty='- %s' --no-merges | grep -v '^- chore: release' || true)
-          if [ -z "$ITEMS" ]; then ITEMS="- 维护更新（无提交摘要）"; fi
-          TODAY=$(date +%F)
-          {
-            echo "## [$NEXT_VERSION] - $TODAY"
-            echo ""
-            echo "$ITEMS"
-            echo ""
-          } > /tmp/section.md
-          awk '
-            /^## \[/ && !done { while ((getline line < "/tmp/section.md") > 0) print line; done=1 }
-            { print }
-          ' CHANGELOG.md > /tmp/changelog.new
-          mv /tmp/changelog.new CHANGELOG.md
-          head -30 CHANGELOG.md
+          python - <<'PY'
+          import datetime
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["NEXT_VERSION"]
+          path = Path("CHANGELOG.md")
+          text = path.read_text(encoding="utf-8")
+          version_header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)", re.M)
+          unreleased_header = re.compile(r"^## \[Unreleased\][^\n]*$", re.M)
+
+          if version_header.search(text):
+              raise SystemExit(f"CHANGELOG 已存在 {version} 小节；请先手工核对版本号")
+          matches = list(unreleased_header.finditer(text))
+          if len(matches) != 1:
+              raise SystemExit(f"CHANGELOG 必须恰好有一个 [Unreleased] 小节，实际 {len(matches)} 个")
+
+          today = datetime.date.today().isoformat()
+          match = matches[0]
+          replacement = f"## [Unreleased]\n\n## [{version}] - {today}\n"
+          path.write_text(text[:match.start()] + replacement + text[match.end():], encoding="utf-8")
+          print(f"CHANGELOG: [Unreleased] -> [{version}] - {today}")
+          PY
+          sed -n '1,35p' CHANGELOG.md
 
       - name: Install build tools
         if: steps.plan.outputs.should_release == 'true'
@@ -214,11 +217,19 @@ jobs:
         if: steps.plan.outputs.should_release == 'true'
         run: python -m twine check dist/*
 
+      - name: Generate and verify SHA256SUMS
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          cd dist
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
       - name: Install wheel and smoke test entry points
         if: steps.plan.outputs.should_release == 'true'
         run: |
           python -m venv .release-smoke
           .release-smoke/bin/python -m pip install --disable-pip-version-check dist/*.whl
+          .release-smoke/bin/python -m pip check
           .release-smoke/bin/qianji --help >/dev/null
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-smoke","version":"0"}}}' \
             | .release-smoke/bin/qianji-mcp > /tmp/qianji-mcp-initialize.json
@@ -231,6 +242,26 @@ jobs:
           assert response["id"] == 1
           assert response["result"]["serverInfo"]["name"] == "qianji"
           print("MCP initialize smoke test passed")
+          PY
+
+      - name: Install sdist and smoke test entry points
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          python -m venv .release-sdist-smoke
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check dist/*.tar.gz
+          .release-sdist-smoke/bin/python -m pip check
+          .release-sdist-smoke/bin/qianji --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-sdist-smoke","version":"0"}}}' \
+            | .release-sdist-smoke/bin/qianji-mcp > /tmp/qianji-mcp-sdist-initialize.json
+          .release-sdist-smoke/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          response = json.loads(Path("/tmp/qianji-mcp-sdist-initialize.json").read_text(encoding="utf-8"))
+          assert response["jsonrpc"] == "2.0"
+          assert response["id"] == 1
+          assert response["result"]["serverInfo"]["name"] == "qianji"
+          print("MCP sdist initialize smoke test passed")
           PY
 
       - name: Prepare release bundle
@@ -254,10 +285,13 @@ jobs:
     name: Publish release
     needs: build
     if: needs.build.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     environment: release
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout release commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -321,23 +355,115 @@ jobs:
           git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
           git push --atomic origin "HEAD:main" "refs/tags/$RELEASE_TAG"
 
-      - name: Create GitHub Release
+      - name: Extract release notes from CHANGELOG
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
           NEXT_VERSION: ${{ needs.build.outputs.version }}
         run: |
-          if gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
-            echo "Release $RELEASE_TAG already exists, nothing to do."
-            exit 0
-          fi
-          awk -v header="## [$NEXT_VERSION]" '
-            $0 == header { found=1; print; next }
-            /^## \[/ && found { exit }
-            found { print }
-          ' CHANGELOG.md > /tmp/notes.md
-          if [ -s /tmp/notes.md ]; then
-            gh release create "$RELEASE_TAG" dist/* --verify-tag --title "$RELEASE_TAG" --notes-file /tmp/notes.md
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["NEXT_VERSION"]
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)")
+          starts = [i for i, line in enumerate(lines) if header.match(line)]
+          if len(starts) != 1:
+              raise SystemExit(f"CHANGELOG 必须恰好有一个 [{version}] 小节，实际 {len(starts)} 个")
+          start = starts[0]
+          end = next(
+              (i for i in range(start + 1, len(lines)) if lines[i].startswith("## [")),
+              len(lines),
+          )
+          section = "\n".join(lines[start:end]).strip()
+          if not section:
+              raise SystemExit(f"CHANGELOG [{version}] 小节为空")
+          Path("/tmp/release-notes.md").write_text(section + "\n", encoding="utf-8")
+          print(f"Release notes extracted from CHANGELOG [{version}]")
+          PY
+          test -s /tmp/release-notes.md
+          sed -n '1,30p' /tmp/release-notes.md
+
+      - name: Create draft release or verify existing release
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ "$RECOVERY" != "true" ]; then
+              echo "Refusing to reuse an existing release during normal release mode: $RELEASE_TAG" >&2
+              exit 1
+            fi
+            echo "Recovery mode: completing existing release $RELEASE_TAG"
           else
-            gh release create "$RELEASE_TAG" dist/* --verify-tag --title "$RELEASE_TAG" --generate-notes
+            gh release create "$RELEASE_TAG" \
+              --draft \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --notes-file /tmp/release-notes.md
+          fi
+
+      - name: Upload missing release assets and verify sizes
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release view "$RELEASE_TAG" --json assets > /tmp/release-assets-before.json
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          existing = json.loads(Path("/tmp/release-assets-before.json").read_text(encoding="utf-8"))["assets"]
+          existing_by_name = {asset["name"]: asset for asset in existing}
+
+          for path in sorted(Path("dist").iterdir()):
+              if not path.is_file():
+                  continue
+              name = path.name
+              asset = existing_by_name.get(name)
+              if asset is None:
+                  print(f"Uploading missing asset: {name}")
+                  subprocess.run(["gh", "release", "upload", tag, str(path)], check=True)
+              elif int(asset.get("size", -1)) != path.stat().st_size:
+                  raise SystemExit(
+                      f"Release asset size mismatch for {name}: remote={asset.get('size')} local={path.stat().st_size}"
+                  )
+              else:
+                  print(f"Asset already present: {name}")
+
+          assets_after = subprocess.check_output(
+              ["gh", "release", "view", tag, "--json", "assets"],
+              text=True,
+          )
+          after = json.loads(assets_after)["assets"]
+          after_by_name = {asset["name"]: asset for asset in after}
+          expected = {path.name: path.stat().st_size for path in Path("dist").iterdir() if path.is_file()}
+          missing = sorted(set(expected) - set(after_by_name))
+          if missing:
+              raise SystemExit(f"Release assets still missing after upload: {missing}")
+          for name, size in expected.items():
+              if int(after_by_name[name].get("size", -1)) != size:
+                  raise SystemExit(f"Release asset verification failed for {name}")
+          print(f"Verified {len(expected)} release assets")
+          PY
+
+          TMP_ASSETS=$(mktemp -d)
+          for file in dist/*; do
+            name=$(basename "$file")
+            gh release download "$RELEASE_TAG" --pattern "$name" --dir "$TMP_ASSETS"
+            cmp --silent "$file" "$TMP_ASSETS/$name"
+            echo "Downloaded asset matches local file: $name"
+          done
+
+      - name: Publish draft release
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
+            gh release edit "$RELEASE_TAG" --draft=false
+            echo "Published draft release $RELEASE_TAG"
+          else
+            echo "Release $RELEASE_TAG is already published"
           fi

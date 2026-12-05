@@ -78,11 +78,36 @@ def search_bills_local(bills, categories, keyword, bookid=None,
 
 
 def _csv_safe_text(value):
-    """防 CSV 公式注入：仅处理文本字段，金额列保持原样。"""
+    """防 CSV 公式注入：危险前缀即使前面有空白/换行也转义。"""
     text = "" if value is None else str(value)
-    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+    probe = text.lstrip()
+    if probe.startswith(("=", "+", "-", "@")) or text.startswith(
+            ("\t", "\r", "\n")):
         return "'" + text
     return text
+
+
+def _csv_decimal_text(value, field):
+    """金额列必须先通过 Decimal 校验，再写规范化十进制文本。"""
+    try:
+        number = Decimal(str(value))
+    except Exception as exc:
+        raise ValueError(f"{field} 不是有效金额：{value!r}") from exc
+    if not number.is_finite():
+        raise ValueError(f"{field} 不是有限金额：{value!r}")
+    return format(number, "f")
+
+
+def _csv_numeric_or_safe_text(value):
+    """ID/账本键等结构化文本：数值原样规范化，非数值走公式防护。"""
+    text = "" if value is None else str(value)
+    try:
+        number = Decimal(text.strip())
+        if number.is_finite():
+            return text
+    except Exception:
+        pass
+    return _csv_safe_text(text)
 
 
 def bills_to_csv(bills, categories):
@@ -107,15 +132,17 @@ def bills_to_csv(bills, categories):
         extra = b.get("extra") if isinstance(b.get("extra"), dict) else {}
         curr = extra.get("curr") if isinstance(extra, dict) else None
         writer.writerow([
-            b["id"], bill_date(b["time"]),
+            _csv_numeric_or_safe_text(b["id"]), bill_date(b["time"]),
             type_words.get(b.get("type"), str(b.get("type"))),
-            b["money"], b["money"],
+            _csv_decimal_text(b["money"], "money"),
+            _csv_decimal_text(b["money"], "base_money"),
             _csv_safe_text(names.get(str(b.get("cateid")), "")),
-            b.get("cateid", ""),
+            _csv_numeric_or_safe_text(b.get("cateid", "")),
             _csv_safe_text(b.get("remark", "")),
             _csv_safe_text((curr or {}).get("ss", "") if curr else ""),
-            str(curr.get("sv", "")) if curr else "",
-            b.get("bookid", ""),
+            (_csv_decimal_text(curr.get("sv"), "source_money")
+             if curr and curr.get("sv") not in (None, "") else ""),
+            _csv_numeric_or_safe_text(b.get("bookid", "")),
         ])
     return buf.getvalue()
 

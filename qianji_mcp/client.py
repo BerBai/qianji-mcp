@@ -3,7 +3,7 @@
 """
 钱迹私有后端客户端（网页登录画像）。
 
-协议行为按实际请求/响应结果整理，当前代码为独立 Python 实现。
+协议行为按实际请求/响应、公开协议研究和实测整理；当前为 Python 实现。
 
 传输层关键约束（2026-12-03 实测定位，勿改回 urllib）：
 钱迹服务端按「全小写」请求头名读取画像字段（如 vs），且大小写敏感。
@@ -12,8 +12,8 @@ vs 就按版本 0 处理，一切已认证接口统一回 ec=8888「当前版本
 本模块改用 http.client 逐字发送小写头名，已用真实账号实测 init/book/list 通过。
 
 约束：
-- 写操作覆盖账单、资产、分类、标签、预算、导入等接口，具体以客户端方法
-  和 MCP 工具清单为准。写入后必须回拉核验，未核验成功绝不报告成功。
+- 写操作覆盖账单、资产、分类、标签、预算、导入等接口，仅在 CLI 暴露；
+  MCP 只读。写入后必须回拉核验，未核验成功绝不报告成功。
 - ID 与金额全程字符串：响应 JSON 用 parse_int=str / parse_float=str 无损解析；
   写入载荷里的数字字段按上游要求以真正的 JSON 数字 token 编码（金额用
   Decimal 原文，不经 float）。
@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 
 BASE_URL = "https://api.qianjiapp.com"
+API_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 # 分类在 App 侧的出现时延（2026-12-03 研究确证）：
 # App 分类只存本地库，全量拉 /category/listv2 更新，但非强制刷新有本地
@@ -281,43 +282,137 @@ def em_message(data):
     return em if isinstance(em, str) else ""
 
 
+def _no_proxy_matches(host, port):
+    """Return True when NO_PROXY/no_proxy excludes host:port.
+
+    Supports ``*``, exact hosts, ``.example.com`` suffixes, ``example.com``
+    suffix matches, and an optional ``:port``.  This is intentionally small
+    and deterministic rather than relying on urllib's global proxy state.
+    """
+    raw = os.environ.get("NO_PROXY")
+    if raw is None:
+        raw = os.environ.get("no_proxy")
+    if not raw:
+        return False
+    host = str(host or "").lower().rstrip(".")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 443
+    for raw_item in str(raw).split(","):
+        item = raw_item.strip().lower()
+        if not item:
+            continue
+        if item == "*":
+            return True
+        if "://" in item:
+            parsed = urllib.parse.urlparse(item)
+            item = parsed.netloc or parsed.path
+        item = item.split("/", 1)[0]
+        item_port = None
+        if item.startswith("["):
+            end = item.find("]")
+            if end != -1:
+                item_host = item[1:end]
+                if item[end + 1:].startswith(":"):
+                    try:
+                        item_port = int(item[end + 2:])
+                    except ValueError:
+                        item_port = None
+            else:
+                item_host = item
+        else:
+            item_host = item
+            if ":" in item:
+                maybe_host, maybe_port = item.rsplit(":", 1)
+                if maybe_port.isdigit():
+                    item_host, item_port = maybe_host, int(maybe_port)
+        item_host = item_host.strip().strip("[]").rstrip(".")
+        if item_host.startswith("*."):
+            item_host = item_host[1:]
+        if item_host.startswith("."):
+            suffix = item_host
+            matched = host == item_host[1:] or host.endswith(suffix)
+        else:
+            matched = host == item_host or host.endswith("." + item_host)
+        if matched and (item_port is None or item_port == port):
+            return True
+    return False
+
+
+def _new_connection(host, port, context):
+    """Build a direct or CONNECT-tunnel connection with the right scheme."""
+    proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if not proxy_url or _no_proxy_matches(host, port):
+        return http.client.HTTPSConnection(
+            host, port, timeout=25, context=context)
+
+    proxy = urllib.parse.urlparse(proxy_url)
+    scheme = (proxy.scheme or "http").lower()
+    if scheme not in ("http", "https") or not proxy.hostname:
+        raise QianjiError("PROXY_CONFIG", "HTTPS_PROXY 必须是 http:// 或 https:// 代理地址")
+    proxy_port = proxy.port or (443 if scheme == "https" else 80)
+    if scheme == "https":
+        # Python's stdlib cannot nest TLS-to-proxy then TLS-to-target in a
+        # single CONNECT flow. Fail closed instead of silently sending
+        # plaintext or trusting the proxy certificate as the target.
+        raise QianjiError(
+            "PROXY_CONFIG",
+            "暂不支持 https:// 代理；请使用 http:// CONNECT 代理")
+    # For an HTTP proxy targeting HTTPS, HTTPSConnection connects to the
+    # proxy, sends CONNECT in plaintext, then wraps the tunnel with TLS using
+    # the target hostname. This is the stdlib-supported correct flow.
+    conn = http.client.HTTPSConnection(
+        proxy.hostname, proxy_port, timeout=25, context=context)
+    tunnel_headers = {}
+    if proxy.username:
+        cred = base64.b64encode(
+            f"{urllib.parse.unquote(proxy.username)}:"
+            f"{urllib.parse.unquote(proxy.password or '')}".encode()
+        ).decode()
+        tunnel_headers["Proxy-Authorization"] = f"Basic {cred}"
+    conn.set_tunnel(host, port, headers=tunnel_headers)
+    return conn
+
+
 def _raw_post(url, headers, body_str):
-    """逐字发送小写头名的 POST（见模块头注）。支持 HTTPS_PROXY 环境变量（CONNECT 隧道）。"""
+    """逐字发送小写头名的 POST（见模块头注）。支持 HTTPS_PROXY CONNECT 隧道。"""
     parsed = urllib.parse.urlparse(url)
     host = parsed.hostname
     port = parsed.port or 443
     path = parsed.path or "/"
     body = body_str.encode("utf-8")
     ctx = ssl.create_default_context()
-    proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    conn = None
     try:
-        if proxy_url:
-            p = urllib.parse.urlparse(proxy_url)
-            conn = http.client.HTTPSConnection(
-                p.hostname, p.port or 8080, timeout=25, context=ctx
-            )
-            tunnel_headers = {}
-            if p.username:
-                cred = base64.b64encode(
-                    f"{urllib.parse.unquote(p.username)}:{urllib.parse.unquote(p.password or '')}".encode()
-                ).decode()
-                tunnel_headers["Proxy-Authorization"] = f"Basic {cred}"
-            conn.set_tunnel(host, port, headers=tunnel_headers)
-        else:
-            conn = http.client.HTTPSConnection(host, port, timeout=25, context=ctx)
+        conn = _new_connection(host, port, ctx)
         conn.putrequest("POST", path, skip_accept_encoding=True)
         for k, v in headers.items():
             conn.putheader(k, str(v))
         conn.putheader("Content-Length", str(len(body)))
         conn.endheaders(body)
         resp = conn.getresponse()
-        text = resp.read().decode("utf-8")
         status = resp.status
-        conn.close()
+        content_length = resp.getheader("Content-Length") if hasattr(
+            resp, "getheader") else None
+        if content_length:
+            try:
+                if int(content_length) > API_MAX_RESPONSE_BYTES:
+                    raise QianjiError(
+                        "UPSTREAM_TOO_LARGE", "钱迹返回内容超过安全上限")
+            except ValueError:
+                pass
+        raw = resp.read(API_MAX_RESPONSE_BYTES + 1)
+        if len(raw) > API_MAX_RESPONSE_BYTES:
+            raise QianjiError("UPSTREAM_TOO_LARGE", "钱迹返回内容超过安全上限")
+        text = raw.decode("utf-8")
     except QianjiError:
         raise
     except Exception:
         raise QianjiError("UPSTREAM_UNCERTAIN", "钱迹连接超时或中断，请重试查询")
+    finally:
+        if conn is not None:
+            conn.close()
     if status != 200:
         raise QianjiError("UPSTREAM_HTTP", f"钱迹服务暂不可用（HTTP {status}）")
     return text
@@ -368,6 +463,8 @@ def _download_text(url, timeout=30):
 
     proc = subprocess.run(
         ["curl", "-sS", "--fail", "--max-time", str(timeout),
+         "--max-redirs", "0", "--proto", "=https",
+         "--max-filesize", str(IMPORT_MAX_BYTES),
          "-A", ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/120.0 Safari/537.36"),
@@ -378,6 +475,8 @@ def _download_text(url, timeout=30):
             "IMPORT_TEMPLATE",
             f"官方模板下载失败 rc={proc.returncode}: "
             f"{proc.stderr.decode('utf-8', 'replace')[:200]}")
+    if len(proc.stdout) > IMPORT_MAX_BYTES:
+        raise QianjiError("IMPORT_TOO_LARGE", "官方模板超过安全上限")
     return proc.stdout.decode("utf-8-sig")
 
 
@@ -442,11 +541,32 @@ def _validate_import_filename(filename):
         return "import.csv"
     if not isinstance(filename, str) or not filename.strip():
         raise QianjiError("PARAM", "导入文件名不能为空")
-    if len(filename) > IMPORT_MAX_FILENAME:
-        raise QianjiError("PARAM", f"导入文件名不能超过 {IMPORT_MAX_FILENAME} 字符")
-    if any(ch in filename for ch in "\r\n\x00"):
-        raise QianjiError("PARAM", "导入文件名包含非法控制字符")
-    return filename
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    if basename in (".", "..") or len(basename) > min(IMPORT_MAX_FILENAME, 128):
+        raise QianjiError("PARAM", "导入文件名不合法")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", basename):
+        raise QianjiError("PARAM", "导入文件名只允许字母、数字、点、下划线和连字符")
+    return basename
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_no_redirect(request, timeout, context=None):
+    handlers = [_NoRedirectHandler()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(request, timeout=timeout)
+
+
+def _validate_qiniu_final_url(url):
+    parsed = urllib.parse.urlparse(str(url or ""))
+    if parsed.scheme != "https" or parsed.hostname != "up-z2.qiniu.com" \
+            or parsed.port not in (None, 443):
+        raise QianjiError("IMPORT_UPLOAD", "七牛上传最终地址不在允许范围内")
 
 
 # 纯读接口（无状态变更）：只有这些路径在 ec=9002 时才允许自动退避重试；
@@ -2724,7 +2844,9 @@ class QianjiClient:
         self._require_member("周期记账")
         before = self._find_repeat_task(task_id)
         if before is None:
-            raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在（需先在 App 里创建）")
+            raise QianjiError(
+                "REPEAT_NOT_FOUND",
+                "周期任务不存在；可先用 repeat-create 创建，也可在 App 中创建")
         self.call("/repeat_task/toggle", {"did": str(task_id)})
         after = self._find_repeat_task(task_id)
         if after is None:
@@ -3270,9 +3392,12 @@ class QianjiClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(
+            with _open_no_redirect(
                     request, timeout=120,
                     context=ssl.create_default_context()) as response:
+                final_url = response.geturl() if hasattr(response, "geturl") \
+                    else request.full_url
+                _validate_qiniu_final_url(final_url)
                 raw = response.read(UPLOAD_MAX_RESPONSE_BYTES + 1)
                 if len(raw) > UPLOAD_MAX_RESPONSE_BYTES:
                     raise QianjiError("IMPORT_UPLOAD", "七牛返回内容过长")
@@ -3306,10 +3431,11 @@ class QianjiClient:
         实测（v0.8.0）：submitfile 的响应可能不带导入包（包在服务端异步
         生成）——此时轮询 /import/packs，等提交前不存在的新包出现（上限
         约 30 秒），拿到新包 id 后按包行返回。"""
+        filename = _validate_import_filename(filename)
         before = self._pack_ids()
         data = self.call("/import/submitfile", {
             "v": str(key), "pt": str(pt), "bookid": str(bookid),
-            "assetid": str(assetid), "filename": str(filename),
+            "assetid": str(assetid), "filename": filename,
         })
         if isinstance(data, dict) and data.get("id") is not None:
             return data

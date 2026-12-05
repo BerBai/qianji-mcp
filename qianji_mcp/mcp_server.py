@@ -2,10 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 钱迹 MCP：纯 Python 标准库实现 MCP stdio（JSON-RPC），零第三方依赖。
-工具清单见本文件末尾的 TOOLS。默认使用 core 工具集，只暴露常用记账工具；
-设置 QIANJI_MCP_TOOLSET=full 才暴露完整工具集。默认只读；显式设置
-QIANJI_MCP_READ_ONLY=0 才允许写操作。破坏性、账号隐私和低层维护类工具
-仅由 CLI 提供，MCP 永远不列出或执行。
+工具清单见本文件末尾的 TOOLS。MCP 只提供只读工具：默认使用 core 工具集，
+设置 QIANJI_MCP_TOOLSET=full 才暴露完整只读工具集。所有写操作、账号隐私和
+低层维护类工具仅由 CLI 提供，MCP 永远不列出或执行。
 
 会话来自 session_store.py 管理的 session.json（0600）。未登录时工具返回明确
 错误，不会假装空数据。
@@ -13,6 +12,7 @@ QIANJI_MCP_READ_ONLY=0 才允许写操作。破坏性、账号隐私和低层维
 import json
 import math
 import os
+import re
 import sys
 from copy import deepcopy
 
@@ -26,7 +26,7 @@ from . import __version__  # noqa: E402
 SERVER_INFO = {"name": "qianji", "version": __version__}
 
 
-# 默认只读；只有显式设置为 0/false/no/off 才允许写操作。
+# 兼容旧配置：保留 QIANJI_MCP_READ_ONLY 的解析，但 MCP 已不再提供写模式。
 _WRITE_ENABLED_VALUES = {"0", "false", "no", "off"}
 
 
@@ -41,64 +41,15 @@ def _toolset_mode():
 
 
 def _tool_allowed(name):
-    if name in CLI_ONLY_TOOLS:
+    # MCP 永远只读：任何未列入 READ_ONLY_TOOLS 的工具都不可见、不可调用。
+    if name in CLI_ONLY_TOOLS or name not in READ_ONLY_TOOLS:
         return False
     if _toolset_mode() != "full" and name not in CORE_TOOLS:
-        return False
-    if _read_only_mode() and name not in READ_ONLY_TOOLS:
         return False
     return True
 
 
-CLI_ONLY_TOOLS = {
-    # 所有破坏性操作只保留在 CLI；MCP 不接受模型自行确认。
-    "qianji_budget_delete",
-    "qianji_delete_bill",
-    "qianji_finish_loan",
-    "qianji_delete_category",
-    "qianji_delete_asset",
-    "qianji_batch_modify_bills",
-    "qianji_batch_delete_bills",
-    "qianji_delete_tag_group",
-    "qianji_delete_tag",
-    "qianji_archive_tag",
-    "qianji_upgrade_reimbursement",
-    "qianji_cancel_reimbursement",
-    "qianji_delete_saving_plan",
-    "qianji_saving_cancel_deposit",
-    "qianji_delete_repeat_task",
-    "qianji_reset_repeat_count",
-    "qianji_delete_installment",
-    "qianji_prepay_installment",
-    "qianji_delete_user_card",
-    # 高敏隐私、账号级资料和低层维护能力不进入模型上下文。
-    "qianji_user_cards",
-    "qianji_create_user_card",
-    "qianji_update_user_card",
-    "qianji_reorder_user_cards",
-    "qianji_login_records",
-    "qianji_user_profile",
-    "qianji_update_user_profile",
-    "qianji_book_members",
-    "qianji_book_invite_code",
-    "qianji_book_info_by_code",
-    "qianji_export_bills_csv",
-    "qianji_category_icons",
-    "qianji_asset_types",
-    "qianji_banks",
-    "qianji_book_types",
-    "qianji_category_delete_check",
-    "qianji_asset_delete_check",
-    # 第三方账单导入涉及本地文件与上传，只在 CLI 提供。
-    "qianji_import_file",
-    "qianji_import_template",
-    "qianji_import_delete_pack",
-    "qianji_import_platforms",
-    "qianji_import_packs",
-    "qianji_import_pack_bills",
-}
-
-
+# 默认 core 只包含只读工具；完整只读集共 16 个。
 CORE_TOOLS = {
     "qianji_status",
     "qianji_books",
@@ -111,14 +62,7 @@ CORE_TOOLS = {
     "qianji_currencies",
     "qianji_search_bills",
     "qianji_find_duplicates",
-    "qianji_add_bill",
-    "qianji_add_bills",
-    "qianji_update_bill",
-    "qianji_transfer",
-    "qianji_repayment",
-    "qianji_create_refund",
-    "qianji_reimburse_bill",
-} - CLI_ONLY_TOOLS
+}
 
 
 READ_ONLY_TOOLS = {
@@ -138,7 +82,7 @@ READ_ONLY_TOOLS = {
     "qianji_find_duplicates",
     "qianji_asset_info",
     "qianji_stats",
-} - CLI_ONLY_TOOLS
+}
 
 
 # MCP 已不暴露破坏性工具；保留集合和 handle() 中的确认闸门作为纵深防御，
@@ -156,20 +100,59 @@ def get_client():
     return QianjiClient(session=session)
 
 
+_UNTRUSTED_TEXT_LIMIT = 500
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_SAFE_BILL_FIELDS = (
+    "id", "bookid", "cateid", "type", "money", "time", "date",
+    "category_name",
+)
+
+
+def _clean_untrusted_text(value, limit=_UNTRUSTED_TEXT_LIMIT):
+    """清洗控制字符并截断用户可控文本；调用方仍需标记为不可信。"""
+    if value is None:
+        return ""
+    text = _CONTROL_CHARS.sub(" ", str(value)).strip()
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _safe_book_summary(book):
+    if not isinstance(book, dict):
+        return {}
+    out = {}
+    for key in ("bookid", "name", "hidden"):
+        if key in book and book[key] is not None:
+            out[key] = str(book[key]) if key == "bookid" else book[key]
+    return out
+
+
+def _safe_bill_summary(bill, category_name=None):
+    out = {}
+    for key in _SAFE_BILL_FIELDS:
+        if key in bill and bill[key] is not None:
+            out[key] = str(bill[key]) if key in ("id", "bookid", "cateid") else bill[key]
+    if category_name is not None:
+        out["category_name"] = str(category_name)
+    return out
+
+
+def _add_optional_raw_text(item, raw, include_raw_text):
+    if include_raw_text:
+        item["remark"] = _clean_untrusted_text(raw.get("remark"))
+        item["desc"] = _clean_untrusted_text(raw.get("desc"))
+    return item
+
+
 def tool_status(_args):
     client = get_client()
     init = client.client_init()
-    user = init.get("userinfo") or {}
     configs = init.get("userconfigs") or {}
-    books = [
-        {"bookid": str(b.get("bookid")), "name": b.get("name")}
-        for b in init.get("books", [])
-        if isinstance(b, dict)
-    ]
+    books = [_safe_book_summary(b) for b in init.get("books", [])
+             if isinstance(b, dict)]
     return {
         "logged_in": True,
-        "uid": str(user.get("id")),
-        "user_name": user.get("name"),
         "main_currency": configs.get("mcurrency"),
         "books": books,
         "book_count": len(books),
@@ -180,18 +163,7 @@ def tool_books(args):
     client = get_client()
     include_hidden = bool(args.get("include_hidden", False))
     books = client.book_list(include_hidden=include_hidden)
-    init = client.client_init()
-    members_by_book = {}
-    for b in init.get("books", []):
-        if isinstance(b, dict):
-            members_by_book[str(b.get("bookid"))] = b.get("members")
-    out = []
-    for b in books:
-        item = dict(b)
-        item["bookid"] = str(b.get("bookid"))
-        if members_by_book.get(item["bookid"]) is not None:
-            item.setdefault("members", members_by_book[item["bookid"]])
-        out.append(item)
+    out = [_safe_book_summary(b) for b in books if isinstance(b, dict)]
     return {"list": out, "count": len(out), "include_hidden": include_hidden}
 
 
@@ -205,6 +177,7 @@ def tool_bills(args):
     date_from = args.get("from")
     date_to = args.get("to")
     limit = int(args.get("limit", 200))
+    include_raw_text = args.get("include_raw_text") is True
     result = _fetch_bills(client, bookid)
     # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
     cat_names = {str(c.get("id")): c.get("name") for c in result["categories"]}
@@ -217,18 +190,19 @@ def tool_bills(args):
             continue
         if date_to and d > date_to:
             continue
-        item = dict(b)
+        item = _safe_bill_summary(b, cat_names.get(str(b.get("cateid")), ""))
         item["date"] = d
-        item["category_name"] = cat_names.get(str(b.get("cateid")), "")
-        bills.append(item)
-    bills.sort(key=lambda x: (x["time"], x["id"]))
+        _add_optional_raw_text(item, b, include_raw_text)
+        bills.append((b, item))
+    bills.sort(key=lambda pair: (pair[0]["time"], pair[0]["id"]))
     total = len(bills)
     return {
         "total": total,
         "returned": min(total, limit),
         "truncated": total > limit,
-        "list": bills[:limit],
+        "list": [item for _raw, item in bills[:limit]],
         "range": {"from": date_from, "to": date_to, "bookid": bookid},
+        "untrusted_data": include_raw_text,
         "note": "total 为该范围内全量条数；truncated=true 时 list 只是前 limit 条，不能据此做全量统计，请用 qianji_stats",
     }
 
@@ -629,9 +603,23 @@ def tool_delete_tag_group(args):
 
 
 def _group_by_ref(client, ref):
-    for g in client.list_tags():
-        if str(g.get("id")) == str(ref) or g.get("name") == ref:
-            return g
+    groups = client.list_tags()
+    ref_text = str(ref)
+    # ID 永远优先，避免某个组名恰好等于另一组的 ID。
+    for group in groups:
+        if str(group.get("id")) == ref_text:
+            return group
+    matches = [group for group in groups
+               if group.get("name") is not None
+               and str(group.get("name")) == ref_text]
+    if len(matches) > 1:
+        candidates = [str(group.get("id")) for group in matches]
+        raise QianjiError(
+            "TAG_GROUP_AMBIGUOUS",
+            f"标签组名称「{ref}」匹配到多个组：{', '.join(candidates)}；请改用组 id",
+        )
+    if matches:
+        return matches[0]
     raise QianjiError("TAG", f"找不到标签组「{ref}」")
 
 
@@ -697,8 +685,20 @@ def tool_search_bills(args):
     if not args.get("keyword"):
         raise QianjiError("PARAM", "搜索需要 keyword")
     bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
-    return client.search_bills(str(args["keyword"]), bookid=bookid,
-                               date_from=args.get("from"), date_to=args.get("to"))
+    include_raw_text = args.get("include_raw_text") is True
+    result = client.search_bills(str(args["keyword"]), bookid=bookid,
+                                 date_from=args.get("from"), date_to=args.get("to"))
+    rows = []
+    for raw in result.get("list", []):
+        item = _safe_bill_summary(raw, raw.get("category_name", ""))
+        _add_optional_raw_text(item, raw, include_raw_text)
+        rows.append(item)
+    return {
+        "keyword": result.get("keyword", str(args["keyword"])),
+        "count": result.get("count", len(rows)),
+        "list": rows,
+        "untrusted_data": include_raw_text,
+    }
 
 
 def tool_export_bills_csv(args):
@@ -711,7 +711,36 @@ def tool_export_bills_csv(args):
 def tool_find_duplicates(args):
     client = get_client()
     bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
-    return client.find_duplicate_bills(bookid=bookid)
+    include_raw_text = args.get("include_raw_text") is True
+    result = client.find_duplicate_bills(bookid=bookid)
+    groups = []
+    for raw_group in result.get("groups", []):
+        raw_bills = raw_group.get("bills") or []
+        safe_bills = []
+        for raw in raw_bills:
+            item = _safe_bill_summary(
+                raw, raw.get("category_name", raw_group.get("category_name", "")))
+            if "date" not in item and raw_group.get("date") is not None:
+                item["date"] = raw_group["date"]
+            _add_optional_raw_text(item, raw, include_raw_text)
+            safe_bills.append(item)
+        group = {}
+        for key in ("bookid", "date", "type", "money", "cateid", "count", "ids"):
+            if key in raw_group:
+                group[key] = raw_group[key]
+        if "category_name" in raw_group:
+            group["category_name"] = raw_group["category_name"]
+        elif safe_bills and "category_name" in safe_bills[0]:
+            group["category_name"] = safe_bills[0]["category_name"]
+        group["bills"] = safe_bills
+        _add_optional_raw_text(group, raw_group, include_raw_text)
+        groups.append(group)
+    return {
+        "groups": groups,
+        "group_count": len(groups),
+        "bill_count": sum(int(g.get("count", 0)) for g in groups),
+        "untrusted_data": include_raw_text,
+    }
 
 
 def tool_create_categories(args):
@@ -1059,13 +1088,13 @@ def tool_stats(args):
 TOOLS = [
     {
         "name": "qianji_status",
-        "description": "查看钱迹登录态、主币种与账本列表（只读）",
+        "description": "查看钱迹登录态、主币种与账本列表（只读；不返回账号 ID 或用户名）",
         "inputSchema": {"type": "object", "properties": {}},
         "handler": tool_status,
     },
     {
         "name": "qianji_books",
-        "description": "列出账本及成员（只读）。include_hidden=true 时含隐藏账本",
+        "description": "列出账本元数据（只读，不返回成员）。include_hidden=true 时含隐藏账本",
         "inputSchema": {
             "type": "object",
             "properties": {"include_hidden": {"type": "boolean"}},
@@ -1074,7 +1103,7 @@ TOOLS = [
     },
     {
         "name": "qianji_bills",
-        "description": "按账本与日期范围查询账单（只读）。from/to 为 YYYY-MM-DD（含两端），日期按 Asia/Shanghai。返回 total 全量条数，list 受 limit 截断",
+        "description": "按账本与日期范围查询账单（只读）。from/to 为 YYYY-MM-DD（含两端），日期按 Asia/Shanghai。默认只返回安全摘要；include_raw_text=true 时才返回清洗、截断后的 remark/desc 并标记 untrusted_data",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1082,6 +1111,7 @@ TOOLS = [
                 "from": {"type": "string"},
                 "to": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
+                "include_raw_text": {"type": "boolean"},
             },
         },
         "handler": tool_bills,
@@ -1592,7 +1622,7 @@ TOOLS = [
     },
     {
         "name": "qianji_search_bills",
-        "description": "关键词搜索账单（只读，纯本地匹配备注/描述/分类名）。keyword 必填；bookid/book、from/to 可选",
+        "description": "关键词搜索账单（只读，纯本地匹配备注/描述/分类名）。默认只返回安全摘要；include_raw_text=true 时才返回清洗、截断后的 remark/desc 并标记 untrusted_data",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1601,6 +1631,7 @@ TOOLS = [
                 "book": {"type": "string"},
                 "from": {"type": "string"},
                 "to": {"type": "string"},
+                "include_raw_text": {"type": "boolean"},
             },
             "required": ["keyword"],
         },
@@ -1622,10 +1653,14 @@ TOOLS = [
     },
     {
         "name": "qianji_find_duplicates",
-        "description": "重复账单检测（只读，纯本地）：同账本/同日/同类型/同金额/同分类/同备注的账单组",
+        "description": "重复账单检测（只读，纯本地）：同账本/同日/同类型/同金额/同分类/同备注的账单组。默认只返回安全摘要；include_raw_text=true 时才返回清洗、截断后的 remark/desc 并标记 untrusted_data",
         "inputSchema": {
             "type": "object",
-            "properties": {"bookid": {"type": "string"}, "book": {"type": "string"}},
+            "properties": {
+                "bookid": {"type": "string"},
+                "book": {"type": "string"},
+                "include_raw_text": {"type": "boolean"},
+            },
         },
         "handler": tool_find_duplicates,
     },
@@ -2103,7 +2138,21 @@ TOOLS = [
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
-MCP_TOOLS = [t for t in TOOLS if t["name"] not in CLI_ONLY_TOOLS]
+
+# 所有非只读工具都只由 CLI 提供；额外保留已移除的导入工具名，
+# 让旧客户端调用时也能得到明确的 CLI_ONLY 提示。
+CLI_ONLY_TOOLS = (
+    {t["name"] for t in TOOLS if t["name"] not in READ_ONLY_TOOLS}
+    | {
+        "qianji_import_file",
+        "qianji_import_template",
+        "qianji_import_delete_pack",
+        "qianji_import_platforms",
+        "qianji_import_packs",
+        "qianji_import_pack_bills",
+    }
+)
+MCP_TOOLS = [t for t in TOOLS if t["name"] in READ_ONLY_TOOLS]
 
 _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_ARRAY_ITEMS = 1000
@@ -2278,11 +2327,11 @@ def handle(request):
                 f"[TOOLSET] {name} 不在默认 core 工具集中；"
                 "如确需使用，请设置 QIANJI_MCP_TOOLSET=full 后重启服务",
             )
-        if _read_only_mode() and name not in READ_ONLY_TOOLS:
+        # 纵深防御：即使未来有工具漏进 CLI_ONLY，也不能在 MCP 执行非只读工具。
+        if name not in READ_ONLY_TOOLS:
             return _tool_error(
                 rid,
-                "[READ_ONLY] MCP 当前为只读模式；如需启用写工具，"
-                "请显式设置 QIANJI_MCP_READ_ONLY=0 后重启服务",
+                f"[CLI_ONLY] {name} 仅由 CLI 提供；MCP 永远只读",
             )
         validation_error = _validate_tool_arguments(tool, args)
         if validation_error:

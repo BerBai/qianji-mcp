@@ -11,8 +11,11 @@ session.json 只存 uid / utoken / devid，device.json 只存 devid，均为 060
 密码永不落盘。文件不存在或损坏时 load 返回 None，由调用方提示先登录。
 """
 import json
+import glob
 import os
+import stat
 import tempfile
+import warnings
 
 _LEGACY_DIR = os.path.join(os.path.expanduser("~"), "qianji-mcp")
 
@@ -36,13 +39,46 @@ SESSION_PATH = _path("session.json")
 DEVICE_PATH = _path("device.json")
 
 
-def _read_json(path):
+def _warn(message):
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+
+
+def _read_json(path, require_private=False):
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        _warn(f"拒绝读取符号链接会话文件：{path}")
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if require_private and stat.S_IMODE(st.st_mode) & 0o077:
+        _warn(f"拒绝读取权限过宽的旧版会话文件（应为 0600）：{path}")
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None
+        if require_private and stat.S_IMODE(fst.st_mode) & 0o077:
+            _warn(f"拒绝读取权限过宽的旧版会话文件（应为 0600）：{path}")
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = None
             data = json.load(f)
         return data if isinstance(data, dict) else None
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _write_json(path, data):
@@ -50,19 +86,22 @@ def _write_json(path, data):
     os.makedirs(directory, mode=0o700, exist_ok=True)
     try:
         os.chmod(directory, 0o700)
-    except OSError:
-        pass
+    except OSError as exc:
+        _warn(f"无法将会话目录权限设为 0700：{directory}（{exc}）")
     fd, tmp = tempfile.mkstemp(
         prefix=os.path.basename(path) + ".", dir=directory)
     try:
         try:
             os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            _warn(f"无法将临时会话文件权限设为 0600：{tmp}（{exc}）")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(data, ensure_ascii=False))
         os.replace(tmp, path)
-        os.chmod(path, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            _warn(f"无法将会话文件权限设为 0600：{path}（{exc}）")
     except Exception:
         try:
             os.close(fd)
@@ -76,7 +115,8 @@ def _write_json(path, data):
 
 
 def load_session(path=None):
-    data = _read_json(path or SESSION_PATH) or _read_json(_legacy_path("session.json"))
+    data = _read_json(path or SESSION_PATH) or _read_json(
+        _legacy_path("session.json"), require_private=True)
     if not data:
         return None
     uid, utoken, devid = data.get("uid"), data.get("utoken"), data.get("devid")
@@ -91,7 +131,15 @@ def save_session(session, path=None):
 
 def delete_session():
     removed = False
-    for p in (SESSION_PATH, _legacy_path("session.json")):
+    paths = [SESSION_PATH, _legacy_path("session.json")]
+    for directory, name in (
+            (os.path.dirname(SESSION_PATH), os.path.basename(SESSION_PATH)),
+            (os.path.dirname(DEVICE_PATH), os.path.basename(DEVICE_PATH)),
+            (_LEGACY_DIR, "session.json"),
+            (_LEGACY_DIR, "device.json")):
+        paths.extend(glob.glob(os.path.join(directory, name + ".*.tmp")))
+        paths.append(os.path.join(directory, name + ".tmp"))
+    for p in dict.fromkeys(paths):
         try:
             os.remove(p)
             removed = True
@@ -101,7 +149,8 @@ def delete_session():
 
 
 def load_or_create_devid(new_devid_fn):
-    data = _read_json(DEVICE_PATH) or _read_json(_legacy_path("device.json"))
+    data = _read_json(DEVICE_PATH) or _read_json(
+        _legacy_path("device.json"), require_private=True)
     if data and data.get("devid"):
         return str(data["devid"])
     devid = new_devid_fn()
