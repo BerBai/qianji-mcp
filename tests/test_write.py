@@ -1330,6 +1330,53 @@ class CategoryAdvancedTest(unittest.TestCase):
         sent_v = json.loads(server.last_submitmultiple_v)
         self.assertEqual(sent_v, [{"name": "批量甲"}, {"name": "批量乙"}])
 
+    def test_create_categories_rejects_duplicate_request_names(self):
+        client, server = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_categories(["重复", "重复"])
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertNotIn("/category/submitmultiple", server.calls)
+
+    def test_create_categories_does_not_claim_existing_same_name(self):
+        client, server = server_client([])
+        server.categories.append({
+            "id": "old", "name": "旧分类", "type": "0", "bookid": "-1",
+            "parentid": "-1", "level": "1", "sort": "500",
+            "userid": "u-test",
+        })
+        original_call = client.call
+
+        def empty_receipt(path, body=None):
+            if path == "/category/submitmultiple":
+                return {"list": []}
+            return original_call(path, body)
+
+        client.call = empty_receipt
+        out = client.create_categories(["旧分类"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["created"], [])
+        self.assertEqual(out["missing"][0]["name"], "旧分类")
+
+    def test_create_categories_rejects_duplicate_returned_ids_by_name(self):
+        client, _server = server_client([])
+        original_call = client.call
+
+        def duplicate_receipt(path, body=None):
+            if path == "/category/submitmultiple":
+                return {"list": [
+                    {"id": "new-1", "name": "同名", "type": "0",
+                     "bookid": "-1", "parentid": "-1"},
+                    {"id": "new-2", "name": "同名", "type": "0",
+                     "bookid": "-1", "parentid": "-1"},
+                ]}
+            return original_call(path, body)
+
+        client.call = duplicate_receipt
+        out = client.create_categories(["同名"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["created"], [])
+        self.assertIn("多个同名", out["missing"][0]["reason"])
+
     def test_move_and_change_level(self):
         client, _ = server_client([])
         p1 = client.create_category(name="父一")

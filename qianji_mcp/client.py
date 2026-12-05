@@ -2300,12 +2300,22 @@ class QianjiClient:
         list 里的 id 逐个回拉核验（名称/类型/父级/账本一致），返回缺失时
         回退逐名回拉核验。批量操作允许部分成功，返回
         ``created/missing/verified`` 结构；有任何一项未核验成功时
-        ``verified=false``，绝不把部分结果报成全部成功。"""
+        ``verified=false``，绝不把部分结果报成全部成功。
+
+        创建判定以提交前分类 ID 快照为边界：只有提交后新出现且唯一的
+        ID 才算 created；提交前已存在的同名分类、重复回执 ID 或同名多
+        候选一律不计为新建成功。
+        """
         names = [str(n).strip() for n in names if str(n).strip()]
         if not names:
             raise QianjiError("PARAM", "至少提供一个分类名称")
+        if len(set(names)) != len(names):
+            raise QianjiError("PARAM", "批量创建分类不允许重复名称")
         if int(cate_type) not in (0, 1):
             raise QianjiError("TYPE", "分类类型只支持 0 支出 / 1 收入")
+        before_categories = self._all_categories()
+        before_ids = {str(c.get("id")) for c in before_categories
+                      if c.get("id") is not None}
         body = {"bookid": str(bookid),
                 "v": json.dumps([{"name": n} for n in names],
                                 ensure_ascii=False),
@@ -2321,50 +2331,63 @@ class QianjiClient:
         want_parent = str(parent_id) if parent_id is not None else "-1"
 
         def _matches(cat, name):
-            return cat is not None and \
-                cat.get("name") == name and \
-                str(cat.get("type")) == str(int(cate_type)) and \
-                str(cat.get("bookid")) == str(bookid) and \
-                str(cat.get("parentid")) == want_parent
+            return cat is not None and                 cat.get("name") == name and                 str(cat.get("type")) == str(int(cate_type)) and                 str(cat.get("bookid")) == str(bookid) and                 str(cat.get("parentid")) == want_parent
 
         returned = result.get("list") if isinstance(result, dict) else None
         returned_by_name = {}
+        ambiguous_returned_names = set()
+        returned_id_counts = {}
         if isinstance(returned, list):
             for row in returned:
-                if isinstance(row, dict) and row.get("name") is not None:
-                    returned_by_name.setdefault(str(row.get("name")), row)
-        all_cats = None
+                if not isinstance(row, dict) or row.get("name") is None:
+                    continue
+                name = str(row.get("name"))
+                rid = row.get("id")
+                if rid is not None:
+                    sid = str(rid)
+                    returned_id_counts[sid] = returned_id_counts.get(sid, 0) + 1
+                if name in returned_by_name:
+                    ambiguous_returned_names.add(name)
+                else:
+                    returned_by_name[name] = row
+
+        all_after = None
         created = []
         missing = []
         for name in names:
-            match = None
-            ret = returned_by_name.get(name)
+            ret = None if name in ambiguous_returned_names                 else returned_by_name.get(name)
+            candidates = []
             if ret is not None and ret.get("id") is not None:
-                by_id = self._find_category(ret["id"])
-                if _matches(by_id, name):
-                    match = by_id
-                elif _matches(ret, name):
-                    # 账本专属分类在 /category/listv2 不可见，响应行可作为
-                    # 服务端落库回执；仍须逐字段与提交一致。
-                    match = ret
-            if match is None:
-                if all_cats is None:
-                    all_cats = self._all_categories()
-                for cat in all_cats:
-                    if _matches(cat, name):
-                        match = cat
-                        break
-            if match is None:
-                missing.append({
-                    "name": name,
-                    "returned_id": str(ret.get("id")) if isinstance(ret, dict)
-                    and ret.get("id") is not None else None,
-                    "reason": "回拉/回执中未找到字段完全一致的分类",
-                })
+                rid = str(ret.get("id"))
+                if rid not in before_ids and returned_id_counts.get(rid) == 1                         and _matches(ret, name):
+                    candidates.append(ret)
+            if not candidates:
+                if all_after is None:
+                    all_after = self._all_categories()
+                fresh = {
+                    str(cat.get("id")): cat for cat in all_after
+                    if cat.get("id") is not None
+                    and str(cat.get("id")) not in before_ids
+                    and _matches(cat, name)
+                }
+                candidates = list(fresh.values())
+            if len(candidates) == 1:
+                row = dict(candidates[0])
+                row["verified"] = True
+                created.append(row)
                 continue
-            row = dict(match)
-            row["verified"] = True
-            created.append(row)
+            if name in ambiguous_returned_names:
+                reason = "响应含多个同名分类，无法确认唯一新建 ID"
+            elif len(candidates) > 1:
+                reason = "提交后出现多个字段一致的候选 ID，无法确认唯一新建项"
+            else:
+                reason = "提交前快照之外未找到唯一的新分类"
+            missing.append({
+                "name": name,
+                "returned_id": (str(ret.get("id")) if isinstance(ret, dict)
+                                and ret.get("id") is not None else None),
+                "reason": reason,
+            })
         return {
             "created": created,
             "missing": missing,
