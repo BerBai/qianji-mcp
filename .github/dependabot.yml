@@ -22,3 +22,9 @@ updates:
     labels: ["dependencies"]
     commit-message:
       prefix: "deps"
+    ignore:
+      # The project supports Python 3.9. These releases require Python >=3.10.
+      - dependency-name: "build"
+        versions: [">=1.5.0"]
+      - dependency-name: "twine"
+        versions: [">=7.0.0"]
