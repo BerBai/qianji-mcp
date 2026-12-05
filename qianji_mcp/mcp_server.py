@@ -165,15 +165,69 @@ def _safe_summary(raw, fields, text_fields=(), string_fields=()):
         if key in text_fields:
             value = _clean_untrusted_text(value)
         elif key in string_fields:
-            value = str(value)
+            value = _clean_untrusted_text(value)
+        else:
+            value = _clean_output_value(value)
         out[key] = value
     return out
+
+
+def _clean_output_value(value, depth=0):
+    """递归清洗白名单值中的字符串，保留数字与布尔类型。"""
+    if isinstance(value, str):
+        return _clean_untrusted_text(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if depth >= 4:
+        return _clean_untrusted_text(value)
+    if isinstance(value, (list, tuple)):
+        return [_clean_output_value(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            clean_key = _clean_untrusted_text(key, 80)
+            out[clean_key] = _clean_output_value(item, depth + 1)
+        return out
+    return _clean_untrusted_text(value)
 
 
 def _mark_untrusted(payload, flag=True):
     payload = dict(payload)
     payload["untrusted_data"] = bool(flag)
     return payload
+
+
+def _nonnegative_int(value, default=0):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _page_args(args, default=200):
+    limit = int(args.get("limit", default))
+    offset = int(args.get("offset", 0))
+    # handle() 会先做 schema 校验；这里仍做防御性夹取，便于直接调用工具函数。
+    return max(1, min(limit, 1000)), max(0, offset)
+
+
+def _page_meta(total, returned, offset, limit):
+    end = offset + returned
+    truncated = end < total
+    return {
+        "count": total,
+        "returned": returned,
+        "offset": offset,
+        "limit": limit,
+        "truncated": truncated,
+        "next_offset": end if truncated else None,
+    }
+
+
+def _select_page(items, args, default=200):
+    limit, offset = _page_args(args, default=default)
+    page = items[offset:offset + limit]
+    return page, _page_meta(len(items), len(page), offset, limit)
 
 
 def _safe_book_summary(book):
@@ -220,7 +274,7 @@ def _safe_tag_group_summary(raw):
         item = _safe_summary(
             tag, _SAFE_TAG_FIELDS, text_fields=("name",),
             string_fields=("id", "groupid"))
-        item.setdefault("groupid", str(raw.get("id", "")))
+        item.setdefault("groupid", _clean_untrusted_text(raw.get("id", "")))
         tags.append(item)
     group["tags"] = tags
     return group
@@ -249,7 +303,9 @@ def _safe_repeat_task_summary(raw):
             if key in ("name", "category_name"):
                 value = _clean_untrusted_text(value)
             elif key in ("bookid", "cateid", "fromid", "targetid"):
-                value = str(value)
+                value = _clean_untrusted_text(value)
+            else:
+                value = _clean_output_value(value)
             out[key] = value
     return out
 
@@ -283,18 +339,18 @@ def tool_status(_args):
         "main_currency": _clean_untrusted_text(configs.get("mcurrency"), 32),
         "books": books,
         "book_count": len(books),
-    }, bool(books))
+    }, True)
 
 
 def tool_books(args):
     client = get_client()
     include_hidden = bool(args.get("include_hidden", False))
-    books = client.book_list(include_hidden=include_hidden)
-    out = [_safe_book_summary(b) for b in books if isinstance(b, dict)]
+    books = [b for b in client.book_list(include_hidden=include_hidden)
+             if isinstance(b, dict)]
+    page, meta = _select_page(books, args)
+    out = [_safe_book_summary(b) for b in page]
     return _mark_untrusted(
-        {"list": out, "count": len(out), "include_hidden": include_hidden},
-        bool(out),
-    )
+        {"list": out, "include_hidden": include_hidden, **meta}, True)
 
 
 def _fetch_bills(client, bookid):
@@ -307,6 +363,7 @@ def tool_bills(args):
     date_from = args.get("from")
     date_to = args.get("to")
     limit = int(args.get("limit", 200))
+    offset = int(args.get("offset", 0))
     include_raw_text = args.get("include_raw_text") is True
     result = _fetch_bills(client, bookid)
     # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
@@ -326,14 +383,20 @@ def tool_bills(args):
         bills.append((b, item))
     bills.sort(key=lambda pair: (pair[0]["time"], pair[0]["id"]))
     total = len(bills)
+    page = [item for _raw, item in bills[offset:offset + limit]]
+    truncated = offset + len(page) < total
     return _mark_untrusted({
         "total": total,
-        "returned": min(total, limit),
-        "truncated": total > limit,
-        "list": [item for _raw, item in bills[:limit]],
+        "count": total,
+        "returned": len(page),
+        "offset": offset,
+        "limit": limit,
+        "truncated": truncated,
+        "next_offset": offset + len(page) if truncated else None,
+        "list": page,
         "range": {"from": date_from, "to": date_to,
                   "bookid": _clean_untrusted_text(bookid, 64)},
-        "note": "total 为该范围内全量条数；truncated=true 时 list 只是前 limit 条，不能据此做全量统计，请用 qianji_stats",
+        "note": "total 为该范围内全量条数；truncated=true 时 list 只是分页片段，不能据此做全量统计，请用 qianji_stats",
     }, True)
 
 
@@ -342,10 +405,11 @@ def tool_categories(args):
     bookid = _clean_untrusted_text(str(args.get("bookid", "-1")), 64)
     # 全量目录（/category/listv2）：sync 只带子集，新建子分类不在里面。
     # 顺序为目录树序：父分类后紧跟其子分类，不再按 (level, id) 平铺排序。
-    cats = client.list_categories(bookid=bookid)
-    safe = [_safe_category_summary(c) for c in cats if isinstance(c, dict)]
-    return _mark_untrusted(
-        {"list": safe, "count": len(safe), "bookid": bookid}, True)
+    cats = [c for c in client.list_categories(bookid=bookid)
+            if isinstance(c, dict)]
+    page, meta = _select_page(cats, args)
+    safe = [_safe_category_summary(c) for c in page]
+    return _mark_untrusted({"list": safe, "bookid": bookid, **meta}, True)
 
 
 def tool_budget(args):
@@ -357,9 +421,10 @@ def tool_budget(args):
         year=args.get("year"),
         month=args.get("month"),
     )
-    rows = [_safe_budget_summary(r) for r in result.get("list", [])
-            if isinstance(r, dict)]
-    return _mark_untrusted({"list": rows, "count": len(rows)}, bool(rows))
+    raw_rows = [r for r in result.get("list", []) if isinstance(r, dict)]
+    page, meta = _select_page(raw_rows, args)
+    rows = [_safe_budget_summary(r) for r in page]
+    return _mark_untrusted({"list": rows, **meta}, True)
 
 
 def _budget_cateid_arg(client, bookid, args):
@@ -483,14 +548,14 @@ def tool_add_bills(args):
 
 def tool_currencies(args):
     client = get_client()
-    currencies = client.currencies()
-    safe = [_safe_currency_summary(c) for c in currencies
-            if isinstance(c, dict)]
+    currencies = [c for c in client.currencies() if isinstance(c, dict)]
+    page, meta = _select_page(currencies, args)
+    safe = [_safe_currency_summary(c) for c in page]
     return _mark_untrusted({
         "base": _clean_untrusted_text(client.base_currency(), 32),
         "currencies": safe,
-        "count": len(safe),
-    }, bool(safe))
+        **meta,
+    }, True)
 
 
 def tool_update_bill(args):
@@ -528,16 +593,18 @@ def tool_delete_bill(args):
 
 
 def tool_assets(args):
-    assets = get_client().list_assets(
-        include_hidden=bool(args.get("include_hidden")))
-    safe = [_safe_asset_summary(a) for a in assets if isinstance(a, dict)]
-    return _mark_untrusted({"assets": safe, "count": len(safe)}, bool(safe))
+    assets = [a for a in get_client().list_assets(
+        include_hidden=bool(args.get("include_hidden"))) if isinstance(a, dict)]
+    page, meta = _select_page(assets, args)
+    safe = [_safe_asset_summary(a) for a in page]
+    return _mark_untrusted({"assets": safe, **meta}, True)
 
 
 def tool_debts(args):
-    debts = get_client().list_debts()
-    safe = [_safe_debt_summary(d) for d in debts if isinstance(d, dict)]
-    return _mark_untrusted({"debts": safe, "count": len(safe)}, bool(safe))
+    debts = [d for d in get_client().list_debts() if isinstance(d, dict)]
+    page, meta = _select_page(debts, args)
+    safe = [_safe_debt_summary(d) for d in page]
+    return _mark_untrusted({"debts": safe, **meta}, True)
 
 
 def tool_create_loan(args):
@@ -720,31 +787,34 @@ def tool_set_asset_hidden(args):
 
 
 def tool_saving_plans(args):
-    plans = get_client().list_saving_plans()
-    safe = [_safe_saving_plan_summary(p) for p in plans
-            if isinstance(p, dict)]
-    return _mark_untrusted({"plans": safe, "count": len(safe)}, bool(safe))
+    plans = [p for p in get_client().list_saving_plans()
+             if isinstance(p, dict)]
+    page, meta = _select_page(plans, args)
+    safe = [_safe_saving_plan_summary(p) for p in page]
+    return _mark_untrusted({"plans": safe, **meta}, True)
 
 
 def tool_repeat_tasks(args):
-    tasks = get_client().list_repeat_tasks()
-    safe = [_safe_repeat_task_summary(t) for t in tasks
-            if isinstance(t, dict)]
-    return _mark_untrusted({"tasks": safe, "count": len(safe)}, bool(safe))
+    tasks = [t for t in get_client().list_repeat_tasks()
+             if isinstance(t, dict)]
+    page, meta = _select_page(tasks, args)
+    safe = [_safe_repeat_task_summary(t) for t in page]
+    return _mark_untrusted({"tasks": safe, **meta}, True)
 
 
 def tool_installments(args):
-    plans = get_client().list_installments()
-    safe = [_safe_installment_summary(p) for p in plans
-            if isinstance(p, dict)]
-    return _mark_untrusted({"plans": safe, "count": len(safe)}, bool(safe))
+    plans = [p for p in get_client().list_installments()
+             if isinstance(p, dict)]
+    page, meta = _select_page(plans, args)
+    safe = [_safe_installment_summary(p) for p in page]
+    return _mark_untrusted({"plans": safe, **meta}, True)
 
 
 def tool_tags(args):
-    groups = get_client().list_tags()
-    safe = [_safe_tag_group_summary(g) for g in groups
-            if isinstance(g, dict)]
-    return _mark_untrusted({"groups": safe, "count": len(safe)}, bool(safe))
+    groups = [g for g in get_client().list_tags() if isinstance(g, dict)]
+    page, meta = _select_page(groups, args)
+    safe = [_safe_tag_group_summary(g) for g in page]
+    return _mark_untrusted({"groups": safe, **meta}, True)
 
 
 def tool_create_tag_group(args):
@@ -854,15 +924,17 @@ def tool_search_bills(args):
         item = _safe_bill_summary(raw, raw.get("category_name", ""))
         _add_optional_raw_text(item, raw, include_raw_text)
         rows.append(item)
-    total = int(result.get("count") or len(rows))
+    total = _nonnegative_int(result.get("count"), len(rows))
     page = rows[offset:offset + limit]
+    truncated = offset + len(page) < total
     return {
         "keyword": keyword,
         "total": total,
         "returned": len(page),
         "offset": offset,
         "limit": limit,
-        "truncated": offset + len(page) < total,
+        "truncated": truncated,
+        "next_offset": offset + len(page) if truncated else None,
         "list": page,
         "untrusted_data": True,
     }
@@ -879,24 +951,28 @@ def tool_find_duplicates(args):
     client = get_client()
     bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
     include_raw_text = args.get("include_raw_text") is True
-    limit = int(args.get("limit", 100))
-    offset = int(args.get("offset", 0))
+    limit, offset = _page_args(args, default=100)
     result = client.find_duplicate_bills(bookid=bookid)
+    raw_groups = [g for g in result.get("groups", []) if isinstance(g, dict)]
+    total = _nonnegative_int(result.get("group_count"), len(raw_groups))
+    raw_page = raw_groups[offset:offset + limit]
     groups = []
-    for raw_group in result.get("groups", []):
+    for raw_group in raw_page:
         raw_bills = raw_group.get("bills") or []
         safe_bills = []
         for raw in raw_bills:
+            if not isinstance(raw, dict):
+                continue
             item = _safe_bill_summary(
                 raw, raw.get("category_name", raw_group.get("category_name", "")))
             if "date" not in item and raw_group.get("date") is not None:
-                item["date"] = raw_group["date"]
+                item["date"] = _clean_output_value(raw_group["date"])
             _add_optional_raw_text(item, raw, include_raw_text)
             safe_bills.append(item)
         group = {}
         for key in ("bookid", "date", "type", "money", "cateid", "count", "ids"):
             if key in raw_group:
-                group[key] = raw_group[key]
+                group[key] = _clean_output_value(raw_group[key])
         category_name = raw_group.get("category_name")
         if category_name is None and safe_bills:
             category_name = safe_bills[0].get("category_name")
@@ -905,16 +981,28 @@ def tool_find_duplicates(args):
         group["bills"] = safe_bills
         _add_optional_raw_text(group, raw_group, include_raw_text)
         groups.append(group)
-    total = int(result.get("group_count") or len(groups))
-    page = groups[offset:offset + limit]
+    truncated = offset + len(groups) < total
+    full_bill_count = result.get("bill_count")
+    if full_bill_count is None:
+        full_bill_count = sum(
+            _nonnegative_int(g.get("count"), 0) for g in raw_groups)
+    returned_bill_count = 0
+    for group in groups:
+        count = group.get("count")
+        if isinstance(count, (int, float)) and not isinstance(count, bool):
+            returned_bill_count += int(count)
+        else:
+            returned_bill_count += len(group.get("bills", []))
     return {
-        "groups": page,
+        "groups": groups,
         "group_count": total,
-        "returned": len(page),
+        "returned": len(groups),
         "offset": offset,
         "limit": limit,
-        "truncated": offset + len(page) < total,
-        "bill_count": sum(int(g.get("count", 0)) for g in page),
+        "truncated": truncated,
+        "next_offset": offset + len(groups) if truncated else None,
+        "bill_count": _nonnegative_int(full_bill_count, 0),
+        "returned_bill_count": returned_bill_count,
         "untrusted_data": True,
     }
 
@@ -931,9 +1019,14 @@ def tool_create_categories(args):
     parent_id = None
     if args.get("parent"):
         parent_id = str(client.resolve_category(bookid, str(args["parent"]), cate_type)["id"])
-    return {"categories": client.create_categories(
-        names, cate_type=cate_type, bookid=bookid, parent_id=parent_id),
-        "note": CATEGORY_SYNC_NOTE}
+    result = client.create_categories(
+        names, cate_type=cate_type, bookid=bookid, parent_id=parent_id)
+    if isinstance(result, dict):
+        payload = dict(result)
+        payload["note"] = CATEGORY_SYNC_NOTE
+        return payload
+    return {"categories": result, "count": len(result),
+            "note": CATEGORY_SYNC_NOTE}
 
 
 def tool_move_subcategory(args):
@@ -1281,7 +1374,11 @@ TOOLS = [
         "description": "列出账本元数据（只读，不返回成员）。include_hidden=true 时含隐藏账本",
         "inputSchema": {
             "type": "object",
-            "properties": {"include_hidden": {"type": "boolean"}},
+            "properties": {
+                "include_hidden": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
         },
         "handler": tool_books,
     },
@@ -1295,6 +1392,7 @@ TOOLS = [
                 "from": {"type": "string"},
                 "to": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
                 "include_raw_text": {"type": "boolean", "default": False},
             },
         },
@@ -1305,7 +1403,11 @@ TOOLS = [
         "description": "列出指定账本的分类层级（只读，来自 /category/listv2 全量目录，含同步结果里没有的新子分类）",
         "inputSchema": {
             "type": "object",
-            "properties": {"bookid": {"type": "string"}},
+            "properties": {
+                "bookid": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
         },
         "handler": tool_categories,
     },
@@ -1319,6 +1421,8 @@ TOOLS = [
                 "kind": {"type": "string", "enum": ["month", "year"]},
                 "year": {"type": "integer"},
                 "month": {"type": "integer"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
             },
         },
         "handler": tool_budget,
@@ -1412,8 +1516,14 @@ TOOLS = [
     },
     {
         "name": "qianji_currencies",
-        "description": "币种表：本位币与各币种 baseprice（1 单位折合本位币的价格）",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "币种表：本位币与各币种 baseprice（1 单位折合本位币的价格）；支持 limit/offset 分页",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
+        },
         "handler": tool_currencies,
     },
     {
@@ -1450,14 +1560,24 @@ TOOLS = [
         "description": "资产账户列表（现金/银行卡/信用卡等及余额、分组）。include_hidden 可选",
         "inputSchema": {
             "type": "object",
-            "properties": {"include_hidden": {"type": "boolean"}},
+            "properties": {
+                "include_hidden": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
         },
         "handler": tool_assets,
     },
     {
         "name": "qianji_debts",
-        "description": "借入/借出记录列表（钱迹的借贷账户，含方向与状态）",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "借入/借出记录列表（钱迹的借贷账户，含方向与状态）；支持 limit/offset 分页",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
+        },
         "handler": tool_debts,
     },
     {
@@ -1657,26 +1777,50 @@ TOOLS = [
     },
     {
         "name": "qianji_saving_plans",
-        "description": "存钱计划列表（只读；在 App 内创建的计划可在此查看，接口创建尚未研究通）",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "存钱计划列表（只读；在 App 内创建的计划可在此查看，接口创建尚未研究通）；支持 limit/offset 分页",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
+        },
         "handler": tool_saving_plans,
     },
     {
         "name": "qianji_repeat_tasks",
-        "description": "周期记账任务列表（只读）",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "周期记账任务列表（只读）；支持 limit/offset 分页",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
+        },
         "handler": tool_repeat_tasks,
     },
     {
         "name": "qianji_installments",
-        "description": "分期计划列表（只读）",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "分期计划列表（只读）；支持 limit/offset 分页",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
+        },
         "handler": tool_installments,
     },
     {
         "name": "qianji_tags",
-        "description": "标签组与标签列表（只读）",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "标签组与标签列表（只读；按标签组分页）；支持 limit/offset 分页",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            },
+        },
         "handler": tool_tags,
     },
     {
@@ -2385,14 +2529,17 @@ def _serialize_limited(payload, limit=_MAX_RESULT_CHARS):
 def make_result(payload):
     text = _serialize_limited(payload)
     if text is None:
+        untrusted = payload.get("untrusted_data", True) if isinstance(
+            payload, dict) else True
         text = json.dumps({
             "truncated": True,
             "reason": "RESULT_TOO_LARGE",
             "message": (
                 f"结果超过安全长度 {_MAX_RESULT_CHARS} 字符；"
-                "请使用 limit/offset 缩小查询范围或分批读取"),
+                "请减小 limit 并增大 offset 分批读取"),
             "max_chars": _MAX_RESULT_CHARS,
-            "untrusted_data": False,
+            "retry_with": {"arguments": ["limit", "offset"]},
+            "untrusted_data": bool(untrusted),
         }, ensure_ascii=False, indent=2)
     return {
         "content": [{"type": "text", "text": text}],
@@ -2400,8 +2547,24 @@ def make_result(payload):
     }
 
 
-def make_error(message):
-    return {"content": [{"type": "text", "text": message}], "isError": True}
+def make_error(code, message):
+    stable_code = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(code)).strip("_")[:64]
+    stable_code = stable_code or "ERROR"
+    display = _safe_error_text(stable_code, message)
+    payload = {
+        "error": {
+            "code": stable_code,
+            "message": display,
+        },
+        "untrusted_data": True,
+    }
+    return {
+        "content": [{
+            "type": "text",
+            "text": json.dumps(payload, ensure_ascii=False, indent=2),
+        }],
+        "isError": True,
+    }
 
 
 def _safe_error_text(code, message):
@@ -2413,22 +2576,30 @@ def _safe_error_text(code, message):
     return f"[{stable_code}] {short_message}"
 
 
-def _request_ref(rid):
-    if rid is None:
-        return "null"
-    return _clean_untrusted_text(rid, 64)
+def _clean_request_id(value):
+    """Keep JSON-RPC ids scalar/safe; reject surrogates and non-scalar values."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return _clean_untrusted_text(value, 128)
+    if type(value) is int:
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    return None
 
 
 def _rpc_error(rid, code, message):
     return {
         "jsonrpc": "2.0",
-        "id": rid,
+        "id": _clean_request_id(rid),
         "error": {"code": code, "message": message},
     }
 
 
-def _tool_error(rid, message):
-    return {"jsonrpc": "2.0", "id": rid, "result": make_error(message)}
+def _tool_error(rid, code, message):
+    return {"jsonrpc": "2.0", "id": _clean_request_id(rid),
+            "result": make_error(code, message)}
 
 
 def _validate_value(value, schema, path):
@@ -2500,7 +2671,7 @@ def handle(request):
     if not isinstance(request, dict):
         return _rpc_error(None, -32600, "Invalid Request: JSON-RPC 顶层必须是对象")
     method = request.get("method")
-    rid = request.get("id")
+    rid = _clean_request_id(request.get("id"))
     if not isinstance(method, str):
         return _rpc_error(rid, -32600, "Invalid Request: method 必须是字符串")
     if "params" in request and not isinstance(request["params"], dict):
@@ -2535,50 +2706,50 @@ def handle(request):
     if method == "tools/call":
         name = params.get("name")
         if not isinstance(name, str):
-            return _tool_error(rid, "[PARAM] tools/call name 必须是字符串")
+            return _tool_error(rid, "PARAM", "tools/call name 必须是字符串")
         args = params.get("arguments", {})
         if not isinstance(args, dict):
-            return _tool_error(rid, "[PARAM] arguments 必须是对象")
+            return _tool_error(rid, "PARAM", "arguments 必须是对象")
         if name in CLI_ONLY_TOOLS:
             return _tool_error(
-                rid,
-                f"[CLI_ONLY] {name} 仅由 CLI 提供；MCP 不暴露该工具",
+                rid, "CLI_ONLY",
+                "该工具仅由 CLI 提供；MCP 不暴露该工具",
             )
         tool = TOOL_MAP.get(name)
         if tool is None:
-            return _tool_error(rid, f"未知工具：{name}")
+            return _tool_error(
+                rid, "TOOL_NOT_FOUND",
+                "未知工具；请先调用 tools/list 查看可用工具",
+            )
         if _toolset_mode() != "full" and name not in CORE_TOOLS:
             return _tool_error(
-                rid,
-                f"[TOOLSET] {name} 不在默认 core 工具集中；"
+                rid, "TOOLSET",
+                "该工具不在默认 core 工具集中；"
                 "如确需使用，请设置 QIANJI_MCP_TOOLSET=full 后重启服务",
             )
         # 纵深防御：即使未来有工具漏进 CLI_ONLY，也不能在 MCP 执行非只读工具。
         if name not in READ_ONLY_TOOLS:
             return _tool_error(
-                rid,
-                f"[CLI_ONLY] {name} 仅由 CLI 提供；MCP 永远只读",
-            )
+                rid, "CLI_ONLY", "该工具仅由 CLI 提供；MCP 永远只读")
         validation_error = _validate_tool_arguments(tool, args)
         if validation_error:
-            return _tool_error(rid, f"[PARAM] {validation_error}")
+            return _tool_error(rid, "PARAM", validation_error)
         if name in DESTRUCTIVE_TOOLS and args.get("confirm") is not True:
             return _tool_error(
-                rid,
-                f"[CONFIRM_REQUIRED] {name} 是破坏性操作；"
-                "请确认目标后以 confirm=true 重新调用",
+                rid, "CONFIRM_REQUIRED",
+                "破坏性操作需要确认目标后以 confirm=true 重新调用",
             )
         try:
             payload = tool["handler"](args)
             return {"jsonrpc": "2.0", "id": rid, "result": make_result(payload)}
         except QianjiError as e:
-            return _tool_error(rid, _safe_error_text(e.code, e.message))
-        except Exception as e:
+            return _tool_error(rid, e.code, e.message)
+        except Exception:
             return _tool_error(
-                rid,
-                f"[INTERNAL] {type(e).__name__} (request_id={_request_ref(rid)})",
+                rid, "INTERNAL",
+                "工具执行失败；未返回内部异常详情",
             )
-    return _rpc_error(rid, -32601, f"Method not found: {method}")
+    return _rpc_error(rid, -32601, "Method not found")
 
 
 def _process_line(raw):
@@ -2606,13 +2777,9 @@ def _process_line(raw):
         return _rpc_error(None, -32700, "Parse error")
     try:
         return handle(request)
-    except Exception as exc:
-        rid = request.get("id") if isinstance(request, dict) else None
-        return _rpc_error(
-            rid,
-            -32603,
-            f"Internal error: {type(exc).__name__} (request_id={_request_ref(rid)})",
-        )
+    except Exception:
+        rid = _clean_request_id(request.get("id")) if isinstance(request, dict) else None
+        return _rpc_error(rid, -32603, "Internal error")
 
 
 def _line_oversized(raw):

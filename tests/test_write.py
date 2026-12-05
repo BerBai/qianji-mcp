@@ -128,6 +128,23 @@ class FakeServer:
         self.cards = []
         self.user_name = "测试用户"
         self.import_packs = []
+        self.import_pack_count = 2
+        self.import_pack_billlist = []
+        self.confirm_import_count = 2
+        self.submitfile_poll_distractor = False
+        self.submitfile_extra_matching_packs = 0
+        self.import_packs_bad = False
+        self.import_delete_keep_pack = False
+        self.import_delete_keep_bills = False
+        self.saving_deposit_omit_transactions = False
+        self.saving_cancel_noop = False
+        self.saving_plan_drop_rule_field = None
+        self.installment_bills_override = None
+        self.repeat_toggle_noop = False
+        self.asset_update_ignore = set()
+        self.tag_update_ignore = set()
+        self.tag_archive_noop = False
+        self.category_submitmultiple_skip = set()
         self.tagon = "0"
         # 账号档位：缺省按会员账号造数（viptype 为会员类型、vipend 远期），
         # 既有功能测试在会员口径下跑；权限边界测试自行改成普通用户。
@@ -205,7 +222,10 @@ class FakeServer:
             aid = str(obj.get("id") or "")
             if aid and aid in self.assets:
                 stored = self.assets[aid]
-                stored.update({k: v for k, v in obj.items() if k != "id"})
+                updates = {k: v for k, v in obj.items() if k != "id"}
+                for key in self.asset_update_ignore:
+                    updates.pop(key, None)
+                stored.update(updates)
             else:
                 aid = str(1790000000000 + len(self.assets) + 1)
                 stored = dict(obj)
@@ -278,6 +298,8 @@ class FakeServer:
                 return json.dumps({"ec": 9002, "em": "请求错误"})
             stored_rule = {k: (v if k in ("mode", "frequency") else str(v))
                            for k, v in rule.items()}
+            if self.saving_plan_drop_rule_field:
+                stored_rule.pop(self.saving_plan_drop_rule_field, None)
             planid = f"2612046b1250dc9502656{len(self.saving_plans):02d}"
             plan = {"planid": planid, "userid": "u-test",
                     "name": form["name"][0],
@@ -295,7 +317,8 @@ class FakeServer:
                                      "amount": form["amount"][0]}
             for p in self.saving_plans:
                 if str(p.get("planid") or p.get("id")) == form["did"][0] \
-                        and isinstance(p.get("transactions"), list):
+                        and isinstance(p.get("transactions"), list) \
+                        and not self.saving_deposit_omit_transactions:
                     p["transactions"].append({
                         "transid": dep_id, "planid": form["did"][0],
                         "amount": form["amount"][0],
@@ -305,6 +328,15 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {"id": dep_id}})
         if path == "/saving/canceldeposit":
             self.deposits.pop(form["did"][0], None)
+            if not self.saving_cancel_noop:
+                did = form["did"][0]
+                for p in self.saving_plans:
+                    trans = p.get("transactions")
+                    if isinstance(trans, list):
+                        p["transactions"] = [
+                            t for t in trans
+                            if not (isinstance(t, dict) and str(
+                                t.get("transid") or t.get("id")) == did)]
             return json.dumps({"ec": 200, "data": {}})
         if path == "/saving/delete":
             did = form["did"][0]
@@ -321,9 +353,10 @@ class FakeServer:
                                          or self.list_ignores_page) else []
             return json.dumps({"ec": 200, "data": {"list": rows}})
         if path == "/repeat_task/toggle":
-            for t in self.repeat_tasks:
-                if str(t["id"]) == form["did"][0]:
-                    t["status"] = "0" if str(t.get("status")) == "1" else "1"
+            if not self.repeat_toggle_noop:
+                for t in self.repeat_tasks:
+                    if str(t["id"]) == form["did"][0]:
+                        t["status"] = "0" if str(t.get("status")) == "1" else "1"
             return json.dumps({"ec": 200, "data": {}})
         if path == "/repeat_task/delete":
             self.repeat_tasks = [t for t in self.repeat_tasks
@@ -436,8 +469,10 @@ class FakeServer:
             # install.money 恒为 0、不回带提交金额（totalmoney 正常
             # 回带）；list 行是另一通道，保留提交值不混。
             receipt = dict(install, money="0")
+            bills = [bill] if self.installment_bills_override is None \
+                else self.installment_bills_override
             return json.dumps({"ec": 200, "data": {
-                "install": receipt, "bills": [bill]}})
+                "install": receipt, "bills": bills}})
         if path == "/budget/list":
             key = (form["bookid"][0], form["flts"][0])
             return json.dumps({"ec": 200, "data": {
@@ -469,6 +504,8 @@ class FakeServer:
             made = []
             for item in items:
                 name = item["name"] if isinstance(item, dict) else item
+                if name in self.category_submitmultiple_skip:
+                    continue
                 cat = {
                     "id": str(177000000 + len(self.categories) + 1),
                     "name": name, "type": form.get("t", ["0"])[0],
@@ -593,8 +630,20 @@ class FakeServer:
                 # 实测（2026-12-04）：已确认落账的文件按内容判重，回
                 # ec=8888 + 文案，而不是客户端协议常量里的 8001
                 return json.dumps({"ec": 8888, "em": "此文件已经导入过，请勿重复导入"})
-            pack = {"id": "p1", "count": 2, "billlist": []}
+            pack = {"id": "p1", "count": self.import_pack_count,
+                    "billlist": list(self.import_pack_billlist),
+                    "v": form["v"][0],
+                    "pt": form["pt"][0], "bookid": form["bookid"][0],
+                    "assetid": form["assetid"][0],
+                    "filename": form["filename"][0]}
+            if self.submitfile_poll_distractor:
+                self.import_packs.append(dict(
+                    pack, id="p0", v="importfile/other.csv",
+                    filename="other.csv"))
             self.import_packs.append(pack)
+            for index in range(self.submitfile_extra_matching_packs):
+                self.import_packs.append(
+                    dict(pack, id=f"p-extra-{index + 1}"))
             if getattr(self, "submitfile_silent", False):
                 # 模拟实测到的异步生成：响应不带包，包稍后出现在列表里
                 return json.dumps({"ec": 200, "data": {}})
@@ -604,7 +653,7 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": dict(pack)})
         if path == "/import/confirmresult":
             if form["v"][0] == "1":
-                for i in (1, 2):
+                for i in range(self.confirm_import_count):
                     bid = f"179000000000000000{i}"
                     self.store[bid] = dict(
                         PLAIN_BILL, id=bid, money="1.00", remark=f"导入账单{i}",
@@ -612,7 +661,16 @@ class FakeServer:
                         extra={"flag": 0, "tags": [], "transfee": 0})
             return json.dumps({"ec": 200, "data": {}})
         if path == "/import/deletepack":
-            self.import_packs = [p for p in self.import_packs if p["id"] != form["did"][0]]
+            did = form["did"][0]
+            if not self.import_delete_keep_pack:
+                self.import_packs = [
+                    p for p in self.import_packs if p["id"] != did]
+            if not self.import_delete_keep_bills:
+                self.store = {
+                    bid: bill for bid, bill in self.store.items()
+                    if str(bill.get("packid")) != did}
+            if self.import_packs_bad:
+                self.import_packs_bad_after_delete = True
             return json.dumps({"ec": 200, "data": {}})
         if path == "/asset/statend":
             asset = self.assets[form["did"][0]]
@@ -633,6 +691,8 @@ class FakeServer:
                 {"id": "102", "name": "微信账单", "icon": "", "guide": ""},
                 {"id": "1", "name": "钱迹", "icon": "", "guide": ""}]}})
         if path == "/import/packs":
+            if getattr(self, "import_packs_bad_after_delete", False):
+                return json.dumps({"ec": 200, "data": {"list": "bad"}})
             return json.dumps({"ec": 200, "data": {"list": [dict(p) for p in self.import_packs]}})
         if path == "/import/packbills":
             return json.dumps({"ec": 200, "data": {"list": []}})
@@ -704,7 +764,11 @@ class FakeServer:
                 for g in self.tag_groups:
                     for t in g["tags"]:
                         if t["id"] == did:
-                            t.update({"name": spec["name"], "color": spec["color"]})
+                            updates = {"name": spec["name"],
+                                       "color": spec["color"]}
+                            for key in self.tag_update_ignore:
+                                updates.pop(key, None)
+                            t.update(updates)
                             return json.dumps({"ec": 200, "data": dict(t)})
                 raise AssertionError("tag not found")
             group = next(g for g in self.tag_groups if g["id"] == str(spec["groupid"]))
@@ -724,10 +788,11 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {}})
         if path == "/tag/archivetag":
             did = form["did"][0]
-            for g in self.tag_groups:
-                for t in g["tags"]:
-                    if t["id"] == did:
-                        t["status"] = "1" if t.get("status") == "2" else "2"
+            if not self.tag_archive_noop:
+                for g in self.tag_groups:
+                    for t in g["tags"]:
+                        if t["id"] == did:
+                            t["status"] = "1" if t.get("status") == "2" else "2"
             return json.dumps({"ec": 200, "data": {}})
         if path == "/category/listv2":
             # 2026-12-04 会员账号实测：listv2 恒只回全局（bookid=-1）分类，
@@ -1200,7 +1265,10 @@ class LocalToolsTest(unittest.TestCase):
 class CategoryAdvancedTest(unittest.TestCase):
     def test_create_categories_batch(self):
         client, server = server_client([])
-        made = client.create_categories(["批量甲", "批量乙"], cate_type=0)
+        out = client.create_categories(["批量甲", "批量乙"], cate_type=0)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["missing"], [])
+        made = out["created"]
         self.assertEqual(len(made), 2)
         self.assertTrue(all(m["verified"] for m in made))
         # v 必须是 JSON 对象数组 [{"name": ...}]（真实账号实测确证的契约，
@@ -1275,7 +1343,8 @@ class AssetBookAdvancedTest(unittest.TestCase):
 class PlanOpsTest(unittest.TestCase):
     def test_saving_deposit_cancel_delete(self):
         client, server = server_client([])
-        server.saving_plans = [{"id": "sp1", "name": "计划一"}]
+        server.saving_plans = [{"id": "sp1", "name": "计划一",
+                                "transactions": []}]
         out = client.saving_deposit("sp1", "10.00")
         self.assertTrue(out["verified"])
         dep_id = next(iter(server.deposits))
@@ -2514,7 +2583,8 @@ class EntitlementGateTest(unittest.TestCase):
 
     def test_member_gated_op_reaches_server(self):
         client, server = server_client([])
-        server.saving_plans = [{"id": "sp1", "name": "计划一"}]
+        server.saving_plans = [{"id": "sp1", "name": "计划一",
+                                "transactions": []}]
         out = client.saving_deposit("sp1", "10.00")
         self.assertTrue(out["verified"])
         self.assertIn("/saving/deposit", server.calls)
@@ -2561,6 +2631,218 @@ class EntitlementGateTest(unittest.TestCase):
         self.assertEqual(table["membership"]["tier"], "free")
         self.assertTrue(any(row["feature"] == "标签总数"
                             for row in table["limits"]))
+
+
+class ClientIntegrityHardeningTest(unittest.TestCase):
+    """数据完整性回归：导入确认/删包/轮询、储蓄/分期、标签/资产/批量分类。"""
+
+    CSV = ("日期,类型,金额,分类,子分类,账户,备注\n"
+           "2026-12-03 10:00:00,支出,1.00,三餐,,现金,完整性回归\n")
+
+    def _import_client(self):
+        client, server = server_client([])
+        client._qiniu_upload = (
+            lambda token, key, data, filename="import.csv": {"key": key})
+        return client, server
+
+    def test_import_confirm_then_sync_failure_is_not_overall_failure(self):
+        client, _server = self._import_client()
+        with mock.patch.object(
+                client, "sync_pull_all",
+                side_effect=QianjiError("SYNC_DOWN", "同步暂不可用")):
+            out = client.import_template_file(self.CSV)
+        self.assertTrue(out["confirmed"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["status"], "confirmed_unverified")
+        self.assertFalse(out["retryable"])
+        self.assertIn("回拉账单失败", out["error"])
+
+    def test_import_platform_display_failure_after_confirm_is_best_effort(self):
+        client, _server = self._import_client()
+        calls = {"n": 0}
+
+        def flaky_platforms():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [{"code": "77", "name": "模板导入",
+                         "icon": "", "guide": ""}]
+            raise QianjiError("PLATFORM_DOWN", "平台表暂不可用")
+
+        with mock.patch.object(
+                client, "_import_platform_rows", side_effect=flaky_platforms):
+            out = client.import_template_file(self.CSV, pt="模板导入")
+        self.assertTrue(out["verified"])
+        self.assertIsNone(out["platform"])
+        self.assertIn("platform_error", out)
+
+    def test_import_partial_count_reports_unverified(self):
+        client, server = self._import_client()
+        server.import_pack_count = 3
+        server.confirm_import_count = 2
+        out = client.import_template_file(self.CSV)
+        self.assertTrue(out["confirmed"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["expected_count"], 3)
+        self.assertEqual(out["actual_count"], 2)
+        self.assertIn("数量", out["error"])
+
+    def test_import_billlist_id_mismatch_reports_unverified(self):
+        client, server = self._import_client()
+        server.import_pack_billlist = ["expected-a", "expected-b"]
+        out = client.import_template_file(self.CSV)
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["expected_count"], 2)
+        self.assertIn("ID", out["error"])
+
+    def test_import_polling_skips_unrelated_new_pack(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        server.submitfile_poll_distractor = True
+        out = client.import_template_file(self.CSV)
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["pack_id"], "p1")
+
+    def test_import_polling_multiple_matching_packs_fails_closed(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        server.submitfile_extra_matching_packs = 1
+        with self.assertRaises(QianjiError) as ctx:
+            client.import_template_file(self.CSV)
+        self.assertEqual(ctx.exception.code, "IMPORT_SUBMIT_AMBIGUOUS")
+        self.assertNotIn("/import/confirmresult", server.calls)
+
+    def test_import_delete_residual_data_is_unverified(self):
+        client, server = self._import_client()
+        client.import_template_file(self.CSV)
+        server.import_delete_keep_pack = True
+        server.import_delete_keep_bills = True
+        out = client.import_delete_pack("p1")
+        self.assertFalse(out["deleted"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["status"], "delete_accepted_unverified")
+        self.assertIn("p1", out["remaining_pack_ids"])
+        self.assertTrue(out["remaining_bill_ids"])
+
+    def test_import_delete_post_structure_error_is_unverified(self):
+        client, server = self._import_client()
+        client.import_template_file(self.CSV)
+        server.import_packs_bad = True
+        out = client.import_delete_pack("p1")
+        self.assertFalse(out["deleted"])
+        self.assertFalse(out["verified"])
+        self.assertIn("结构异常", out["error"])
+
+    def test_import_delete_precheck_structure_error_blocks_delete(self):
+        client, server = self._import_client()
+        client.import_template_file(self.CSV)
+        server.import_packs_bad_after_delete = True
+        before = list(server.calls)
+        with self.assertRaises(QianjiError) as ctx:
+            client.import_delete_pack("p1")
+        self.assertEqual(ctx.exception.code, "IMPORT_PACKS_FORMAT")
+        self.assertNotIn("/import/deletepack", server.calls[len(before):])
+
+    def test_saving_deposit_missing_transactions_is_unverified(self):
+        client, server = server_client([])
+        server.saving_plans = [{"id": "sp1", "transactions": []}]
+        server.saving_deposit_omit_transactions = True
+        out = client.saving_deposit("sp1", "10.00")
+        self.assertFalse(out["verified"])
+        self.assertIn("transactions", out["error"])
+
+    def test_saving_cancel_deposit_pulls_back_and_detects_residue(self):
+        client, server = server_client([])
+        server.saving_plans = [{"id": "sp1", "transactions": [{
+            "transid": "dep1", "amount": "10.00"}]}]
+        server.saving_cancel_noop = True
+        out = client.saving_cancel_deposit("dep1")
+        self.assertFalse(out["verified"])
+        self.assertIn("仍存在", out["error"])
+
+    def test_saving_rule_missing_critical_field_rejected_before_submit(self):
+        client, server = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_saving_plan(
+                "残缺计划", mode="custom",
+                rule={"mode": "custom", "total": 100})
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertNotIn("/saving/submit", server.calls)
+
+    def test_saving_rule_missing_after_pull_is_unverified(self):
+        client, server = server_client([])
+        server.saving_plan_drop_rule_field = "total"
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_saving_plan("回拉残缺", mode="custom", total="100")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("rule.total", ctx.exception.message)
+
+    def test_installment_missing_bills_is_unverified(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        server.installment_bills_override = []
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_installment(
+                "1711207576673", "10", "10.00", 2, 1796400000)
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("bills 必须是非空数组", ctx.exception.message)
+
+    def test_installment_bill_missing_id_is_unverified(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        _seed_credit_asset(server)
+        server.installment_bills_override = [{
+            "id": "", "assetid": "1711207576673", "cateid": "10",
+            "money": "5.00"}]
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_installment(
+                "1711207576673", "10", "10.00", 2, 1796400000)
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("缺少账单 id", ctx.exception.message)
+
+    def test_repeat_toggle_without_status_change_is_unverified(self):
+        client, server = server_client([])
+        server.repeat_tasks = [{"id": "rt1", "status": "1", "count": "3"}]
+        server.repeat_toggle_noop = True
+        with self.assertRaises(QianjiError) as ctx:
+            client.toggle_repeat_task("rt1")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("status", ctx.exception.message)
+
+    def test_tag_update_and_archive_verify_all_submitted_fields(self):
+        client, server = server_client([])
+        group = client.create_tag_group("组")
+        tag = client.create_tag("标签", group["id"], color="#111111")
+        server.tag_update_ignore = {"color"}
+        with self.assertRaises(QianjiError) as ctx:
+            client.update_tag(tag["id"], color="#222222")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("color", ctx.exception.message)
+
+        server.tag_archive_noop = True
+        with self.assertRaises(QianjiError) as ctx:
+            client.archive_tag(tag["id"])
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("归档", ctx.exception.message)
+
+    def test_asset_update_verifies_all_submitted_fields(self):
+        client, server = server_client([])
+        asset = client.submit_asset(
+            name="完整性资产", money="10", color="#111111")
+        server.asset_update_ignore = {"color"}
+        with self.assertRaises(QianjiError) as ctx:
+            client.submit_asset(asset_id=asset["id"], color="#222222")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("color", ctx.exception.message)
+
+    def test_batch_categories_partial_result_is_structured(self):
+        client, server = server_client([])
+        server.category_submitmultiple_skip = {"批量乙"}
+        out = client.create_categories(["批量甲", "批量乙"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["status"], "batch_partial")
+        self.assertEqual([row["name"] for row in out["created"]], ["批量甲"])
+        self.assertEqual([row["name"] for row in out["missing"]], ["批量乙"])
 
 
 if __name__ == "__main__":

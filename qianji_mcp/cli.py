@@ -80,47 +80,180 @@ _DANGEROUS_COMMANDS = frozenset({
     "saving-cancel-deposit", "saving-delete", "repeat-delete",
     "repeat-reset", "installment-delete", "installment-prepay",
     "card-delete", "import-delete-pack", "import-file", "import",
-    "loan-finish",
+    "loan-finish", "book-invite-code", "book-info-by-code",
 })
 
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
 _C0_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_C1_CONTROL_RE = re.compile(r"[\x80-\x9f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_stream_text(value):
+    """Make untrusted text safe while preserving CSV/newline structure."""
+    text = "" if value is None else str(value)
+    text = _SURROGATE_RE.sub("\ufffd", text)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\t", "    ")
+    text = _C0_CONTROL_RE.sub("", text)
+    text = _C1_CONTROL_RE.sub("", text)
+    return text
 
 
 def _clean_for_terminal(value, limit=240):
     """Make untrusted upstream text safe for human terminal output."""
     text = "" if value is None else str(value)
+    text = _SURROGATE_RE.sub("\ufffd", text)
     text = _ANSI_ESCAPE_RE.sub("", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\n", " ")
     text = text.replace("\t", " ")
     text = _C0_CONTROL_RE.sub("", text)
-    if len(text) > limit:
+    text = _C1_CONTROL_RE.sub("", text)
+    if limit is not None and len(text) > limit:
         text = text[:max(0, limit - 1)] + "…"
     return text
+
+
+def _safe_print(*values, sep=" ", end="\n", file=None):
+    text = sep.join(_clean_for_terminal(value, limit=None) for value in values)
+    print(text, end=end, file=file)
+
+
+def _safe_stream_print(value, end="", file=None):
+    print(_clean_stream_text(value), end=end, file=file)
+
+
+def _safe_json_dumps(payload):
+    # ensure_ascii=True escapes C0/C1 controls and isolated surrogates, so the
+    # output remains valid JSON without emitting terminal control sequences.
+    return json.dumps(payload, ensure_ascii=True, indent=2)
+
+
+def _is_interactive():
+    return bool(
+        getattr(sys.stdin, "isatty", lambda: False)()
+        and getattr(sys.stdout, "isatty", lambda: False)()
+    )
+
+
+def _read_stdin_secret(prompt):
+    if getattr(sys.stdin, "isatty", lambda: False)():
+        value = getpass.getpass(prompt)
+    else:
+        value = sys.stdin.readline()
+        if not value:
+            raise QianjiError("SECRET_INPUT", "标准输入没有提供敏感值")
+        value = value.rstrip("\r\n")
+    if not value:
+        raise QianjiError("SECRET_INPUT", "敏感值不能为空")
+    return value
+
+
+def _require_sensitive_display(args, purpose):
+    """Gate complete sensitive values behind a real interactive terminal."""
+    if not getattr(args, "show_sensitive", False):
+        return False
+    if not _is_interactive():
+        raise QianjiError(
+            "SENSITIVE_TTY_REQUIRED",
+            "显示完整敏感值只允许在 stdin/stdout 都是 TTY 时使用",
+        )
+    print(
+        f"将显示{purpose}的完整内容；完整值可能进入终端记录和模型上下文。"
+        "输入 y 继续：",
+        end="", file=sys.stderr, flush=True,
+    )
+    try:
+        answer = input()
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        raise QianjiError("SENSITIVE_DECLINED", "已取消显示完整敏感值")
+    return True
+
+
+_INVITE_SENSITIVE_KEYS = frozenset({
+    "v", "code", "invitecode", "invite_code", "inviteCode",
+})
+
+
+def _mask_secret(value):
+    text = "" if value is None else str(value)
+    if len(text) <= 4:
+        return "*" * max(4, len(text))
+    return text[:2] + "*" * max(4, len(text) - 4) + text[-2:]
+
+
+def _mask_invite_fields(value):
+    if isinstance(value, dict):
+        return {
+            key: (_mask_secret(item) if _is_invite_sensitive_key(key)
+                  else _mask_invite_fields(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_invite_fields(item) for item in value]
+    return value
+
+
+def _redact_secret_values(value, secret):
+    if not secret:
+        return value
+    masked = _mask_secret(secret)
+    if isinstance(value, dict):
+        return {key: _redact_secret_values(item, secret)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_secret_values(item, secret) for item in value]
+    if isinstance(value, str):
+        return value.replace(str(secret), masked)
+    return value
+
+
+def _is_invite_sensitive_key(key):
+    lowered = str(key).lower()
+    return (key in _INVITE_SENSITIVE_KEYS
+            or "invite" in lowered
+            or lowered in ("v", "code")
+            or lowered.startswith("code_")
+            or lowered.endswith("_code"))
 
 
 def _confirm_dangerous(args):
     if getattr(args, "cmd", None) not in _DANGEROUS_COMMANDS:
         return True
     if getattr(args, "yes", False):
-        return True
-    if not sys.stdin.isatty():
         print(
-            f"[CONFIRM_REQUIRED] {args.cmd} 是危险操作；"
-            "非交互环境请显式加 --yes",
+            f"[AUTO_AUTHORIZED] {args.cmd}: --yes 被解释为自动化授权，"
+            "不构成人工交互确认。",
             file=sys.stderr,
         )
-        return False
+        return True
     targets = {
         key: getattr(args, key)
-        for key in ("id", "ids", "book", "category", "month", "year")
+        for key in ("id", "ids", "book", "category", "month", "year",
+                    "file", "asset", "pt", "payload")
         if getattr(args, key, None) not in (None, "")
     }
     suffix = (f" {_clean_for_terminal(json.dumps(targets, ensure_ascii=False))}"
               if targets else "")
+    if args.cmd == "import-file":
+        print(
+            "⚠ import-file 会先把文件上传到七牛/钱迹第三方存储，再提交导入。",
+            file=sys.stderr,
+        )
+    if not sys.stdin.isatty():
+        print(
+            f"[CONFIRM_REQUIRED] {args.cmd} 是危险操作；"
+            "非交互环境请显式加 --yes（自动化授权，不是人工确认）"
+            + suffix,
+            file=sys.stderr,
+        )
+        return False
     print(f"即将执行危险操作：{args.cmd}{suffix}。输入 y 继续：",
           end="", file=sys.stderr, flush=True)
     try:
@@ -341,7 +474,7 @@ def _card_type_arg(value):
 
 def emit_json(args, payload):
     if getattr(args, "json", False):
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(_safe_json_dumps(payload))
 
 
 def emit_text(args, human_text):
@@ -1053,7 +1186,8 @@ def cmd_search(client, args):
         return 0
     print(f"关键词「{_clean_for_terminal(args.keyword, 80)}」命中 {out['count']} 笔：")
     for b in out["list"]:
-        print(f"{_clean_for_terminal(b['date'], 20)}  {b['money']:>12}  "
+        print(f"{_clean_for_terminal(b['date'], 20)}  "
+              f"{_clean_for_terminal(b['money'], 40):>12}  "
               f"{_clean_for_terminal(b.get('category_name', ''), 60)}  "
               f"{_clean_for_terminal(b.get('remark', ''))}  "
               f"ID {_clean_for_terminal(b['id'], 80)}")
@@ -1067,10 +1201,25 @@ def cmd_export(client, args):
     out = client.export_bills_csv(bookid=bookid, date_from=date_from, date_to=date_to)
     if args.file:
         _atomic_write_private(args.file, out["csv"], newline="")
-        print(f"已导出 {out['count']} 笔账单到 "
-              f"{_clean_for_terminal(args.file)}")
-    else:
-        print(out["csv"], end="")
+        if args.json:
+            emit_json(args, {"count": out["count"], "saved_to": args.file})
+        else:
+            _safe_print(f"已导出 {out['count']} 笔账单到 {args.file}")
+        return 0
+    if args.json:
+        emit_json(args, out)
+        return 0
+    if not getattr(args, "raw", False):
+        raise QianjiError(
+            "EXPORT_OUTPUT_REQUIRED",
+            "CSV 输出必须使用 --file，或显式使用 --raw 输出到非 TTY stdout",
+        )
+    if getattr(sys.stdout, "isatty", lambda: False)():
+        raise QianjiError(
+            "EXPORT_RAW_TTY_REFUSED",
+            "拒绝在 TTY 上直接输出 CSV；请使用 --file",
+        )
+    _safe_stream_print(out["csv"])
     return 0
 
 
@@ -1098,13 +1247,34 @@ def cmd_category_add_multiple(client, args):
     if getattr(args, "parent", None):
         parent_id = _resolve_category_id(client, bookid, args.parent, cate_type)
     names = [s.strip() for s in str(args.names).split(",") if s.strip()]
-    made = client.create_categories(names, cate_type=cate_type,
-                                    bookid=bookid, parent_id=parent_id)
-    human = (f"已批量创建并核验通过：{len(made)} 个分类｜"
-             + "、".join(f"{m.get('name')}({m['id']})" for m in made)
-             + f"｜{CATEGORY_SYNC_NOTE}")
-    emit(args, {"categories": made, "count": len(made)}, human)
-    return 0
+    result = client.create_categories(names, cate_type=cate_type,
+                                      bookid=bookid, parent_id=parent_id)
+    if isinstance(result, dict):
+        made = [m for m in result.get("created") or [] if isinstance(m, dict)]
+        missing = [m for m in result.get("missing") or [] if isinstance(m, dict)]
+        verified = result.get("verified") is True and not missing
+        payload = dict(result)
+        payload["note"] = CATEGORY_SYNC_NOTE
+        if verified:
+            human = (f"已批量创建并核验通过：{len(made)} 个分类｜"
+                     + "、".join(f"{m.get('name')}({m['id']})" for m in made)
+                     + f"｜{CATEGORY_SYNC_NOTE}")
+        else:
+            names_missing = "、".join(str(m.get("name")) for m in missing)
+            human = (f"批量创建部分完成：成功 {len(made)} 个，未核验 {len(missing)} 个"
+                     + (f"（{names_missing}）" if names_missing else "")
+                     + f"｜{CATEGORY_SYNC_NOTE}｜请先核查，勿直接重试")
+    else:
+        made = result
+        missing = []
+        verified = True
+        payload = {"categories": made, "count": len(made),
+                   "note": CATEGORY_SYNC_NOTE}
+        human = (f"已批量创建并核验通过：{len(made)} 个分类｜"
+                 + "、".join(f"{m.get('name')}({m['id']})" for m in made)
+                 + f"｜{CATEGORY_SYNC_NOTE}")
+    emit(args, payload, human)
+    return 0 if verified else 1
 
 
 def cmd_category_move(client, args):
@@ -1217,15 +1387,34 @@ def cmd_book_members(client, args):
 
 
 def cmd_book_invite_code(client, args):
+    # Fail closed before generating a capability when the caller asked to
+    # reveal it but is not on an interactive terminal.
+    reveal = _require_sensitive_display(args, "共享账本邀请码")
     _pull_id, filter_id = resolve_book(client, args.book)
     out = client.book_invite_code(filter_id)
-    emit(args, out, json.dumps(out, ensure_ascii=False))
+    display = out if reveal else _mask_invite_fields(out)
+    emit(args, display, json.dumps(display, ensure_ascii=True))
     return 0
 
 
 def cmd_book_info_by_code(client, args):
-    out = client.book_info_by_code(args.code)
-    emit(args, out, json.dumps(out, ensure_ascii=False)[:2000])
+    if not getattr(args, "code_stdin", False) and not getattr(
+            sys.stdin, "isatty", lambda: False)():
+        raise QianjiError(
+            "CODE_INPUT_REQUIRED",
+            "非交互环境必须使用 --code-stdin 提供邀请码；禁止通过 argv 传递",
+        )
+    code = _read_stdin_secret("共享账本邀请码（输入不显示）: ")
+    try:
+        out = client.book_info_by_code(code)
+    except QianjiError as exc:
+        raise QianjiError(
+            exc.code,
+            _clean_for_terminal(str(exc.message).replace(
+                code, _mask_secret(code)), limit=None),
+        ) from exc
+    display = _redact_secret_values(_mask_invite_fields(out), code)
+    emit(args, display, json.dumps(display, ensure_ascii=True)[:2000])
     return 0
 
 
@@ -1238,13 +1427,27 @@ def cmd_book_types(client, args):
 def cmd_saving_deposit(client, args):
     out = client.saving_deposit(args.id, args.money, remark=args.remark or "",
                                 when=_date_when(args.date))
-    emit(args, out, f"已存入并核验通过：{out['amount']}｜计划 {out['plan_id']}")
+    if out.get("verified") is True:
+        human = f"已存入并核验通过：{out['amount']}｜计划 {out['plan_id']}"
+    else:
+        human = (f"存入请求已提交，但未能核验：计划 {out['plan_id']}｜"
+                 "请先到 App 核查，勿直接重试")
+        if out.get("error"):
+            human += f"｜{out['error']}"
+    emit(args, out, human)
     return 0
 
 
 def cmd_saving_cancel_deposit(client, args):
     out = client.saving_cancel_deposit(args.id)
-    emit(args, out, f"已取消存入：记录 {out['deposit_id']}")
+    if out.get("verified") is True:
+        human = f"已取消存入并核验通过：记录 {out['deposit_id']}"
+    else:
+        human = (f"取消存入请求已提交，但未能核验：记录 {out['deposit_id']}｜"
+                 "请先到 App 核查")
+        if out.get("error"):
+            human += f"｜{out['error']}"
+    emit(args, out, human)
     return 0
 
 
@@ -1461,7 +1664,7 @@ def _cards_for_output(rows, include_sensitive):
 
 
 def cmd_cards(client, args):
-    include_sensitive = bool(getattr(args, "show_sensitive", False))
+    include_sensitive = _require_sensitive_display(args, "银行卡卡号")
     rows = client.list_user_cards(include_sensitive=include_sensitive)
     display_rows = _cards_for_output(rows, include_sensitive)
     emit(args, {"cards": display_rows},
@@ -1469,10 +1672,24 @@ def cmd_cards(client, args):
     return 0
 
 
+def _read_cardno_for_write(args, required):
+    if getattr(args, "cardno_stdin", False):
+        return _read_stdin_secret("卡号（输入不显示）: ")
+    if not required:
+        return None
+    if not getattr(sys.stdin, "isatty", lambda: False)():
+        raise QianjiError(
+            "CARDNO_INPUT_REQUIRED",
+            "非交互环境必须使用 --cardno-stdin 提供卡号；禁止通过 argv 传卡号",
+        )
+    return _read_stdin_secret("卡号（输入不显示）: ")
+
+
 def cmd_card_add(client, args):
-    include_sensitive = bool(getattr(args, "show_sensitive", False))
+    include_sensitive = _require_sensitive_display(args, "银行卡卡号")
+    cardno = _read_cardno_for_write(args, required=True)
     created = client.create_user_card(
-        cardno=args.cardno, card_type=args.type, bank=args.bank or "",
+        cardno=cardno, card_type=args.type, bank=args.bank or "",
         owner=args.owner or "", remark=args.remark or "",
         include_sensitive=include_sensitive,
     )
@@ -1484,9 +1701,10 @@ def cmd_card_add(client, args):
 
 
 def cmd_card_edit(client, args):
-    include_sensitive = bool(getattr(args, "show_sensitive", False))
+    include_sensitive = _require_sensitive_display(args, "银行卡卡号")
+    cardno = _read_cardno_for_write(args, required=False)
     out = client.update_user_card(
-        args.id, cardno=args.cardno,
+        args.id, cardno=cardno,
         card_type=args.type, bank=args.bank, owner=args.owner,
         remark=args.remark,
         include_sensitive=include_sensitive,
@@ -1534,9 +1752,16 @@ def cmd_import_file(client, args):
         csv_text, bookid=bookid, assetid=assetid,
         filename=os.path.basename(args.file), pt=args.pt,
     )
-    human = (f"已导入并核验落账：导入包 {out['pack_id']}｜"
-             f"平台 {out.get('platform') or out.get('pt')}｜表头格式 {out.get('format')}｜"
-             f"落账 {len(out['bill_ids'])} 笔｜账单 ID {','.join(out['bill_ids'])}")
+    if out.get("verified") is True:
+        human = (f"已导入并核验落账：导入包 {out['pack_id']}｜"
+                 f"平台 {out.get('platform') or out.get('pt')}｜表头格式 {out.get('format')}｜"
+                 f"落账 {len(out['bill_ids'])} 笔｜账单 ID {','.join(out['bill_ids'])}")
+    else:
+        human = (f"导入已确认，但未能完整核验：导入包 {out['pack_id']}｜"
+                 f"状态 {out.get('status') or 'confirmed_unverified'}｜"
+                 f"已知落账 {len(out['bill_ids'])} 笔｜请先核查，勿直接重试")
+        if out.get("error"):
+            human += f"｜{out['error']}"
     emit(args, out, human)
     return 0
 
@@ -1553,17 +1778,33 @@ def cmd_import_template(client, args):
         emit(args, {**out, "saved_to": args.out}, human)
     elif getattr(args, "json", False):
         emit(args, out, out["csv_text"])
+    elif getattr(args, "raw", False):
+        if getattr(sys.stdout, "isatty", lambda: False)():
+            raise QianjiError(
+                "IMPORT_TEMPLATE_RAW_TTY_REFUSED",
+                "拒绝在 TTY 上直接输出 CSV 模板；请使用 --out",
+            )
+        _safe_stream_print(out["csv_text"])
     else:
-        print(out["csv_text"])
+        raise QianjiError(
+            "IMPORT_TEMPLATE_OUTPUT_REQUIRED",
+            "模板输出必须使用 --out，或显式使用 --raw 输出到非 TTY stdout",
+        )
     return 0
 
 
 def cmd_import_delete_pack(client, args):
     # 删包不可逆且连带删账单：执行前先把警告打到 stderr（--json 时也不污染 stdout）
-    print(f"⚠ {client.DELETE_PACK_WARNING}", file=sys.stderr)
+    _safe_print(f"⚠ {client.DELETE_PACK_WARNING}", file=sys.stderr)
     out = client.import_delete_pack(args.id)
-    human = (f"已删除导入包并核验通过：{out['pack_id']}｜"
-             f"⚠ {out['warning']}")
+    if out.get("verified") is True:
+        human = (f"已删除导入包并核验通过：{out['pack_id']}｜"
+                 f"⚠ {out['warning']}")
+    else:
+        human = (f"删除导入包请求已提交，但未能核验：{out['pack_id']}｜"
+                 f"⚠ {out['warning']}｜请先核查残留账单，勿直接重试")
+        if out.get("error"):
+            human += f"｜{out['error']}"
     emit(args, out, human)
     return 0
 
@@ -1650,7 +1891,10 @@ def cmd_stats(client, args):
 def cmd_login(_client, args):
     existing = load_session()
     if existing:
-        print(f"已存在会话（uid={existing['uid']}）。如需重新登录，先运行 qianji logout。")
+        _safe_print(
+            f"已存在会话（uid={existing['uid']}）。"
+            "如需清理本机会话，先运行 qianji logout。"
+        )
         return 0
     email = input("钱迹登录邮箱: ").strip()
     if not email:
@@ -1660,33 +1904,48 @@ def cmd_login(_client, args):
     if not password:
         print("密码为空，已取消。")
         return 1
-    devid = load_or_create_devid(QianjiClient.new_devid)
+    try:
+        devid = load_or_create_devid(QianjiClient.new_devid)
+    except OSError as e:
+        raise QianjiError(
+            "SESSION_STORE", f"设备文件写入失败，未保存会话：{e}") from e
     client = QianjiClient()
     try:
         info = client.login(email, password, devid)
     except QianjiError as e:
-        print(f"登录失败 [{e.code}] {_clean_for_terminal(e.message)}")
+        _safe_print(f"登录失败 [{e.code}] {e.message}")
         return 1
     finally:
         password = None  # 明文尽早释放
-    save_session(client.session)
+    try:
+        save_session(client.session)
+    except OSError as e:
+        raise QianjiError(
+            "SESSION_STORE", f"会话文件写入失败，未保存登录态：{e}") from e
     print("登录成功并已保存本机会话")
     try:
         init = client.client_init()
-        print(f"自检通过：共 {len(init.get('books', []))} 个账本，"
-              f"主币种 {(init.get('userconfigs') or {}).get('mcurrency')}")
+        _safe_print(
+            f"自检通过：共 {len(init.get('books', []))} 个账本，"
+            f"主币种 {(init.get('userconfigs') or {}).get('mcurrency')}"
+        )
     except QianjiError as e:
-        print(f"登录已保存，但自检失败 [{e.code}] "
-              f"{_clean_for_terminal(e.message)}")
+        _safe_print(f"登录已保存，但自检失败 [{e.code}] {e.message}")
         return 1
     return 0
 
 
 def cmd_logout(_client, _args):
     if delete_session():
-        print("已删除本机会话文件（session.json）。")
+        print(
+            "已删除本机会话文件（session.json/device.json）。"
+            "仅清理本地文件，不会撤销上游服务已签发的 token。"
+        )
     else:
-        print("没有找到会话文件，本来就未登录。")
+        print(
+            "没有找到会话文件，本来就未登录。"
+            "logout 只清理本地文件，不会撤销上游服务已签发的 token。"
+        )
     return 0
 
 
@@ -1711,7 +1970,7 @@ def build_parser():
     sp = sub.add_parser("login", help="首次登录（密码无回显）")
     sp.set_defaults(fn=cmd_login, no_client=True)
 
-    sp = sub.add_parser("logout", help="删除本机会话文件")
+    sp = sub.add_parser("logout", help="仅删除本机会话文件（不撤销上游 token）")
     sp.set_defaults(fn=cmd_logout, no_client=True)
 
     sp = sub.add_parser("status", help="登录态与账本列表")
@@ -2012,9 +2271,11 @@ def build_parser():
     sp.add_argument("--limit", type=int, default=0, help="兼容参数（搜索返回全量命中）")
     sp.set_defaults(fn=cmd_search)
 
-    sp = sub.add_parser("export", help="导出账单 CSV（本地生成）")
+    sp = sub.add_parser("export", help="导出账单 CSV（本地生成；stdout 需显式 --raw）")
     common(sp, month=True)
-    sp.add_argument("--file", help="输出文件路径（缺省打印到标准输出）")
+    sp.add_argument("--file", help="输出文件路径（推荐；缺省需同时指定 --raw）")
+    sp.add_argument("--raw", action="store_true",
+                    help="显式允许把 CSV 输出到非 TTY stdout")
     sp.set_defaults(fn=cmd_export)
 
     sp = sub.add_parser("duplicates", help="重复账单检测（本地）")
@@ -2103,13 +2364,16 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_book_members)
 
-    sp = sub.add_parser("book-invite-code", help="生成/获取共享账本邀请码")
+    sp = sub.add_parser("book-invite-code", help="生成/获取共享账本邀请码（默认脱敏）")
     sp.add_argument("--book", required=True, help="账本名或 ID")
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--show-sensitive", action="store_true",
+                    help="在 TTY 中经确认后显示完整邀请码")
     sp.set_defaults(fn=cmd_book_invite_code)
 
     sp = sub.add_parser("book-info-by-code", help="按邀请码查看账本信息（只读，不加入）")
-    sp.add_argument("--code", required=True, help="邀请码")
+    sp.add_argument("--code-stdin", action="store_true",
+                    help="从标准输入/隐藏提示读取邀请码；禁止通过 argv 传递")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_book_info_by_code)
 
@@ -2216,7 +2480,8 @@ def build_parser():
     sp.set_defaults(fn=cmd_cards)
 
     sp = sub.add_parser("card-add", help="新建卡包卡片（写入后自动核验）")
-    sp.add_argument("--cardno", required=True, help="卡号")
+    sp.add_argument("--cardno-stdin", action="store_true",
+                    help="从标准输入读取卡号；TTY 下可用隐藏提示")
     sp.add_argument("--type", type=_card_type_arg, default=0,
                     help="类型：0 普通 / 1 信用卡 / 2 存折 / 3 债券 / 4 其他（也可传 normal/credit/bankbook/bond/other）")
     sp.add_argument("--bank", help="银行/发卡机构")
@@ -2229,7 +2494,8 @@ def build_parser():
 
     sp = sub.add_parser("card-edit", help="修改卡包卡片")
     sp.add_argument("--id", required=True, help="卡片 ID")
-    sp.add_argument("--cardno", help="新卡号")
+    sp.add_argument("--cardno-stdin", action="store_true",
+                    help="从标准输入读取新卡号；禁止通过 argv 传递")
     sp.add_argument("--type", type=_card_type_arg, help="新类型：0/1/2/3/4（也可传 normal/credit/bankbook/bond/other）")
     sp.add_argument("--bank", help="新银行/发卡机构")
     sp.add_argument("--owner", help="新持卡人")
@@ -2263,7 +2529,9 @@ def build_parser():
     sp.set_defaults(fn=cmd_import_file)
 
     sp = sub.add_parser("import-template", help="获取官方 13 列导入模板 Qianji_MuBan_V10.csv（直拉官方静态文件，失败回退内置官方原文）")
-    sp.add_argument("--out", help="保存到文件路径；缺省直接打印模板内容到 stdout")
+    sp.add_argument("--out", help="保存到文件路径（推荐）")
+    sp.add_argument("--raw", action="store_true",
+                    help="显式允许把模板 CSV 输出到非 TTY stdout")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_import_template)
 
@@ -2320,7 +2588,7 @@ def main(argv=None, client_factory=get_client):
             return 0
         command = raw_argv[1]
         if command not in _ADVANCED_COMMANDS:
-            print(f"[ADVANCED] 未知高级命令：{command}", file=sys.stderr)
+            _safe_print(f"[ADVANCED] 未知高级命令：{command}", file=sys.stderr)
             return 2
         raw_argv = raw_argv[1:]
     assume_yes = "--yes" in raw_argv
@@ -2334,7 +2602,7 @@ def main(argv=None, client_factory=get_client):
         client = None if getattr(args, "no_client", False) else client_factory()
         return args.fn(client, args)
     except QianjiError as e:
-        print(f"[{e.code}] {_clean_for_terminal(e.message)}", file=sys.stderr)
+        _safe_print(f"[{e.code}] {e.message}", file=sys.stderr)
         return 1
 
 

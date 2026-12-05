@@ -17,6 +17,7 @@ from qianji_mcp.client import QianjiError  # noqa: E402
 TS_NOV = 1793462400  # 2026-11-01 00:00 +08 附近（仅用于落入 2026-11）
 CARDNO = "6222021234567890"
 MASKED_CARDNO = "**** **** **** 7890"
+INVITE_CODE = "INVITE-SECRET-CAPABILITY"
 
 
 class StubClient:
@@ -160,6 +161,13 @@ class StubClient:
                 "bank": kwargs.get("bank") or "测试银行",
                 "verified": True}
 
+    def book_invite_code(self, bookid):
+        return {"v": INVITE_CODE, "name": "共享账本"}
+
+    def book_info_by_code(self, code):
+        type(self).last_invite_code = code
+        return {"name": "共享账本", "code_echo": code}
+
     DELETE_PACK_WARNING = "警告：删除导入包会连带删除该包全部已落账账单，不可恢复"
 
     def download_import_template(self):
@@ -187,6 +195,11 @@ def run_cli(argv):
     return code, out.getvalue(), err.getvalue()
 
 
+def run_cli_stdin(argv, value):
+    with mock.patch.object(cli.sys, "stdin", io.StringIO(value)):
+        return run_cli(argv)
+
+
 class CliTest(unittest.TestCase):
     def test_status(self):
         code, out, _ = run_cli(["status"])
@@ -204,6 +217,33 @@ class CliTest(unittest.TestCase):
         code, _, err = run_cli(["advanced", "status"])
         self.assertEqual(code, 2)
         self.assertIn("ADVANCED", err)
+
+    def test_advanced_unknown_command_is_sanitized(self):
+        command = "\x1b]52;c;ZXhpbA==\x07\x9b31m\x00bad"
+        code, out, err = run_cli(["advanced", command])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        for control in ("\x1b", "\x07", "\x9b", "\x00"):
+            self.assertNotIn(control, err)
+        self.assertIn("bad", err)
+
+    def test_login_existing_session_uid_is_sanitized(self):
+        with mock.patch.object(
+                cli, "load_session",
+                return_value={"uid": "u\x1b[31m\x9b1m\x00id",
+                              "utoken": "t", "devid": "d"}):
+            code, out, err = run_cli(["login"])
+        self.assertEqual(code, 0, err)
+        for control in ("\x1b", "\x9b", "\x00"):
+            self.assertNotIn(control, out)
+        self.assertIn("uid=u1mid", out)
+
+    def test_logout_explains_it_does_not_revoke_upstream_token(self):
+        with mock.patch.object(cli, "delete_session", return_value=True):
+            code, out, _ = run_cli(["logout"])
+        self.assertEqual(code, 0)
+        self.assertIn("仅清理本地文件", out)
+        self.assertIn("不会撤销上游", out)
 
     def test_dangerous_command_requires_confirmation_without_yes(self):
         with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
@@ -247,6 +287,49 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("OUTPUT_PERMISSION", err)
         self.assertFalse(exists)
+
+    def test_export_stdout_requires_raw(self):
+        code, out, err = run_cli(["export", "--month", "2026-11"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("EXPORT_OUTPUT_REQUIRED", err)
+
+    def test_export_json_is_real_json(self):
+        code, out, err = run_cli(
+            ["export", "--month", "2026-11", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["count"], 1)
+        self.assertIn("date,type,money", payload["csv"])
+
+    def test_export_raw_strips_terminal_controls(self):
+        class UnsafeExport(StubClient):
+            def export_bills_csv(self, bookid="-1", date_from=None,
+                                 date_to=None):
+                return {"count": 1,
+                        "csv": "header\n\x1b]52;c;ZXhpbA==\x07\x9b31m"
+                               "bad\x00\x0dvalue\n"}
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(
+                ["export", "--month", "2026-11", "--raw"],
+                client_factory=lambda: UnsafeExport())
+        rendered = out.getvalue()
+        self.assertEqual(code, 0, err.getvalue())
+        for control in ("\x1b", "\x07", "\x9b", "\x00", "\r"):
+            self.assertNotIn(control, rendered)
+        self.assertIn("header\n", rendered)
+        self.assertIn("bad", rendered)
+
+    def test_clean_for_terminal_strips_c1_and_surrogates(self):
+        cleaned = cli._clean_for_terminal(
+            "a\x9b31mred\x9b0m\x00\r\nb\ud800c")
+        self.assertNotIn("\x9b", cleaned)
+        self.assertNotIn("\x00", cleaned)
+        self.assertNotIn("\r", cleaned)
+        self.assertNotIn("\ud800", cleaned)
+        self.assertEqual(cleaned, "a31mred0m b\ufffdc")
 
     def test_stats_all_books_default(self):
         code, out, _ = run_cli(["stats", "--month", "2026-11", "--json"])
@@ -389,6 +472,28 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["id"], "sp9")
 
+    def test_saving_deposit_unverified_message(self):
+        result = {"plan_id": "sp1", "amount": "100.00", "verified": False,
+                  "confirmed": True, "error": "回拉缺少 transactions"}
+        with mock.patch.object(StubClient, "saving_deposit", return_value=result, create=True):
+            code, out, _ = run_cli([
+                "--yes", "saving-deposit", "--id", "sp1", "--money", "100"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("核验通过", out)
+        self.assertIn("未能核验", out)
+        self.assertIn("勿直接重试", out)
+
+    def test_saving_cancel_deposit_unverified_message(self):
+        result = {"deposit_id": "d1", "verified": False,
+                  "confirmed": True, "error": "回拉仍存在记录"}
+        with mock.patch.object(StubClient, "saving_cancel_deposit",
+                               return_value=result, create=True):
+            code, out, _ = run_cli([
+                "--yes", "saving-cancel-deposit", "--id", "d1"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("核验通过", out)
+        self.assertIn("未能核验", out)
+
     def test_installment_create(self):
         code, out, _ = run_cli(["installment-create", "--asset", "a1",
                                 "--money", "120", "--category", "餐饮",
@@ -405,6 +510,15 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("无法回拉核验", out)
         self.assertIn("App", out)
+
+    def test_installment_prepay_confirmation_shows_payload(self):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+            code, out, err = run_cli([
+                "installment-prepay", "--payload",
+                '{"id":"in1","money":"100"}'])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn('\\"id\\":\\"in1\\"', err)
 
     def test_legacy_import_requires_confirmation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -534,22 +648,49 @@ class CliTest(unittest.TestCase):
     def test_card_add_default_type(self):
         # 2026-12-04 全量实测：card-add 缺省 --type 时旧版传字符串 "0"，
         # client 只认 int 或命名类型，必报 PARAM。修复后缺省应为 int 0。
-        code, out, _ = run_cli(["card-add", "--cardno", "6222021234567890",
-                                "--json"])
+        code, out, _ = run_cli_stdin(
+            ["card-add", "--cardno-stdin", "--json"], CARDNO + "\n")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["type"], 0)
 
     def test_card_add_numeric_string_type(self):
-        code, out, _ = run_cli(["card-add", "--cardno", "6222021234567890",
-                                "--type", "2", "--json"])
+        code, out, _ = run_cli_stdin(
+            ["card-add", "--cardno-stdin", "--type", "2", "--json"],
+            CARDNO + "\n")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["type"], 2)
 
     def test_card_add_named_type_passthrough(self):
-        code, out, _ = run_cli(["card-add", "--cardno", "6222021234567890",
-                                "--type", "credit", "--json"])
+        code, out, _ = run_cli_stdin(
+            ["card-add", "--cardno-stdin", "--type", "credit", "--json"],
+            CARDNO + "\n")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["type"], "credit")
+
+    def test_card_number_argv_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            run_cli(["card-add", "--cardno", CARDNO, "--json"])
+
+    def test_card_edit_number_argv_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            run_cli(["card-edit", "--id", "c1", "--cardno", CARDNO, "--json"])
+
+    def test_card_add_requires_stdin_or_tty(self):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+            code, out, err = run_cli(["card-add", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("--cardno-stdin", err)
+
+    def test_card_add_show_sensitive_rejects_non_tty_json(self):
+        with mock.patch.object(cli, "_is_interactive", return_value=False):
+            code, out, err = run_cli_stdin(
+                ["card-add", "--cardno-stdin", "--json", "--show-sensitive"],
+                CARDNO + "\n")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("SENSITIVE_TTY_REQUIRED", err)
+        self.assertNotIn(CARDNO, err)
 
     def test_cards_mask_cardno_by_default(self):
         code, out, _ = run_cli(["cards", "--json"])
@@ -560,10 +701,29 @@ class CliTest(unittest.TestCase):
         self.assertFalse(StubClient.last_include_sensitive)
 
     def test_cards_show_sensitive(self):
-        code, out, _ = run_cli(["cards", "--json", "--show-sensitive"])
+        with mock.patch.object(cli, "_is_interactive", return_value=True), \
+                mock.patch("builtins.input", return_value="y"):
+            code, out, _ = run_cli(["cards", "--json", "--show-sensitive"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["cards"][0]["cardno"], CARDNO)
         self.assertTrue(StubClient.last_include_sensitive)
+
+    def test_cards_show_sensitive_rejects_non_tty(self):
+        with mock.patch.object(cli, "_is_interactive", return_value=False):
+            code, out, err = run_cli(["cards", "--json", "--show-sensitive"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("SENSITIVE_TTY_REQUIRED", err)
+        self.assertNotIn(CARDNO, err)
+
+    def test_cards_show_sensitive_requires_confirmation(self):
+        with mock.patch.object(cli, "_is_interactive", return_value=True), \
+                mock.patch("builtins.input", return_value="n"):
+            code, out, err = run_cli(["cards", "--json", "--show-sensitive"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("SENSITIVE_DECLINED", err)
+        self.assertNotIn(CARDNO, err)
 
     def test_cards_mask_dict_response_shape(self):
         rows = {"list": [{"id": "c1", "cardno": CARDNO}]}
@@ -572,33 +732,97 @@ class CliTest(unittest.TestCase):
         self.assertNotIn(CARDNO, json.dumps(masked))
 
     def test_card_add_masks_cardno_by_default(self):
-        code, out, _ = run_cli(["card-add", "--cardno", CARDNO, "--json"])
+        code, out, _ = run_cli_stdin(
+            ["card-add", "--cardno-stdin", "--json"], CARDNO + "\n")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["cardno"], MASKED_CARDNO)
         self.assertNotIn(CARDNO, out)
         self.assertFalse(StubClient.last_include_sensitive)
 
     def test_card_add_show_sensitive(self):
-        code, out, _ = run_cli(["card-add", "--cardno", CARDNO, "--json",
-                                "--show-sensitive"])
+        with mock.patch.object(cli, "_is_interactive", return_value=True), \
+                mock.patch("builtins.input", return_value="y"):
+            code, out, _ = run_cli_stdin(
+                ["card-add", "--cardno-stdin", "--json", "--show-sensitive"],
+                CARDNO + "\n")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["cardno"], CARDNO)
         self.assertTrue(StubClient.last_include_sensitive)
 
     def test_card_edit_masks_cardno_by_default(self):
-        code, out, _ = run_cli(["card-edit", "--id", "c1", "--cardno", CARDNO,
-                                "--json"])
+        code, out, _ = run_cli_stdin(
+            ["card-edit", "--id", "c1", "--cardno-stdin", "--json"],
+            CARDNO + "\n")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["cardno"], MASKED_CARDNO)
         self.assertNotIn(CARDNO, out)
         self.assertFalse(StubClient.last_include_sensitive)
 
     def test_card_edit_show_sensitive(self):
-        code, out, _ = run_cli(["card-edit", "--id", "c1", "--cardno", CARDNO,
-                                "--json", "--show-sensitive"])
+        with mock.patch.object(cli, "_is_interactive", return_value=True), \
+                mock.patch("builtins.input", return_value="y"):
+            code, out, _ = run_cli_stdin(
+                ["card-edit", "--id", "c1", "--cardno-stdin", "--json",
+                 "--show-sensitive"], CARDNO + "\n")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["cardno"], CARDNO)
         self.assertTrue(StubClient.last_include_sensitive)
+
+    def test_book_invite_code_is_masked_by_default(self):
+        code, out, err = run_cli(
+            ["--yes", "book-invite-code", "--book", "主账本", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertNotIn(INVITE_CODE, out)
+        self.assertIn("*", payload["v"])
+
+    def test_book_invite_code_show_sensitive_requires_tty(self):
+        with mock.patch.object(cli, "_is_interactive", return_value=False):
+            code, out, err = run_cli(
+                ["--yes", "book-invite-code", "--book", "主账本", "--json",
+                 "--show-sensitive"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("SENSITIVE_TTY_REQUIRED", err)
+        self.assertNotIn(INVITE_CODE, err)
+
+    def test_book_invite_code_can_reveal_after_confirmation(self):
+        with mock.patch.object(cli, "_is_interactive", return_value=True), \
+                mock.patch("builtins.input", return_value="y"):
+            code, out, err = run_cli(
+                ["--yes", "book-invite-code", "--book", "主账本", "--json",
+                 "--show-sensitive"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["v"], INVITE_CODE)
+
+    def test_book_info_code_argv_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            run_cli(["book-info-by-code", "--code", INVITE_CODE, "--json"])
+
+    def test_book_info_code_requires_stdin_flag_without_tty(self):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+            code, out, err = run_cli(
+                ["--yes", "book-info-by-code", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("CODE_INPUT_REQUIRED", err)
+
+    def test_book_info_code_stdin_redacts_echo(self):
+        code, out, err = run_cli_stdin(
+            ["--yes", "book-info-by-code", "--code-stdin", "--json"],
+            INVITE_CODE + "\n")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(INVITE_CODE, out)
+        self.assertEqual(json.loads(out)["code_echo"], cli._mask_secret(INVITE_CODE))
+        self.assertEqual(StubClient.last_invite_code, INVITE_CODE)
+
+    def test_invite_commands_require_confirmation_without_yes(self):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+            code, out, err = run_cli(
+                ["book-invite-code", "--book", "主账本", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("CONFIRM_REQUIRED", err)
 
     def test_category_add_multiple_mentions_app_sync_delay(self):
         code, out, _ = run_cli(["category-add-multiple",
@@ -606,6 +830,24 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("已批量创建", out)
         self.assertIn("30 分钟", out)
+
+    def test_category_add_multiple_structured_partial_result(self):
+        result = {
+            "created": [{"id": "99", "name": "下午茶", "verified": True}],
+            "missing": [{"name": "夜宵", "reason": "未回拉"}],
+            "requested": 2,
+            "verified": False,
+            "status": "batch_partial",
+        }
+        with mock.patch.object(StubClient, "create_categories", return_value=result):
+            code, out, _ = run_cli(["category-add-multiple",
+                                    "--names", "下午茶,夜宵", "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "batch_partial")
+        self.assertFalse(payload["verified"])
+        self.assertEqual(payload["created"][0]["name"], "下午茶")
+        self.assertEqual(payload["missing"][0]["name"], "夜宵")
 
 
 class SubcatStubClient(StubClient):
@@ -679,9 +921,73 @@ class CliImportUpgradeTest(unittest.TestCase):
             self.assertIn("账单图片", text)
 
     def test_import_template_stdout(self):
-        code, out, _ = run_cli(["import-template"])
-        self.assertEqual(code, 0)
+        code, out, err = run_cli(["import-template", "--raw"])
+        self.assertEqual(code, 0, err)
         self.assertTrue(out.startswith("时间,分类,二级分类"))
+
+    def test_import_template_stdout_requires_raw(self):
+        code, out, err = run_cli(["import-template"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("IMPORT_TEMPLATE_OUTPUT_REQUIRED", err)
+
+    def test_import_template_raw_strips_terminal_controls(self):
+        class UnsafeTemplate(StubClient):
+            def download_import_template(self):
+                out = super().download_import_template()
+                out["csv_text"] = (
+                    "时间,分类\n\x1b]52;c;ZXhpbA==\x07\x9b31m"
+                    "bad\x00\rvalue\n")
+                return out
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["import-template", "--raw"],
+                            client_factory=lambda: UnsafeTemplate())
+        rendered = out.getvalue()
+        self.assertEqual(code, 0, err.getvalue())
+        for control in ("\x1b", "\x07", "\x9b", "\x00", "\r"):
+            self.assertNotIn(control, rendered)
+        self.assertIn("bad", rendered)
+
+    def test_import_template_json_is_safe_json(self):
+        code, out, err = run_cli(["import-template", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIn("csv_text", payload)
+
+    def test_import_file_unverified_message(self):
+        result = {"pack_id": "p1", "bill_ids": ["b1"], "verified": False,
+                  "confirmed": True, "status": "confirmed_unverified",
+                  "error": "回拉数量不一致", "format": "legacy7", "pt": 77,
+                  "platform": "模板导入"}
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("日期,类型,金额,分类,子分类,账户,备注\n"
+                         "2026-11-01,支出,1.00,餐饮,,,导入\n")
+            with mock.patch.object(StubClient, "import_template_file",
+                                   return_value=result):
+                code, out, _ = run_cli([
+                    "--yes", "import-file", "--file", path, "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertFalse(payload["verified"])
+        self.assertEqual(payload["status"], "confirmed_unverified")
+
+    def test_import_delete_pack_unverified_message(self):
+        result = {"pack_id": "p1", "deleted": False, "verified": False,
+                  "status": "delete_accepted_unverified",
+                  "error": "删包后仍能查到关联账单",
+                  "warning": StubClient.DELETE_PACK_WARNING}
+        with mock.patch.object(StubClient, "import_delete_pack",
+                               return_value=result):
+            code, out, _ = run_cli([
+                "--yes", "import-delete-pack", "--id", "p1"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("核验通过", out)
+        self.assertIn("未能核验", out)
+        self.assertIn("勿直接重试", out)
 
     def test_import_delete_pack_warns(self):
         code, out, err = run_cli(["--yes", "import-delete-pack", "--id", "p9", "--json"])
@@ -743,6 +1049,34 @@ class CliImportUpgradeTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("CONFIRM_REQUIRED", err)
+
+    def test_import_file_confirmation_shows_target_and_upload_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "alipay-export-2026.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("日期,类型,金额,分类,子分类,账户,备注\n"
+                         "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入\n")
+            with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+                code, out, err = run_cli([
+                    "import-file", "--file", path, "--asset", "现金",
+                    "--pt", "支付宝"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("alipay-export-2026.txt", err)
+        self.assertIn("现金", err)
+        self.assertIn("支付宝", err)
+        self.assertIn("七牛", err)
+
+    def test_import_confirmation_shows_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category\n"
+                         "2026-11-01,支出,1.00,餐饮\n")
+            with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+                code, _, err = run_cli(["import", "--file", path])
+        self.assertEqual(code, 1)
+        self.assertIn("bills.csv", err)
 
     def test_import_template_rejects_symlink_output(self):
         with tempfile.TemporaryDirectory() as td:

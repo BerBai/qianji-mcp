@@ -6,21 +6,28 @@ name: Manual release
 # - PATCH：向后兼容的问题修复
 #
 # 重要：在来源/授权 P0 解决前，本 workflow 不再由 push main 自动触发。
-# 只能在 Actions 页面手动运行。正常发版时 pyproject.toml 版本必须尚未打过 tag；
-# 恢复发布时填写已存在的 tag，workflow 会从该 tag 重建并补齐缺失资产。
+# 只能在 Actions 页面手动运行。
 #
-# 正常流程：手动运行（tag 留空）→ 测试/构建/校验 → 将 [Unreleased] 转为
-# 目标版本并插入新的空 [Unreleased] → 提交 __init__/CHANGELOG、打 tag、推送
-# → 创建 draft release → 上传并校验资产 → 发布 Release。
+# 正常发布（branch protection 下）：
+# 1. 通过 PR 将 pyproject.toml、qianji_mcp/__init__.py、CHANGELOG.md 的版本更新
+#    合并到 main；三处版本必须一致。
+# 2. 在 main 上手动运行，tag 留空。
+# 3. build job 校验版本、运行测试、构建并校验 wheel/sdist/SHA256SUMS。
+# 4. release environment 独立审批后，在同一个已合并 commit 上创建 annotated tag，
+#    只推送 tag，不直接推送 main，也不在 release workflow 中改版本文件。
+# 5. 创建 draft release，上传并校验资产；全部通过后才发布 draft。
 #
-# 恢复流程：手动运行并填写已存在的 tag（例如 v0.11.1）→ 从 tag 重建、校验
-# → 补建 draft/release 并补传缺失资产，不会改写 tag 或 main。
+# 恢复发布：
+# - 只接受指向 origin/main 祖先的 annotated tag；tag、pyproject.toml、__init__.py
+#   三处版本必须一致。
+# - 只能补建/修复 draft release。已 published 的 release 资产不可删除或替换；
+#   请发布新版本，或走独立的 break-glass 流程并留下审计记录。
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "恢复模式：已存在、待补建或补传资产的 tag（如 v0.11.1）；正常发版留空"
+        description: "恢复模式：已存在且指向 origin/main 祖先的 annotated tag（如 v1.2.3）；正常发版留空"
         required: false
         type: string
       confirm_source_review:
@@ -61,13 +68,25 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Fetch release refs
+        run: |
+          set -euo pipefail
+          git fetch --force --prune origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/tags/*:refs/tags/*'
+
       - name: Checkout recovery tag
         if: inputs.tag != ''
         env:
           RECOVERY_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
           git check-ref-format "refs/tags/$RECOVERY_TAG"
           git rev-parse --verify "refs/tags/$RECOVERY_TAG^{commit}" >/dev/null
+          if [ "$(git cat-file -t "refs/tags/$RECOVERY_TAG")" != "tag" ]; then
+            echo "Recovery tag must be annotated: $RECOVERY_TAG" >&2
+            exit 1
+          fi
           git checkout --detach "refs/tags/$RECOVERY_TAG"
 
       - name: Set up Python
@@ -80,7 +99,9 @@ jobs:
         env:
           RECOVERY_TAG: ${{ inputs.tag }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
+          set -euo pipefail
           python - <<'PY'
           import os
           import re
@@ -96,49 +117,98 @@ jobs:
               rf"(?:-{prerelease}(?:\.{prerelease})*)?"
               rf"(?:\+{build}(?:\.{build})*)?$"
           )
+
+          def git(*args, check=True):
+              return subprocess.run(
+                  ["git", *args],
+                  check=check,
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+              )
+
+          def git_text(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          with Path("pyproject.toml").open("rb") as fh:
+              project_version = str(tomllib.load(fh)["project"]["version"])
+
+          init_text = Path("qianji_mcp/__init__.py").read_text(encoding="utf-8")
+          init_matches = re.findall(r'(?m)^[ \t]*__version__\s*=\s*"([^"]+)"$', init_text)
+          if len(init_matches) != 1:
+              raise SystemExit(
+                  f"qianji_mcp/__init__.py 必须恰好包含一个字面量 __version__，实际 {init_matches!r}"
+              )
+          init_version = init_matches[0]
+
           recovery_tag = os.environ.get("RECOVERY_TAG", "").strip()
           recovery = bool(recovery_tag)
-
           if recovery:
               if not recovery_tag.startswith("v"):
                   raise SystemExit("恢复 tag 必须形如 v1.2.3")
               version = recovery_tag[1:]
+              tag = recovery_tag
           else:
-              with Path("pyproject.toml").open("rb") as fh:
-                  project = tomllib.load(fh)["project"]
-              version = str(project["version"])
+              version = project_version
+              tag = f"v{version}"
 
           if not semver.fullmatch(version):
               raise SystemExit(f"pyproject/tag 版本不是严格 SemVer：{version!r}")
+          if project_version != init_version:
+              raise SystemExit(
+                  "版本不一致：pyproject.toml="
+                  f"{project_version!r}，qianji_mcp/__init__.py={init_version!r}"
+              )
+          if version != project_version:
+              raise SystemExit(
+                  f"tag 版本 {version!r} 与 pyproject.toml {project_version!r} 不一致"
+              )
 
-          tag = f"v{version}"
-          if recovery and tag != recovery_tag:
-              raise SystemExit("恢复 tag 与版本不一致")
-          if not recovery:
-              if os.environ.get("GITHUB_REF_NAME") != "main":
-                  raise SystemExit("正常发版必须从 main 分支手动触发；恢复模式请填写已有 tag")
-              exists = subprocess.run(
-                  ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-              ).returncode == 0
-              should_release = not exists
-          else:
-              tag_commit = subprocess.check_output(
-                  ["git", "rev-parse", f"{tag}^{{commit}}"], text=True
-              ).strip()
-              head_commit = subprocess.check_output(
-                  ["git", "rev-parse", "HEAD"], text=True
-              ).strip()
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          version_header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)", re.M)
+          matches = list(version_header.finditer(changelog))
+          if len(matches) != 1:
+              raise SystemExit(
+                  f"CHANGELOG.md 必须恰好包含一个 [{version}] 小节，实际 {len(matches)} 个"
+              )
+          next_header = re.search(r"^## \[", changelog[matches[0].end():], re.M)
+          section_end = matches[0].end() + (next_header.start() if next_header else len(changelog))
+          if not changelog[matches[0].end():section_end].strip():
+              raise SystemExit(f"CHANGELOG.md 的 [{version}] 小节为空")
+
+          if recovery:
+              tag_object = git_text("cat-file", "-t", f"refs/tags/{tag}")
+              if tag_object != "tag":
+                  raise SystemExit(f"恢复 tag 必须是 annotated tag（实际对象类型：{tag_object}）")
+              tag_commit = git_text("rev-parse", f"{tag}^{{commit}}")
+              head_commit = git_text("rev-parse", "HEAD")
               if tag_commit != head_commit:
                   raise SystemExit("恢复 tag 未指向当前 checkout")
-              should_release = True
+              ancestor = git("merge-base", "--is-ancestor", tag_commit, "origin/main", check=False)
+              if ancestor.returncode != 0:
+                  raise SystemExit("恢复 tag 必须指向 origin/main 的祖先提交")
+              signature = subprocess.run(
+                  ["git", "verify-tag", f"refs/tags/{tag}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              signature_note = "verified" if signature.returncode == 0 else "not signed/verified"
+              print(f"Recovery tag {tag}: annotated, signature {signature_note}")
+          else:
+              if os.environ.get("GITHUB_REF_TYPE") != "branch" or os.environ.get("GITHUB_REF_NAME") != "main":
+                  raise SystemExit("正常发版必须从 main 分支手动触发；恢复模式请填写已有 annotated tag")
+              if git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0:
+                  raise SystemExit(f"tag 已存在，拒绝重复发布：{tag}")
+              head_commit = git_text("rev-parse", "HEAD")
+              origin_main = git_text("rev-parse", "origin/main")
+              if head_commit != origin_main:
+                  raise SystemExit(
+                      "正常发版要求当前 checkout 等于 origin/main；请先合并版本 PR，再重新触发"
+                  )
 
-          commit_sha = subprocess.check_output(
-              ["git", "rev-parse", "HEAD"], text=True
-          ).strip()
+          commit_sha = git_text("rev-parse", "HEAD")
           values = {
-              "should_release": "true" if should_release else "false",
+              "should_release": "true",
               "recovery": "true" if recovery else "false",
               "version": version,
               "tag": tag,
@@ -148,77 +218,18 @@ jobs:
           with open(output, "a", encoding="utf-8") as fh:
               for key, value in values.items():
                   fh.write(f"{key}={value}\n")
-          print(f"release={should_release} recovery={recovery} tag={tag}")
+          print(f"release={tag} recovery={recovery} commit={commit_sha} version={version}")
           PY
-
-      - name: Validate release tag ref
-        if: steps.plan.outputs.should_release == 'true'
-        env:
-          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
-        run: git check-ref-format "refs/tags/$RELEASE_TAG"
-
-      - name: Sync __init__ version
-        if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.recovery != 'true'
-        env:
-          NEXT_VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          sed -i -E "s/^([[:space:]]*)__version__ = \".*\"/\1__version__ = \"$NEXT_VERSION\"/" qianji_mcp/__init__.py
-          python - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          expected = os.environ["NEXT_VERSION"]
-          text = Path("qianji_mcp/__init__.py").read_text(encoding="utf-8")
-          matches = re.findall(r'(?m)^[ \t]*__version__ = "([^"]+)"$', text)
-          if matches != [expected]:
-              raise SystemExit(f"__version__ 同步失败：期望 {expected!r}，实际 {matches!r}")
-          print(f"__version__ synced to {expected}")
-          PY
-
-      - name: Promote [Unreleased] in CHANGELOG
-        if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.recovery != 'true'
-        env:
-          NEXT_VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          python - <<'PY'
-          import datetime
-          import os
-          import re
-          from pathlib import Path
-
-          version = os.environ["NEXT_VERSION"]
-          path = Path("CHANGELOG.md")
-          text = path.read_text(encoding="utf-8")
-          version_header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)", re.M)
-          unreleased_header = re.compile(r"^## \[Unreleased\][^\n]*$", re.M)
-
-          if version_header.search(text):
-              raise SystemExit(f"CHANGELOG 已存在 {version} 小节；请先手工核对版本号")
-          matches = list(unreleased_header.finditer(text))
-          if len(matches) != 1:
-              raise SystemExit(f"CHANGELOG 必须恰好有一个 [Unreleased] 小节，实际 {len(matches)} 个")
-
-          today = datetime.date.today().isoformat()
-          match = matches[0]
-          replacement = f"## [Unreleased]\n\n## [{version}] - {today}\n"
-          path.write_text(text[:match.start()] + replacement + text[match.end():], encoding="utf-8")
-          print(f"CHANGELOG: [Unreleased] -> [{version}] - {today}")
-          PY
-          sed -n '1,35p' CHANGELOG.md
 
       - name: Install pinned build tools
-        if: steps.plan.outputs.should_release == 'true'
         run: |
-          python -m pip install --disable-pip-version-check \
-            "build==1.3.0" \
-            "twine==6.1.0" \
-            "setuptools==82.0.0"
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --no-input ".[dev]"
           python -m pip check
 
       - name: Verify pinned build tool versions
-        if: steps.plan.outputs.should_release == 'true'
         run: |
+          set -euo pipefail
           python - <<'PY'
           from importlib.metadata import version
 
@@ -234,34 +245,72 @@ jobs:
               print(f"{package}=={got}")
           PY
 
+      - name: Run actionlint in release pipeline
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION=1.7.12
+          ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o /tmp/actionlint.tar.gz
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color
+
+      - name: Run secret scan in release pipeline
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION=8.30.1
+          GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --no-git --redact --verbose --exit-code 1
+
       - name: Run offline tests
-        if: steps.plan.outputs.should_release == 'true'
         run: python -m unittest discover -s tests -v
 
       - name: Compile package
-        if: steps.plan.outputs.should_release == 'true'
         run: python -m compileall -q qianji_mcp
 
       - name: Build distributions
-        if: steps.plan.outputs.should_release == 'true'
-        run: python -m build --no-isolation
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          python -m build --no-isolation
 
       - name: Check distributions
-        if: steps.plan.outputs.should_release == 'true'
         run: python -m twine check dist/*
 
-      - name: Generate and verify SHA256SUMS
-        if: steps.plan.outputs.should_release == 'true'
+      - name: Verify distribution set and generate SHA256SUMS
         run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+
+          paths = sorted(Path("dist").iterdir())
+          if any(not path.is_file() for path in paths):
+              raise SystemExit("dist 中不允许出现目录或非普通文件")
+          wheels = [path.name for path in paths if path.suffix == ".whl"]
+          sdists = [path.name for path in paths if path.name.endswith(".tar.gz")]
+          names = {path.name for path in paths}
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit(f"dist 必须恰好包含一个 wheel 和一个 sdist，实际 {sorted(names)}")
+          if names != set(wheels + sdists):
+              raise SystemExit(f"dist 包含非预期文件：{sorted(names - set(wheels + sdists))}")
+          print(f"Distribution set verified: {wheels[0]}, {sdists[0]}")
+          PY
           cd dist
           sha256sum -- *.whl *.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Install wheel and smoke test entry points
-        if: steps.plan.outputs.should_release == 'true'
         run: |
+          set -euo pipefail
           python -m venv .release-smoke
-          .release-smoke/bin/python -m pip install --disable-pip-version-check dist/*.whl
+          .release-smoke/bin/python -m pip install --disable-pip-version-check --no-input --no-deps dist/*.whl
           .release-smoke/bin/python -m pip check
           .release-smoke/bin/qianji --help >/dev/null
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-smoke","version":"0"}}}' \
@@ -277,11 +326,12 @@ jobs:
           print("MCP initialize smoke test passed")
           PY
 
-      - name: Install sdist and smoke test entry points
-        if: steps.plan.outputs.should_release == 'true'
+      - name: Install sdist without build isolation and smoke test entry points
         run: |
+          set -euo pipefail
           python -m venv .release-sdist-smoke
-          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check dist/*.tar.gz
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input "setuptools==82.0.0"
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input --no-build-isolation --no-deps dist/*.tar.gz
           .release-sdist-smoke/bin/python -m pip check
           .release-sdist-smoke/bin/qianji --help >/dev/null
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-sdist-smoke","version":"0"}}}' \
@@ -298,15 +348,15 @@ jobs:
           PY
 
       - name: Prepare release bundle
-        if: steps.plan.outputs.should_release == 'true'
         run: |
+          set -euo pipefail
+          rm -rf release-artifacts
           mkdir -p release-artifacts/dist
           cp dist/* release-artifacts/dist/
           cp qianji_mcp/__init__.py release-artifacts/__init__.py
           cp CHANGELOG.md release-artifacts/CHANGELOG.md
 
       - name: Upload verified release bundle
-        if: steps.plan.outputs.should_release == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
@@ -328,6 +378,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
     steps:
       - name: Checkout release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -343,64 +394,161 @@ jobs:
 
       - name: Restore verified release files
         run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
           cp release-artifacts/__init__.py qianji_mcp/__init__.py
           cp release-artifacts/CHANGELOG.md CHANGELOG.md
-          mkdir -p dist
           cp release-artifacts/dist/* dist/
+
+      - name: Verify downloaded release bundle
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          cd ..
+          python - <<'PY'
+          import email.parser
+          import hashlib
+          import os
+          import re
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          dist = Path("dist")
+          paths = sorted(path for path in dist.iterdir())
+          if any(not path.is_file() for path in paths):
+              raise SystemExit("Downloaded artifact contains non-files")
+
+          sums = {}
+          for line in (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              if not line.strip():
+                  continue
+              digest, name = line.split(maxsplit=1)
+              sums[name.lstrip("*")] = digest
+          names = {path.name for path in paths}
+          if names != set(sums) | {"SHA256SUMS"}:
+              raise SystemExit(f"Downloaded artifact file set mismatch: {sorted(names)}")
+
+          for name, expected in sums.items():
+              path = dist / name
+              actual = hashlib.sha256(path.read_bytes()).hexdigest()
+              if actual != expected:
+                  raise SystemExit(f"Downloaded artifact checksum mismatch for {name}")
+
+          def metadata_version(text):
+              message = email.parser.Parser().parsestr(text)
+              if message.get("Name", "").lower() != "qianji-mcp":
+                  raise SystemExit(f"Unexpected distribution Name: {message.get('Name')!r}")
+              return message.get("Version")
+
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit("Downloaded artifact must contain exactly one wheel and one sdist")
+
+          with zipfile.ZipFile(wheels[0]) as archive:
+              metadata = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+              if len(metadata) != 1:
+                  raise SystemExit(f"Wheel metadata count is not 1: {metadata!r}")
+              wheel_version = metadata_version(archive.read(metadata[0]).decode("utf-8"))
+
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              metadata = [
+                  member
+                  for member in archive.getmembers()
+                  if re.fullmatch(r"[^/]+/PKG-INFO", member.name)
+              ]
+              if len(metadata) != 1:
+                  raise SystemExit(f"Sdist metadata count is not 1: {[m.name for m in metadata]!r}")
+              extracted = archive.extractfile(metadata[0])
+              if extracted is None:
+                  raise SystemExit("Sdist PKG-INFO is not readable")
+              sdist_version = metadata_version(extracted.read().decode("utf-8"))
+
+          if wheel_version != version or sdist_version != version:
+              raise SystemExit(
+                  "Distribution metadata version mismatch: "
+                  f"expected={version!r} wheel={wheel_version!r} sdist={sdist_version!r}"
+              )
+          print(f"Verified downloaded bundle metadata version {version} and SHA256SUMS")
+          PY
 
       - name: Validate release commit and tag
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
-          NEXT_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
           RECOVERY: ${{ needs.build.outputs.recovery }}
         run: |
-          git fetch --tags --force origin
+          set -euo pipefail
+          git fetch --force --prune origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/tags/*:refs/tags/*'
           git check-ref-format "refs/tags/$RELEASE_TAG"
           python - <<'PY'
           import os
           import re
+          import tomllib
           from pathlib import Path
 
-          expected = os.environ["NEXT_VERSION"]
+          expected = os.environ["RELEASE_VERSION"]
+          with Path("pyproject.toml").open("rb") as fh:
+              project_version = str(tomllib.load(fh)["project"]["version"])
           text = Path("qianji_mcp/__init__.py").read_text(encoding="utf-8")
-          matches = re.findall(r'(?m)^[ \t]*__version__ = "([^"]+)"$', text)
-          if matches != [expected]:
-              raise SystemExit(f"发布包版本校验失败：期望 {expected!r}，实际 {matches!r}")
+          matches = re.findall(r'(?m)^[ \t]*__version__\s*=\s*"([^"]+)"$', text)
+          if matches != [expected] or project_version != expected:
+              raise SystemExit(
+                  "发布包版本校验失败："
+                  f"expected={expected!r} pyproject={project_version!r} init={matches!r}"
+              )
           PY
           if [ "$RECOVERY" = "true" ]; then
+            if [ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != "tag" ]; then
+              echo "Recovery tag must be annotated: $RELEASE_TAG" >&2
+              exit 1
+            fi
             test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-            echo "Recovery mode: existing tag $RELEASE_TAG will not be moved."
+            git merge-base --is-ancestor HEAD origin/main
+            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/main and will not be moved."
           else
             if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
               echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
               exit 1
             fi
+            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+            echo "Normal release: current commit equals origin/main; tag will be created after environment approval."
           fi
 
-      - name: Commit, tag and push release
+      - name: Create and push annotated tag
         if: needs.build.outputs.recovery != 'true'
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
+            echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add qianji_mcp/__init__.py CHANGELOG.md
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: release $RELEASE_TAG [skip ci]"
-          fi
-          git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
-          git push --atomic origin "HEAD:main" "refs/tags/$RELEASE_TAG"
+          git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG" "$(git rev-parse HEAD)"
+          git push origin "refs/tags/$RELEASE_TAG"
 
       - name: Extract release notes from CHANGELOG
         env:
-          NEXT_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
+          set -euo pipefail
           python - <<'PY'
           import os
           import re
           from pathlib import Path
 
-          version = os.environ["NEXT_VERSION"]
+          version = os.environ["RELEASE_VERSION"]
           lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
           header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)")
           starts = [i for i, line in enumerate(lines) if header.match(line)]
@@ -420,17 +568,23 @@ jobs:
           test -s /tmp/release-notes.md
           sed -n '1,30p' /tmp/release-notes.md
 
-      - name: Create draft release or verify existing release
+      - name: Create draft release or verify existing draft
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RECOVERY: ${{ needs.build.outputs.recovery }}
         run: |
+          set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             if [ "$RECOVERY" != "true" ]; then
               echo "Refusing to reuse an existing release during normal release mode: $RELEASE_TAG" >&2
               exit 1
             fi
-            echo "Recovery mode: completing existing release $RELEASE_TAG"
+            is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')
+            if [ "$is_draft" != "true" ]; then
+              echo "Published release $RELEASE_TAG is immutable; publish a new version or use a break-glass process." >&2
+              exit 1
+            fi
+            echo "Recovery mode: completing existing draft release $RELEASE_TAG"
           else
             gh release create "$RELEASE_TAG" \
               --draft \
@@ -439,11 +593,12 @@ jobs:
               --notes-file /tmp/release-notes.md
           fi
 
-      - name: Upload or repair release assets by SHA256
+      - name: Upload or verify release assets by SHA256
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RECOVERY: ${{ needs.build.outputs.recovery }}
         run: |
+          set -euo pipefail
           python - <<'PY'
           import hashlib
           import json
@@ -454,6 +609,7 @@ jobs:
 
           tag = os.environ["RELEASE_TAG"]
           recovery = os.environ.get("RECOVERY") == "true"
+          dist = Path("dist")
 
           def sha256(path):
               digest = hashlib.sha256()
@@ -461,6 +617,36 @@ jobs:
                   for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                       digest.update(chunk)
               return digest.hexdigest()
+
+          def read_sums():
+              sums = {}
+              for line in (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+                  if not line.strip():
+                      continue
+                  digest, name = line.split(maxsplit=1)
+                  sums[name.lstrip("*")] = digest
+              return sums
+
+          local_hashes = {path.name: sha256(path) for path in dist.iterdir() if path.is_file()}
+          sums = read_sums()
+          if set(local_hashes) != set(sums) | {"SHA256SUMS"}:
+              raise SystemExit(f"Local dist file set mismatch: {sorted(local_hashes)}")
+          for name, expected in sums.items():
+              if local_hashes[name] != expected:
+                  raise SystemExit(f"Local SHA256SUMS mismatch for {name}")
+
+          def release_is_draft():
+              output = subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "isDraft"],
+                  text=True,
+              )
+              return json.loads(output)["isDraft"]
+
+          def ensure_draft():
+              if not release_is_draft():
+                  raise SystemExit(
+                      f"Published release {tag} is immutable; refusing to add, delete, or replace assets"
+                  )
 
           def remote_assets():
               output = subprocess.check_output(
@@ -491,56 +677,69 @@ jobs:
 
           with tempfile.TemporaryDirectory() as tmp:
               tmpdir = Path(tmp)
-              for local in sorted(Path("dist").iterdir()):
+              remote = remote_assets()
+              unexpected = set(remote) - set(local_hashes)
+              if unexpected:
+                  raise SystemExit(
+                      f"Release {tag} contains unexpected assets: {sorted(unexpected)}; "
+                      "refusing to publish an incomplete or ambiguous asset set"
+                  )
+
+              for local in sorted(dist.iterdir()):
                   if not local.is_file():
                       continue
-                  remote = remote_assets().get(local.name)
-                  if remote is not None:
+                  remote_asset = remote.get(local.name)
+                  local_hash = local_hashes[local.name]
+                  if remote_asset is not None:
                       remote_path = download(local.name, tmpdir)
-                      local_hash = sha256(local)
                       remote_hash = sha256(remote_path)
-                      if local_hash != remote_hash:
+                      if remote_hash != local_hash:
                           if not recovery:
                               raise SystemExit(
                                   f"Asset content mismatch for {local.name}: "
                                   f"local={local_hash} remote={remote_hash}; recovery mode is required"
                               )
-                          print(f"Replacing mismatched asset in recovery mode: {local.name}")
+                          ensure_draft()
+                          print(f"Replacing mismatched asset in draft recovery mode: {local.name}")
                           subprocess.run(
                               ["gh", "release", "delete-asset", tag, local.name, "--yes"],
                               check=True,
                           )
-                          remote = None
+                          remote_asset = None
                       else:
                           print(f"Asset already matches SHA256: {local.name}")
 
-                  if remote is None:
+                  if remote_asset is None:
+                      ensure_draft()
                       print(f"Uploading asset: {local.name}")
                       subprocess.run(["gh", "release", "upload", tag, str(local)], check=True)
 
-              expected = {
-                  path.name: sha256(path)
-                  for path in Path("dist").iterdir()
-                  if path.is_file()
-              }
-              for name, local_hash in expected.items():
+              final_remote = remote_assets()
+              if set(final_remote) != set(local_hashes):
+                  raise SystemExit(
+                      f"Release asset set mismatch: expected={sorted(local_hashes)} "
+                      f"remote={sorted(final_remote)}"
+                  )
+              for name, expected in local_hashes.items():
                   remote_path = download(name, tmpdir)
                   remote_hash = sha256(remote_path)
-                  if remote_hash != local_hash:
+                  if remote_hash != expected:
                       raise SystemExit(
                           f"Release asset verification failed for {name}: "
-                          f"local={local_hash} remote={remote_hash}"
+                          f"expected={expected} remote={remote_hash}"
                       )
-              print(f"Verified {len(expected)} release assets by SHA256")
+              print(f"Verified {len(local_hashes)} release assets against SHA256SUMS")
           PY
 
       - name: Publish draft release
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
+          set -euo pipefail
           if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
             gh release edit "$RELEASE_TAG" --draft=false
             echo "Published draft release $RELEASE_TAG"
           else
-            echo "Release $RELEASE_TAG is already published"
+            echo "Release $RELEASE_TAG is already published; refusing to mutate it" >&2
+            exit 1
           fi

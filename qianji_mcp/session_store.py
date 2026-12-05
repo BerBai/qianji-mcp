@@ -89,20 +89,32 @@ def _write_json(path, data):
         os.chmod(directory, 0o700)
     except OSError as exc:
         _warn(f"无法将会话目录权限设为 0700：{directory}（{exc}）")
+        raise OSError(
+            f"会话目录权限无法设为 0700，拒绝写入敏感会话：{directory}"
+        ) from exc
     fd, tmp = tempfile.mkstemp(
         prefix=os.path.basename(path) + ".", dir=directory)
+    replaced = False
     try:
         try:
             os.chmod(tmp, 0o600)
         except OSError as exc:
             _warn(f"无法将临时会话文件权限设为 0600：{tmp}（{exc}）")
+            raise OSError(
+                f"临时会话文件权限无法设为 0600，拒绝写入：{tmp}"
+            ) from exc
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
             fh.write(json.dumps(data, ensure_ascii=False))
         os.replace(tmp, path)
+        replaced = True
         try:
             os.chmod(path, 0o600)
         except OSError as exc:
             _warn(f"无法将会话文件权限设为 0600：{path}（{exc}）")
+            raise OSError(
+                f"会话文件权限无法设为 0600，拒绝保留：{path}"
+            ) from exc
         try:
             mode = stat.S_IMODE(os.lstat(path).st_mode)
         except OSError as exc:
@@ -122,6 +134,11 @@ def _write_json(path, data):
             os.unlink(tmp)
         except OSError:
             pass
+        if replaced:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         raise
 
 
