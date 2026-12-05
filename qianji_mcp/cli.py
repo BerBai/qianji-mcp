@@ -351,19 +351,17 @@ def emit(args, payload, human_text):
 
 def cmd_status(client, args):
     init = client.client_init()
-    user = init.get("userinfo") or {}
     configs = init.get("userconfigs") or {}
     books = [
         {"bookid": str(b.get("bookid")), "name": b.get("name")}
         for b in init.get("books", []) if isinstance(b, dict)
     ]
     lines = [
-        f"账号：{user.get('name')}（uid={user.get('id')}）",
+        "已登录",
         f"主币种：{configs.get('mcurrency')}",
         f"账本 {len(books)} 个：",
     ] + [f" - {b['name']}（bookid={b['bookid']}）" for b in books]
-    emit(args, {"logged_in": True, "user_name": user.get("name"),
-                "uid": str(user.get("id")), "main_currency": configs.get("mcurrency"),
+    emit(args, {"logged_in": True, "main_currency": configs.get("mcurrency"),
                 "books": books, "book_count": len(books)}, "\n".join(lines))
     return 0
 
