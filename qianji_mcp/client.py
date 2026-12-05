@@ -2958,16 +2958,19 @@ class QianjiClient:
         return {"task_id": str(task_id), "deleted": True, "verified": True}
 
     def reset_repeat_count(self, task_id):
-        """重置周期任务计数（/repeat_task/resetcount {did}）。"""
-        self._require_member("周期记账")
-        if self._find_repeat_task(task_id) is None:
-            raise QianjiError("REPEAT_NOT_FOUND", "周期任务不存在")
-        data = self.call("/repeat_task/resetcount", {"did": str(task_id)})
-        after = self._find_repeat_task(task_id)
-        if after is None:
-            raise QianjiError("WRITE_UNCONFIRMED", "重置已提交，但回拉不到该周期任务")
-        return {"task_id": str(task_id), "result": data, "task": after,
-                "verified": True}
+        """重置周期任务计数——已知限制，不发请求直接报错。
+
+        定性（2026-12-05 全量实测坐实）：/repeat_task/resetcount 在
+        生产服务端未注册，请求被明确拒绝（Action 'resetcount' was
+        not found on handler 'repeat_task'），与 /import/packbills
+        同类的死端点。故客户端侧直接抛 UNSUPPORTED；待从 App 抓到
+        正确 action 名后再恢复本方法。
+        """
+        raise QianjiError(
+            "UNSUPPORTED",
+            "重置周期任务计数是已知限制：/repeat_task/resetcount 在生产"
+            "服务端未注册该 action（2026-12-05 实测被明确拒绝），无法"
+            "经本工具执行；如需重置请在钱迹 App 内操作。")
 
     # ---------- 分期写操作 ----------
     # 费率分摊方式（Installment 常量，实际请求字段实证）：
@@ -3906,7 +3909,12 @@ class QianjiClient:
         return require_list(data, "list")
 
     def _paged_list(self, path, extra=None):
+        """分页列表拉取。服务端部分端点忽略 page 参数、每页回同一批
+        数据（2026-12-05 实测 /repeat_task/list），故按 id 去重、
+        整页无新 id 即停，避免同一行重复多份、也避免打满 50 页
+        放大频控风险。无 id 的行按整行指纹去重。"""
         rows = []
+        seen = set()
         for page in range(1, 51):
             body = {"page": str(page)}
             if extra:
@@ -3915,7 +3923,18 @@ class QianjiClient:
             batch = require_list(data, "list")
             if not batch:
                 break
-            rows.extend(batch)
+            fresh = []
+            for row in batch:
+                if isinstance(row, dict) and row.get("id") is not None:
+                    key = str(row.get("id"))
+                else:
+                    key = json.dumps(row, sort_keys=True, ensure_ascii=False)
+                if key not in seen:
+                    seen.add(key)
+                    fresh.append(row)
+            rows.extend(fresh)
+            if not fresh:
+                break
         return rows
 
     def list_repeat_tasks(self):
@@ -3923,8 +3942,26 @@ class QianjiClient:
         return self._paged_list("/repeat_task/list")
 
     def list_installments(self):
-        """分期计划列表（/installment/list，只读）。"""
-        return self._paged_list("/installment/list", {"did": "-1"})
+        """分期计划列表（/installment/list，只读）。
+
+        口径（2026-12-05 实测纠正）：服务端按**资产 id** 返回计划
+        （did=某信用卡资产 id 时回该卡的计划），did="-1" 恒为空。
+        故遍历全部信用卡资产（type=2）逐个查询后按计划 id 合并去重。
+        """
+        rows = []
+        seen = set()
+        for asset in self.list_assets():
+            if str(asset.get("type")) != "2":
+                continue
+            for row in self._paged_list("/installment/list",
+                                        {"did": str(asset.get("id"))}):
+                key = str(row.get("id")) if isinstance(row, dict) else None
+                if key is not None:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                rows.append(row)
+        return rows
 
     # ---------- 标签（全套） ----------
     def _ensure_tag_enabled(self):

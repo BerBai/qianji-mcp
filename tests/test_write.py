@@ -121,6 +121,7 @@ class FakeServer:
         ]
         self.saving_plans = []
         self.repeat_tasks = []
+        self.list_ignores_page = False
         self.installments = []
         self.budgets = {}
         self.deposits = {}
@@ -316,7 +317,8 @@ class FakeServer:
                 "result": {"trans": str(trans), "bills": "0"}}})
         if path == "/repeat_task/list":
             page = form.get("page", ["1"])[0]
-            rows = self.repeat_tasks if page == "1" else []
+            rows = self.repeat_tasks if (page == "1"
+                                         or self.list_ignores_page) else []
             return json.dumps({"ec": 200, "data": {"list": rows}})
         if path == "/repeat_task/toggle":
             for t in self.repeat_tasks:
@@ -372,6 +374,11 @@ class FakeServer:
         if path == "/installment/list":
             page = form.get("page", ["1"])[0]
             rows = self.installments if page == "1" else []
+            did = form.get("did", [None])[0]
+            if did not in (None, "-1"):
+                # 服务端按资产 id 返回计划；无 assetid 的手造计划视为通用
+                rows = [p for p in rows
+                        if str(p.get("assetid", did)) == str(did)]
             return json.dumps({"ec": 200, "data": {"list": rows}})
         if path == "/installment/delete":
             self.installments = [p for p in self.installments
@@ -1284,10 +1291,42 @@ class PlanOpsTest(unittest.TestCase):
         server.repeat_tasks = [{"id": "rt1", "status": "1", "count": "3"}]
         out = client.toggle_repeat_task("rt1")
         self.assertEqual(str(out["after"]["status"]), "0")
-        out = client.reset_repeat_count("rt1")
-        self.assertEqual(str(out["task"]["count"]), "0")
+        # 重置计数：服务端未注册 resetcount action（2026-12-05 实测），
+        # 客户端按已知限制直接抛 UNSUPPORTED、不发请求
+        calls_before = list(server.calls)
+        with self.assertRaises(QianjiError) as ctx:
+            client.reset_repeat_count("rt1")
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        self.assertEqual(server.calls, calls_before)
         out = client.delete_repeat_task("rt1")
         self.assertTrue(out["deleted"])
+
+    def test_paged_list_dedupes_when_server_ignores_page(self):
+        # 2026-12-05 实测回归：服务端忽略 page、每页回同一批数据时，
+        # 列表须按 id 去重且整页无新 id 即停（否则 1 个任务变 50 份、
+        # 还白打 50 次请求）
+        client, server = server_client([])
+        server.repeat_tasks = [{"id": "rt1", "status": "1"},
+                               {"id": "rt2", "status": "1"}]
+        server.list_ignores_page = True
+        out = client.list_repeat_tasks()
+        self.assertEqual([t["id"] for t in out], ["rt1", "rt2"])
+        self.assertEqual(server.calls.count("/repeat_task/list"), 2)
+
+    def test_list_installments_queries_per_credit_asset(self):
+        # 2026-12-05 实测回归：/installment/list 按资产 id 返回计划，
+        # did="-1" 恒空；须遍历信用卡资产逐个查并合并
+        client, server = server_client([])
+        _seed_credit_asset(server, asset_id="3001")
+        _seed_credit_asset(server, asset_id="3002")
+        _seed_credit_asset(server, asset_id="3003", asset_type="1")
+        server.installments = [
+            {"id": "in-a", "assetid": "3001"},
+            {"id": "in-b", "assetid": "3002"},
+            {"id": "in-c", "assetid": "3003"},
+        ]
+        out = client.list_installments()
+        self.assertEqual(sorted(p["id"] for p in out), ["in-a", "in-b"])
 
     def test_installment_delete_prepay(self):
         client, server = server_client([])
@@ -2432,7 +2471,6 @@ class EntitlementGateTest(unittest.TestCase):
                 "-1", "10", "1.00", "month", [1], "2027-01-01")),
             ("周期记账", lambda c: c.toggle_repeat_task("rt1")),
             ("周期记账", lambda c: c.delete_repeat_task("rt1")),
-            ("周期记账", lambda c: c.reset_repeat_count("rt1")),
             ("多账本", lambda c: c.set_book_hidden("100", True)),
             ("多账本", lambda c: c.reorder_books(["100", "-1"])),
             ("共享账本", lambda c: c.book_members("-1")),
