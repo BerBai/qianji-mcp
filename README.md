@@ -284,9 +284,9 @@ python3 -m unittest discover -s tests -v
 - 正常发布不再在 workflow 中直接提交或 push `main`。版本变更应通过一个 release PR 同时更新 `pyproject.toml`、`qianji_mcp/__init__.py` 和 `CHANGELOG.md`；合并后在 `main` 手动触发，审批通过才在同一个已合并 commit 上创建 annotated tag。
 - 恢复发布只接受指向 `origin/main` 祖先的 annotated tag，并要求 tag、`pyproject.toml`、`__init__.py` 三处版本一致。只有 draft release 允许补建/修复；已 published 的资产不可删除或替换，必须发新版本或走独立 break-glass 流程。
 - release build 会在发布前重跑 actionlint 和 pinned gitleaks；release job 还会在 `dist` 目录内重新执行 `sha256sum -c SHA256SUMS`，校验 dist 文件集合以及 wheel/sdist 元数据版本，避免只相信本地与远端的相互比较。
-- CodeQL 现在覆盖 `main` 的 pull request、push、每周 schedule 和手动触发；但仓库尚未启用 branch protection，因此 CodeQL、actionlint、secret scan 和 Python 矩阵测试目前还不是强制 required checks。
+- CodeQL 现在覆盖 `main` 的 pull request、push、每周 schedule 和手动触发；`main` 已启用 branch protection，`actionlint`、Secret scan、全部 Python 矩阵和 `Analyze Python` 是强制 required checks。
 - Dependabot security updates 已启用；Actions 当前仍使用 SHA pin，但仓库级 `sha_pinning_required` 尚未强制，允许的 Actions 范围也仍需收紧。
-- `release` environment 当前为 `prevent_self_review=true`、`can_admins_bypass=false`，但 reviewer 只有 `BerBai`，无法形成独立审批；`main` 尚无 branch protection，`v*` tag 也尚无 ruleset。精确的 `gh api` 加固命令见 [CONTRIBUTING.md](CONTRIBUTING.md#repository-protection-runbook)。
+- `release` environment 当前为 `prevent_self_review=true`、`can_admins_bypass=false`，但 reviewer 只有 `BerBai`，仍无法形成独立审批；`main` 已启用 branch protection，`v*` tag ruleset 已禁止删除/移动。独立 release reviewer 仍是待补项。精确的 `gh api` 审计/重应用命令见 [CONTRIBUTING.md](CONTRIBUTING.md#repository-protection-runbook)。
 - 构建工具已精确固定到 `build==1.3.0`、`twine==6.1.0`、`setuptools==82.0.1`，sdist smoke 使用 `--no-build-isolation`；但仍没有 hash lock/`--require-hashes`，这是已知剩余硬化项。Dependabot 当前建议的 `setuptools==84.1.0` 在 2026-12-05 的 PyPI 尚不可安装，因此两个 setuptools 告警继续按上游补丁待发布跟踪，不擅自固定到无法构建的版本。
 
 ## 普通用户与会员权限边界
