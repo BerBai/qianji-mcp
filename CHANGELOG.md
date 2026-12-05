@@ -8,7 +8,7 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 ## [Unreleased]
 
-> 本小节包含不兼容的 MCP 工具面变更。为避免在来源/授权 P0 未解决前触发 release，`pyproject.toml` 暂保持 `0.11.1`；当前发布冻结，release 仅允许通过 GitHub Actions `workflow_dispatch` 手动触发，运行前必须确认来源审查与独立审批。
+> 本小节包含不兼容的 MCP 工具面变更。为避免在来源/授权 P0 未解决前触发 release，`pyproject.toml` 当前为 `0.11.2`；当前发布冻结，release 仅允许通过 GitHub Actions `workflow_dispatch` 手动触发，运行前必须确认来源审查与独立审批。
 
 ### Changed
 
@@ -35,6 +35,11 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 ### Fixed
 
+- CLI 敏感输入边界：禁用 argparse 缩写，拒绝 `--cardno`/`--code` 等 argv 写法并避免错误回显完整卡号；卡包客户端错误统一脱敏；`asset-delete` 仅在资产不存在时才回退借贷解析。
+- 写操作完整性：批量记账部分成功不再报成整批拒绝；写入已接受后的回拉失败保留 accepted/retryable 状态；继承多标签账单编辑前执行权限拦截；异步导入只接受精确 key 匹配。
+- 数据核验与并发：预算全量替换增加范围锁和提交前快照复检；补齐账单/周期任务/卡包字段回拉；删包检查无关账单意外消失；分期查询包含隐藏信用卡。
+- MCP/session：当前会话损坏或权限不安全时 fail closed；日期范围严格校验；stats 输出递归清洗；分类名按账本隔离；JSON-RPC 通知不再返回响应。
+- Release/供应链：构建工具版本改为 pyproject 单一来源并增加 Python 3.9/3.10 无依赖启动回退；完整 bundle manifest 绑定 commit；release 验证与写发布拆分；normal/recovery 均只允许从 `main` 触发。
 - 修正 README 默认工具数、MCP 永久只读/专用 PII/字段白名单/`untrusted_data` 边界、`--json` 适用范围、v0.8.0 发版状态、`statedate` 范围和 pyproject 描述。
 - 清理公开文档中不可访问的资料编号与脚本引用，避免读者依赖仓库外材料。
 - 发布前重新运行全量离线测试并更新测试数量；本小节不固化测试数。
