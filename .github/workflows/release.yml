@@ -236,7 +236,7 @@ jobs:
           expected = {
               "build": "1.3.0",
               "twine": "6.1.0",
-              "setuptools": "82.0.0",
+              "setuptools": "82.0.1",
           }
           for package, want in expected.items():
               got = version(package)
@@ -330,7 +330,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m venv .release-sdist-smoke
-          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input "setuptools==82.0.0"
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input "setuptools==82.0.1"
           .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input --no-build-isolation --no-deps dist/*.tar.gz
           .release-sdist-smoke/bin/python -m pip check
           .release-sdist-smoke/bin/qianji --help >/dev/null
