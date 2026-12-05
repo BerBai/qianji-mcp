@@ -21,6 +21,7 @@ MASKED_CARDNO = "**** **** **** 7890"
 
 class StubClient:
     last_include_sensitive = None
+    last_import_call = None
 
     def client_init(self):
         return {
@@ -107,6 +108,13 @@ class StubClient:
                 "direction": "借入", "loan_status": "1",
                 "finished": True, "verified": True}
 
+    def delete_installment(self, plan_id):
+        return {"plan_id": str(plan_id), "deleted": True, "verified": False,
+                "note": "无法回拉核验"}
+
+    def list_tags(self):
+        return [{"id": "g1", "name": "标签组一", "tags": []}]
+
     def delete_asset(self, asset_id):
         return {"id": str(asset_id), "name": "已结清借贷",
                 "deleted": True, "verified": True}
@@ -155,6 +163,11 @@ class StubClient:
         return {"pack_id": str(pack_id), "deleted": True, "verified": True,
                 "warning": self.DELETE_PACK_WARNING}
 
+    def import_template_file(self, csv_text, **kwargs):
+        type(self).last_import_call = {"csv_text": csv_text, **kwargs}
+        return {"pack_id": "p1", "bill_ids": ["b1"], "verified": True,
+                "format": "legacy7", "pt": 77, "platform": "模板导入"}
+
 
 def run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
@@ -196,6 +209,33 @@ class CliTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("已导出", out)
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_export_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "target.csv")
+            link = os.path.join(d, "bills.csv")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("unchanged")
+            os.symlink(target, link)
+            code, _, err = run_cli(["export", "--month", "2026-11",
+                                    "--file", link])
+            with open(target, encoding="utf-8") as fh:
+                unchanged = fh.read()
+        self.assertEqual(code, 1)
+        self.assertIn("OUTPUT_SYMLINK", err)
+        self.assertEqual(unchanged, "unchanged")
+
+    def test_export_chmod_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bills.csv")
+            with mock.patch.object(cli.os, "chmod",
+                                   side_effect=OSError("denied")):
+                code, _, err = run_cli(["export", "--month", "2026-11",
+                                        "--file", path])
+            exists = os.path.exists(path)
+        self.assertEqual(code, 1)
+        self.assertIn("OUTPUT_PERMISSION", err)
+        self.assertFalse(exists)
 
     def test_stats_all_books_default(self):
         code, out, _ = run_cli(["stats", "--month", "2026-11", "--json"])
@@ -347,11 +387,38 @@ class CliTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["id"], "L2")
 
     def test_loan_finish(self):
-        code, out, _ = run_cli(["loan-finish", "--id", "L1", "--json"])
+        code, out, _ = run_cli(["--yes", "loan-finish", "--id", "L1", "--json"])
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertTrue(payload["finished"])
         self.assertEqual(payload["loan_status"], "1")
+
+    def test_loan_finish_requires_confirmation(self):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+            code, out, err = run_cli(["loan-finish", "--id", "L1", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("CONFIRM_REQUIRED", err)
+
+    def test_installment_delete_unverified_message(self):
+        code, out, _ = run_cli(["--yes", "installment-delete", "--id", "in1"])
+        self.assertEqual(code, 0)
+        self.assertIn("无法回拉核验", out)
+        self.assertNotIn("核验通过", out)
+
+    def test_tag_group_id_wins_and_ambiguous_name_rejected(self):
+        class TagClient(StubClient):
+            def list_tags(self):
+                return [{"id": "same", "name": "重名组", "tags": []},
+                        {"id": "g2", "name": "重名组", "tags": []}]
+
+        client = TagClient()
+        self.assertEqual(cli._resolve_tag_group(client, "same")["id"], "same")
+        with self.assertRaises(QianjiError) as ctx:
+            cli._resolve_tag_group(client, "重名组")
+        self.assertEqual(ctx.exception.code, "TAG_GROUP_AMBIGUOUS")
+        self.assertIn("id=same", ctx.exception.message)
+        self.assertIn("id=g2", ctx.exception.message)
 
     def test_asset_delete_finished_loan_fallback(self):
         # 已结清借贷不在资产列表里，asset-delete 应回退借贷列表解析
@@ -533,6 +600,72 @@ class CliImportUpgradeTest(unittest.TestCase):
         payload = json.loads(out)
         self.assertTrue(payload["deleted"])
         self.assertIn("连带删除", payload["warning"])
+
+    def test_import_file_accepts_known_csv_with_arbitrary_name(self):
+        StubClient.last_import_call = None
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "alipay-export-2026.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("日期,类型,金额,分类,子分类,账户,备注\n"
+                         "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入\n")
+            code, out, _ = run_cli(["--yes", "import-file", "--file", path,
+                                    "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["pack_id"], "p1")
+        self.assertEqual(StubClient.last_import_call["filename"],
+                         "alipay-export-2026.txt")
+
+    def test_import_file_rejects_unknown_before_upload(self):
+        StubClient.last_import_call = None
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "unknown.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("foo,bar\n1,2\n")
+            code, out, err = run_cli(["--yes", "import-file", "--file", path])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("IMPORT_FORMAT", err)
+        self.assertIsNone(StubClient.last_import_call)
+
+    def test_import_file_rejects_symlink(self):
+        StubClient.last_import_call = None
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "target.csv")
+            link = os.path.join(td, "link.csv")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("日期,类型,金额,分类,子分类,账户,备注\n"
+                         "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入\n")
+            os.symlink(target, link)
+            code, _, err = run_cli(["--yes", "import-file", "--file", link])
+        self.assertEqual(code, 1)
+        self.assertIn("IMPORT_FILE_SYMLINK", err)
+        self.assertIsNone(StubClient.last_import_call)
+
+    def test_import_file_requires_confirmation(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bill.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("日期,类型,金额,分类,子分类,账户,备注\n"
+                         "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入\n")
+            with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+                code, out, err = run_cli(["import-file", "--file", path])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("CONFIRM_REQUIRED", err)
+
+    def test_import_template_rejects_symlink_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "target.csv")
+            link = os.path.join(td, "link.csv")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("unchanged")
+            os.symlink(target, link)
+            code, _, err = run_cli(["import-template", "--out", link])
+            with open(target, encoding="utf-8") as fh:
+                unchanged = fh.read()
+        self.assertEqual(code, 1)
+        self.assertIn("OUTPUT_SYMLINK", err)
+        self.assertEqual(unchanged, "unchanged")
 
 
 if __name__ == "__main__":

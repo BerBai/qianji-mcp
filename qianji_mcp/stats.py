@@ -77,11 +77,20 @@ def search_bills_local(bills, categories, keyword, bookid=None,
     return out
 
 
+def _csv_safe_text(value):
+    """防 CSV 公式注入：仅处理文本字段，金额列保持原样。"""
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text
+
+
 def bills_to_csv(bills, categories):
     """纯本地 CSV 导出：返回 CSV 文本（UTF-8 友好，首行表头）。
 
     列与 `qianji import` 的导入格式对齐（date/type/money/category/remark/
     currency/book），另带 id 与本位币金额列，便于核对与再导入。
+    用户可控文本列做公式注入转义；金额/ID 等结构化列不改变原值。
     """
     import csv
     import io
@@ -101,9 +110,10 @@ def bills_to_csv(bills, categories):
             b["id"], bill_date(b["time"]),
             type_words.get(b.get("type"), str(b.get("type"))),
             b["money"], b["money"],
-            names.get(str(b.get("cateid")), ""), b.get("cateid", ""),
-            b.get("remark", ""),
-            (curr or {}).get("ss", "") if curr else "",
+            _csv_safe_text(names.get(str(b.get("cateid")), "")),
+            b.get("cateid", ""),
+            _csv_safe_text(b.get("remark", "")),
+            _csv_safe_text((curr or {}).get("ss", "") if curr else ""),
             str(curr.get("sv", "")) if curr else "",
             b.get("bookid", ""),
         ])

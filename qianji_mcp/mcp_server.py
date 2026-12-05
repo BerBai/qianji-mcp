@@ -4,13 +4,14 @@
 钱迹 MCP：纯 Python 标准库实现 MCP stdio（JSON-RPC），零第三方依赖。
 工具清单见本文件末尾的 TOOLS。默认使用 core 工具集，只暴露常用记账工具；
 设置 QIANJI_MCP_TOOLSET=full 才暴露完整工具集。默认只读；显式设置
-QIANJI_MCP_READ_ONLY=0 才允许写操作。破坏性工具在写模式下还要求
-confirm=true。
+QIANJI_MCP_READ_ONLY=0 才允许写操作。破坏性、账号隐私和低层维护类工具
+仅由 CLI 提供，MCP 永远不列出或执行。
 
 会话来自 session_store.py 管理的 session.json（0600）。未登录时工具返回明确
 错误，不会假装空数据。
 """
 import json
+import math
 import os
 import sys
 from copy import deepcopy
@@ -40,6 +41,8 @@ def _toolset_mode():
 
 
 def _tool_allowed(name):
+    if name in CLI_ONLY_TOOLS:
+        return False
     if _toolset_mode() != "full" and name not in CORE_TOOLS:
         return False
     if _read_only_mode() and name not in READ_ONLY_TOOLS:
@@ -47,63 +50,8 @@ def _tool_allowed(name):
     return True
 
 
-CORE_TOOLS = {
-    "qianji_status",
-    "qianji_books",
-    "qianji_bills",
-    "qianji_categories",
-    "qianji_budget",
-    "qianji_stats",
-    "qianji_assets",
-    "qianji_tags",
-    "qianji_currencies",
-    "qianji_search_bills",
-    "qianji_find_duplicates",
-    "qianji_add_bill",
-    "qianji_add_bills",
-    "qianji_update_bill",
-    "qianji_delete_bill",
-    "qianji_transfer",
-    "qianji_repayment",
-    "qianji_create_refund",
-    "qianji_reimburse_bill",
-}
-
-
-READ_ONLY_TOOLS = {
-    "qianji_status",
-    "qianji_books",
-    "qianji_bills",
-    "qianji_categories",
-    "qianji_budget",
-    "qianji_currencies",
-    "qianji_assets",
-    "qianji_debts",
-    "qianji_saving_plans",
-    "qianji_repeat_tasks",
-    "qianji_installments",
-    "qianji_tags",
-    "qianji_search_bills",
-    "qianji_export_bills_csv",
-    "qianji_find_duplicates",
-    "qianji_category_delete_check",
-    "qianji_category_icons",
-    "qianji_asset_delete_check",
-    "qianji_asset_info",
-    "qianji_asset_types",
-    "qianji_banks",
-    "qianji_book_members",
-    "qianji_book_invite_code",
-    "qianji_book_info_by_code",
-    "qianji_book_types",
-    "qianji_user_cards",
-    "qianji_login_records",
-    "qianji_user_profile",
-    "qianji_stats",
-}
-
-
-DESTRUCTIVE_TOOLS = {
+CLI_ONLY_TOOLS = {
+    # 所有破坏性操作只保留在 CLI；MCP 不接受模型自行确认。
     "qianji_budget_delete",
     "qianji_delete_bill",
     "qianji_finish_loan",
@@ -123,7 +71,79 @@ DESTRUCTIVE_TOOLS = {
     "qianji_delete_installment",
     "qianji_prepay_installment",
     "qianji_delete_user_card",
+    # 高敏隐私、账号级资料和低层维护能力不进入模型上下文。
+    "qianji_user_cards",
+    "qianji_create_user_card",
+    "qianji_update_user_card",
+    "qianji_reorder_user_cards",
+    "qianji_login_records",
+    "qianji_user_profile",
+    "qianji_update_user_profile",
+    "qianji_book_members",
+    "qianji_book_invite_code",
+    "qianji_book_info_by_code",
+    "qianji_export_bills_csv",
+    "qianji_category_icons",
+    "qianji_asset_types",
+    "qianji_banks",
+    "qianji_book_types",
+    "qianji_category_delete_check",
+    "qianji_asset_delete_check",
+    # 第三方账单导入涉及本地文件与上传，只在 CLI 提供。
+    "qianji_import_file",
+    "qianji_import_template",
+    "qianji_import_delete_pack",
+    "qianji_import_platforms",
+    "qianji_import_packs",
+    "qianji_import_pack_bills",
 }
+
+
+CORE_TOOLS = {
+    "qianji_status",
+    "qianji_books",
+    "qianji_bills",
+    "qianji_categories",
+    "qianji_budget",
+    "qianji_stats",
+    "qianji_assets",
+    "qianji_tags",
+    "qianji_currencies",
+    "qianji_search_bills",
+    "qianji_find_duplicates",
+    "qianji_add_bill",
+    "qianji_add_bills",
+    "qianji_update_bill",
+    "qianji_transfer",
+    "qianji_repayment",
+    "qianji_create_refund",
+    "qianji_reimburse_bill",
+} - CLI_ONLY_TOOLS
+
+
+READ_ONLY_TOOLS = {
+    "qianji_status",
+    "qianji_books",
+    "qianji_bills",
+    "qianji_categories",
+    "qianji_budget",
+    "qianji_currencies",
+    "qianji_assets",
+    "qianji_debts",
+    "qianji_saving_plans",
+    "qianji_repeat_tasks",
+    "qianji_installments",
+    "qianji_tags",
+    "qianji_search_bills",
+    "qianji_find_duplicates",
+    "qianji_asset_info",
+    "qianji_stats",
+} - CLI_ONLY_TOOLS
+
+
+# MCP 已不暴露破坏性工具；保留集合和 handle() 中的确认闸门作为纵深防御，
+# 防止以后误把某个破坏性工具重新加入 MCP。
+DESTRUCTIVE_TOOLS = set()
 
 
 def get_client():
@@ -419,9 +439,21 @@ def tool_finish_loan(args):
         raise QianjiError("PARAM", "结清借贷需要借贷名称或 id")
     client = get_client()
     ref = str(args["loan"])
-    for row in client.list_debts():
-        if row["id"] == ref or row.get("name") == ref:
-            return client.finish_loan(row["id"])
+    debts = client.list_debts()
+    # ID 永远优先，避免某个借贷名称恰好等于另一条借贷 ID 时误操作。
+    for row in debts:
+        if str(row.get("id")) == ref:
+            return client.finish_loan(str(row["id"]))
+    matches = [row for row in debts
+               if row.get("name") is not None and str(row.get("name")) == ref]
+    if len(matches) > 1:
+        candidates = [str(row.get("id")) for row in matches]
+        raise QianjiError(
+            "LOAN_AMBIGUOUS",
+            f"借贷名称「{ref}」匹配到多条记录：{', '.join(candidates)}；请改用 id",
+        )
+    if matches:
+        return client.finish_loan(str(matches[0]["id"]))
     raise QianjiError("LOAN_NOT_FOUND", f"找不到借贷「{ref}」")
 
 
@@ -1049,7 +1081,7 @@ TOOLS = [
                 "bookid": {"type": "string"},
                 "from": {"type": "string"},
                 "to": {"type": "string"},
-                "limit": {"type": "integer"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
             },
         },
         "handler": tool_bills,
@@ -1805,7 +1837,7 @@ TOOLS = [
     },
     {
         "name": "qianji_toggle_repeat_task",
-        "description": "开关周期记账任务（写入；任务须先在 App 里创建）。返回切换前后的任务状态",
+        "description": "开关周期记账任务（写入）。任务可通过 qianji_create_repeat_task 创建，也可先在 App 中创建；返回切换前后的任务状态",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string"}},
@@ -2071,6 +2103,10 @@ TOOLS = [
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
+MCP_TOOLS = [t for t in TOOLS if t["name"] not in CLI_ONLY_TOOLS]
+
+_MAX_REQUEST_BYTES = 1024 * 1024
+_MAX_ARRAY_ITEMS = 1000
 
 
 def _tool_annotations(name):
@@ -2112,9 +2148,89 @@ def make_error(message):
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
+def _rpc_error(rid, code, message):
+    return {
+        "jsonrpc": "2.0",
+        "id": rid,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _tool_error(rid, message):
+    return {"jsonrpc": "2.0", "id": rid, "result": make_error(message)}
+
+
+def _validate_value(value, schema, path):
+    """校验 JSON Schema 的顶层类型，并递归校验数组/对象子项。"""
+    expected = schema.get("type")
+    if expected == "boolean":
+        if type(value) is not bool:
+            return f"{path} 必须是布尔值"
+    elif expected == "string":
+        if not isinstance(value, str):
+            return f"{path} 必须是字符串"
+    elif expected == "integer":
+        if type(value) is not int:
+            return f"{path} 必须是整数"
+    elif expected == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"{path} 必须是数字"
+        if isinstance(value, float) and not math.isfinite(value):
+            return f"{path} 必须是有限数字"
+    elif expected == "array":
+        if not isinstance(value, list):
+            return f"{path} 必须是数组"
+        if len(value) > _MAX_ARRAY_ITEMS:
+            return f"{path} 最多允许 {_MAX_ARRAY_ITEMS} 项"
+        item_schema = schema.get("items")
+        if item_schema:
+            for index, item in enumerate(value):
+                error = _validate_value(item, item_schema, f"{path}[{index}]")
+                if error:
+                    return error
+    elif expected == "object":
+        if not isinstance(value, dict):
+            return f"{path} 必须是对象"
+        return _validate_object(value, schema, path)
+    if expected in ("integer", "number"):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        if minimum is not None and value < minimum:
+            return f"{path} 不能小于 {minimum}"
+        if maximum is not None and value > maximum:
+            return f"{path} 不能大于 {maximum}"
+    return None
+
+
+def _validate_object(value, schema, path):
+    required = schema.get("required") or []
+    for key in required:
+        if key not in value:
+            return f"{path}.{key} 为必填项"
+    properties = schema.get("properties") or {}
+    for key, child_schema in properties.items():
+        if key not in value:
+            continue
+        error = _validate_value(value[key], child_schema, f"{path}.{key}")
+        if error:
+            return error
+    return None
+
+
+def _validate_tool_arguments(tool, args):
+    return _validate_value(args, tool["inputSchema"], "arguments")
+
+
 def handle(request):
+    if not isinstance(request, dict):
+        return _rpc_error(None, -32600, "Invalid Request: JSON-RPC 顶层必须是对象")
     method = request.get("method")
     rid = request.get("id")
+    if not isinstance(method, str):
+        return _rpc_error(rid, -32600, "Invalid Request: method 必须是字符串")
+    if "params" in request and not isinstance(request["params"], dict):
+        return _rpc_error(rid, -32602, "Invalid params: params 必须是对象")
+    params = request.get("params", {})
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -2136,90 +2252,110 @@ def handle(request):
             "result": {
                 "tools": [
                     _listed_tool(t)
-                    for t in TOOLS
+                    for t in MCP_TOOLS
                     if _tool_allowed(t["name"])
                 ]
             },
         }
     if method == "tools/call":
-        params = request.get("params") or {}
         name = params.get("name")
-        args = params.get("arguments") or {}
+        if not isinstance(name, str):
+            return _tool_error(rid, "[PARAM] tools/call name 必须是字符串")
+        args = params.get("arguments", {})
+        if not isinstance(args, dict):
+            return _tool_error(rid, "[PARAM] arguments 必须是对象")
+        if name in CLI_ONLY_TOOLS:
+            return _tool_error(
+                rid,
+                f"[CLI_ONLY] {name} 仅由 CLI 提供；MCP 不暴露该工具",
+            )
         tool = TOOL_MAP.get(name)
         if tool is None:
-            return {
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": make_error(f"未知工具：{name}"),
-            }
-        if not isinstance(args, dict):
-            return {
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": make_error("[PARAM] arguments 必须是对象"),
-            }
+            return _tool_error(rid, f"未知工具：{name}")
         if _toolset_mode() != "full" and name not in CORE_TOOLS:
-            return {
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": make_error(
-                    f"[TOOLSET] {name} 不在默认 core 工具集中；"
-                    "如确需使用，请设置 QIANJI_MCP_TOOLSET=full 后重启服务"
-                ),
-            }
+            return _tool_error(
+                rid,
+                f"[TOOLSET] {name} 不在默认 core 工具集中；"
+                "如确需使用，请设置 QIANJI_MCP_TOOLSET=full 后重启服务",
+            )
         if _read_only_mode() and name not in READ_ONLY_TOOLS:
-            return {
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": make_error(
-                    "[READ_ONLY] MCP 当前为只读模式；如需启用写工具，"
-                    "请显式设置 QIANJI_MCP_READ_ONLY=0 后重启服务"
-                ),
-            }
+            return _tool_error(
+                rid,
+                "[READ_ONLY] MCP 当前为只读模式；如需启用写工具，"
+                "请显式设置 QIANJI_MCP_READ_ONLY=0 后重启服务",
+            )
+        validation_error = _validate_tool_arguments(tool, args)
+        if validation_error:
+            return _tool_error(rid, f"[PARAM] {validation_error}")
         if name in DESTRUCTIVE_TOOLS and args.get("confirm") is not True:
-            return {
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": make_error(
-                    f"[CONFIRM_REQUIRED] {name} 是破坏性操作；"
-                    "请确认目标后以 confirm=true 重新调用"
-                ),
-            }
+            return _tool_error(
+                rid,
+                f"[CONFIRM_REQUIRED] {name} 是破坏性操作；"
+                "请确认目标后以 confirm=true 重新调用",
+            )
         try:
             payload = tool["handler"](args)
             return {"jsonrpc": "2.0", "id": rid, "result": make_result(payload)}
         except QianjiError as e:
-            return {
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": make_error(f"[{e.code}] {e.message}"),
-            }
+            return _tool_error(rid, f"[{e.code}] {e.message}")
         except Exception as e:  # 不吞未知错误，如实报出类型
-            return {
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": make_error(f"[INTERNAL] {type(e).__name__}: {e}"),
-            }
-    return {
-        "jsonrpc": "2.0",
-        "id": rid,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+            return _tool_error(rid, f"[INTERNAL] {type(e).__name__}: {e}")
+    return _rpc_error(rid, -32601, f"Method not found: {method}")
+
+
+def _process_line(raw):
+    """解析并处理一行 stdio 请求；任何异常都转换为 JSON-RPC error。"""
+    if isinstance(raw, bytes):
+        if len(raw) > _MAX_REQUEST_BYTES:
+            return _rpc_error(None, -32600, "Invalid Request: 请求行超过 1 MiB")
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return _rpc_error(None, -32700, "Parse error: 请求不是有效 UTF-8")
+    else:
+        line = str(raw)
+        if len(line.encode("utf-8")) > _MAX_REQUEST_BYTES:
+            return _rpc_error(None, -32600, "Invalid Request: 请求行超过 1 MiB")
+    if not line.strip():
+        return None
+    try:
+        request = json.loads(line)
+    except Exception:
+        return _rpc_error(None, -32700, "Parse error")
+    try:
+        return handle(request)
+    except Exception as exc:
+        rid = request.get("id") if isinstance(request, dict) else None
+        return _rpc_error(rid, -32603, f"Internal error: {type(exc).__name__}")
+
+
+def _line_oversized(raw):
+    if isinstance(raw, bytes):
+        return len(raw) > _MAX_REQUEST_BYTES
+    return len(str(raw).encode("utf-8")) > _MAX_REQUEST_BYTES
+
+
+def _drain_line(stream, is_bytes):
+    newline = b"\n" if is_bytes else "\n"
+    empty = b"" if is_bytes else ""
+    while True:
+        chunk = stream.readline(_MAX_REQUEST_BYTES + 1)
+        if chunk == empty or chunk.endswith(newline):
+            return
 
 
 def main():
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        response = handle(request)
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    while True:
+        raw = stream.readline(_MAX_REQUEST_BYTES + 1)
+        if raw == b"" or raw == "":
+            break
+        response = _process_line(raw)
         if response is not None:
             sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             sys.stdout.flush()
+        if _line_oversized(raw) and not raw.endswith(b"\n" if isinstance(raw, bytes) else "\n"):
+            _drain_line(stream, isinstance(raw, bytes))
 
 
 if __name__ == "__main__":

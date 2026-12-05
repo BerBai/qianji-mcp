@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12", "3.13"]
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build tools
+        run: python -m pip install --disable-pip-version-check "build==1.3.0" "twine==6.1.0"
+
+      - name: Run offline tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Compile package
+        run: python -m compileall -q qianji_mcp
+
+      - name: Build distributions
+        run: python -m build
+
+      - name: Check distributions
+        run: python -m twine check dist/*
+
+      - name: Install wheel and smoke test entry points
+        run: |
+          python -m venv .smoke-venv
+          .smoke-venv/bin/python -m pip install --disable-pip-version-check dist/*.whl
+          .smoke-venv/bin/qianji --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"0"}}}' \
+            | .smoke-venv/bin/qianji-mcp > /tmp/qianji-mcp-initialize.json
+          .smoke-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          response = json.loads(Path("/tmp/qianji-mcp-initialize.json").read_text(encoding="utf-8"))
+          assert response["jsonrpc"] == "2.0"
+          assert response["id"] == 1
+          assert response["result"]["serverInfo"]["name"] == "qianji"
+          print("MCP initialize smoke test passed")
+          PY
