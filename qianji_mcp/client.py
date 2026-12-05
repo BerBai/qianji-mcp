@@ -1179,13 +1179,26 @@ class QianjiClient:
                     spec for spec, bid in zip(specs, ids) if bid in accepted_set]
                 try:
                     found = self._pull_submitted_bills(accepted_specs, accepted_ids)
+                    field_problems = {}
+                    for spec, bid in zip(accepted_specs, accepted_ids):
+                        if bid not in found:
+                            continue
+                        problems = self._bill_verification_problems(
+                            found[bid], spec)
+                        if problems:
+                            field_problems[bid] = problems
                     verified_accepted_ids = [
-                        bid for bid in accepted_ids if bid in found]
+                        bid for bid in accepted_ids
+                        if bid in found and bid not in field_problems]
                     unverified_accepted_ids = [
-                        bid for bid in accepted_ids if bid not in found]
+                        bid for bid in accepted_ids
+                        if bid not in found or bid in field_problems]
                     if unverified_accepted_ids:
                         verification_problems.append(
                             "回拉未查到已接受账单：" + ",".join(unverified_accepted_ids))
+                    for bid, problems in field_problems.items():
+                        verification_problems.append(
+                            f"账单 {bid} 字段不一致：" + "；".join(problems))
                 except QianjiError as exc:
                     verification_problems.append(
                         f"回拉失败（{exc.code}: {exc.message}）")
@@ -1229,22 +1242,12 @@ class QianjiClient:
             b = found.get(row["id"])
             if b is None:
                 raise QianjiError("WRITE_UNCONFIRMED", "写入已被上游接受，但回拉未查到账单，请核查后再重试")
-            # 金额按 Decimal 比较：上游可能把 12.50 回成 12.5，数值一致即可。
-            # cateid 只在传了真实分类时严查：传 -1 时上游会自动映射到默认分类
-            # （测试账号实测 -1 → 177160224），属服务端归一化，不算不一致。
-            if Decimal(b["money"]) != spec["amount"] or b["type"] != spec["bill_type"] or \
-                    (spec["cateid"] != "-1" and b["cateid"] != spec["cateid"]):
-                raise QianjiError("WRITE_UNCONFIRMED", "回拉到的账单字段与写入不一致")
-            if spec.get("curr"):
-                got = (b.get("extra") or {}).get("curr") or {}
-                if got.get("ss") != spec["curr"]["ss"] or \
-                        Decimal(str(got.get("sv", "0"))) != spec["curr"]["sv"] or \
-                        Decimal(str(got.get("bv", "0"))) != spec["curr"]["bv"]:
-                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的外币信息与写入不一致")
-            if spec.get("tags") is not None:
-                got_tags = [str(t) for t in ((b.get("extra") or {}).get("tags") or [])]
-                if got_tags != [str(t) for t in spec["tags"]]:
-                    raise QianjiError("WRITE_UNCONFIRMED", "回拉到的标签与写入不一致")
+            problems = self._bill_verification_problems(b, spec)
+            if problems:
+                raise QianjiError(
+                    "WRITE_UNCONFIRMED",
+                    "回拉到的账单字段与写入不一致：" + "；".join(problems),
+                    accepted_ids=list(ids), retryable=False)
             row["verified"] = True
             if spec.get("tags") is not None:
                 row["tags"] = list(spec["tags"])
@@ -1263,6 +1266,47 @@ class QianjiClient:
                 if bid in index:
                     found[bid] = index[bid]
         return found
+
+    @staticmethod
+    def _bill_verification_problems(bill, spec):
+        """把提交规格与回拉账单逐字段比较，返回可读问题列表。"""
+        from decimal import Decimal, InvalidOperation
+
+        problems = []
+        if str(bill.get("bookid")) != str(spec["bookid"]):
+            problems.append(
+                f"bookid={bill.get('bookid')} ≠ {spec['bookid']}")
+        if str(bill.get("time")) != str(spec["ts"]):
+            problems.append(f"time={bill.get('time')} ≠ {spec['ts']}")
+        if str(bill.get("type")) != str(spec["bill_type"]):
+            problems.append(f"type={bill.get('type')} ≠ {spec['bill_type']}")
+        if str(bill.get("remark") or "") != str(spec.get("remark") or ""):
+            problems.append(
+                f"remark={bill.get('remark')!r} ≠ {spec.get('remark')!r}")
+        try:
+            if Decimal(str(bill.get("money"))) != spec["amount"]:
+                problems.append(
+                    f"money={bill.get('money')} ≠ {spec['amount']}")
+        except (InvalidOperation, TypeError, ValueError):
+            problems.append(f"money 回拉值无效：{bill.get('money')}")
+        # 传 -1 时上游会自动映射到默认分类，属服务端归一化，不算不一致。
+        if spec["cateid"] != "-1" and \
+                str(bill.get("cateid")) != str(spec["cateid"]):
+            problems.append(
+                f"cateid={bill.get('cateid')} ≠ {spec['cateid']}")
+        if spec.get("curr"):
+            got = (bill.get("extra") or {}).get("curr") or {}
+            if got.get("ss") != spec["curr"]["ss"] or \
+                    Decimal(str(got.get("sv", "0"))) != spec["curr"]["sv"] or \
+                    Decimal(str(got.get("bv", "0"))) != spec["curr"]["bv"]:
+                problems.append("外币 curr 与提交不一致")
+        if spec.get("tags") is not None:
+            got_tags = [str(t) for t in
+                        ((bill.get("extra") or {}).get("tags") or [])]
+            if got_tags != [str(t) for t in spec["tags"]]:
+                problems.append(
+                    f"tags={got_tags} ≠ {[str(t) for t in spec['tags']]}")
+        return problems
 
     def _check_tag_count(self, tag_ids):
         """权限边界：普通用户每笔账单只能挂 1 个标签（App 实证，
@@ -1614,6 +1658,10 @@ class QianjiClient:
                     raise QianjiError("WRITE_UNCONFIRMED", "回拉到的类型与修改不一致")
                 if remark is not None and b["remark"] != remark:
                     raise QianjiError("WRITE_UNCONFIRMED", "回拉到的备注与修改不一致")
+                if str(b.get("time")) != str(updated["time"]):
+                    raise QianjiError(
+                        "WRITE_UNCONFIRMED", "回拉到的账单时间与修改不一致",
+                        accepted_ids=[bill_id], retryable=False)
                 got_tags = [
                     str(t) for t in ((b.get("extra") or {}).get("tags") or [])]
                 if got_tags != sent_tags:
@@ -3186,6 +3234,47 @@ class QianjiClient:
             problems.append(f"type 回拉 {row.get('type')} ≠ 提交 {bill_type}")
         if (got.get("remark") or "") != (remark or ""):
             problems.append(f"remark 回拉 {got.get('remark')} ≠ 提交 {remark}")
+        expected_from = str(from_asset_id) if from_asset_id is not None else "-1"
+        expected_target = (str(target_asset_id)
+                           if target_asset_id is not None else "-1")
+        if str(got.get("fromid")) != expected_from:
+            problems.append(
+                f"fromid 回拉 {got.get('fromid')} ≠ 提交 {expected_from}")
+        if str(got.get("targetid")) != expected_target:
+            problems.append(
+                f"targetid 回拉 {got.get('targetid')} ≠ 提交 {expected_target}")
+        try:
+            if Decimal(str(got.get("fee"))) != fee_amount:
+                problems.append(
+                    f"fee 回拉 {got.get('fee')} ≠ 提交 {fee_amount}")
+        except (InvalidOperation, TypeError, ValueError):
+            problems.append(f"fee 回拉值无效：{got.get('fee')}")
+        if end is not None:
+            def _normalize_end(value):
+                if not isinstance(value, dict):
+                    return value
+                normalized = {}
+                if value.get("date") is not None:
+                    normalized["date"] = str(value["date"])
+                if value.get("count") is not None:
+                    try:
+                        normalized["count"] = int(value["count"])
+                    except (TypeError, ValueError):
+                        normalized["count"] = value["count"]
+                return normalized
+
+            if _normalize_end(got.get("end")) != _normalize_end(end):
+                problems.append(
+                    f"end 回拉 {got.get('end')} ≠ 提交 {end}")
+        if time is not None and str(got.get("time")) != str(time):
+            problems.append(
+                f"time 回拉 {got.get('time')} ≠ 提交 {time}")
+        if tag_ids is not None:
+            got_tags = [str(t) for t in (got.get("tags") or [])]
+            expected_tags = [str(t) for t in tag_ids]
+            if got_tags != expected_tags:
+                problems.append(
+                    f"tags 回拉 {got_tags} ≠ 提交 {expected_tags}")
         if problems:
             raise QianjiError(
                 "WRITE_UNCONFIRMED", "新任务回拉字段不一致：" + "；".join(problems))
@@ -3612,6 +3701,27 @@ class QianjiClient:
         if self._card_digits(after.get("cardno")) != self._card_digits(obj["cardno"]) or \
                 str(after.get("type")) != str(obj["type"]):
             raise QianjiError("WRITE_UNCONFIRMED", "卡片修改后回拉不一致")
+        mismatched = []
+        for key in ("bank", "owner", "remark"):
+            if str(after.get(key) or "") != str(obj.get(key) or ""):
+                mismatched.append(key)
+
+        def _normalize_images(value):
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    return value
+            return value if isinstance(value, list) else value
+
+        if _normalize_images(after.get("images")) != \
+                _normalize_images(obj.get("images")):
+            mismatched.append("images")
+        if mismatched:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                "卡片修改后回拉字段不一致：" + ",".join(mismatched),
+                accepted_ids=[str(card_id)], retryable=False)
         out = self._public_user_card(after, include_sensitive)
         out["verified"] = True
         return out

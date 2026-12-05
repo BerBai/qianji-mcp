@@ -107,6 +107,35 @@ class CreateBillTest(unittest.TestCase):
         self.assertFalse(exc.details["retryable"])
         self.assertEqual(len(exc.details["accepted_ids"]), 1)
 
+    def test_pull_verification_covers_bookid_remark_and_time(self):
+        for field in ("bookid", "remark", "time"):
+            with self.subTest(field=field):
+                client, captured = make_client(
+                    {"syncall": ok_syncall, "pull": pull_with(True)})
+
+                def bad_pull(_bookid, captured=captured, field=field):
+                    sent = captured["bill"]
+                    row = {
+                        "id": sent["id"], "bookid": sent["bookid"],
+                        "cateid": sent["cateid"], "type": int(sent["type"]),
+                        "money": sent["money"], "time": int(sent["time"]),
+                        "remark": sent.get("remark", ""),
+                    }
+                    if field == "bookid":
+                        row["bookid"] = "999"
+                    elif field == "remark":
+                        row["remark"] = "错误备注"
+                    else:
+                        row["time"] += 1
+                    return {"bills": [row], "categories": [], "deletes": []}
+
+                with mock.patch.object(client, "sync_pull_all",
+                                       side_effect=bad_pull):
+                    with self.assertRaises(QianjiError) as ctx:
+                        client.create_bill("-1", "10", "1.00", 0, "正确备注")
+                self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+                self.assertIn(field, ctx.exception.message)
+
     def test_partial_batch_never_reports_whole_batch_rejected(self):
         client, server = server_client([])
         server.syncall_accept_limit = 1
@@ -176,7 +205,9 @@ class FakeServer:
         self.saving_plan_drop_rule_field = None
         self.installment_bills_override = None
         self.repeat_toggle_noop = False
+        self.repeat_submit_ignore = set()
         self.asset_update_ignore = set()
+        self.card_update_ignore = set()
         self.tag_update_ignore = set()
         self.tag_archive_noop = False
         self.category_submitmultiple_skip = set()
@@ -436,6 +467,8 @@ class FakeServer:
                 "type": str(rep.get("type")),
                 "value": [str(v) for v in rep.get("value") or []]}
             row_data.setdefault("time", "12:0")
+            for key in self.repeat_submit_ignore:
+                row_data.pop(key, None)
             self.repeat_tasks.append({
                 "id": new_id, "status": "1", "count": "0",
                 "type": str(task.get("type", 0)),
@@ -636,7 +669,10 @@ class FakeServer:
             cid = str(obj.get("id") or "")
             if cid and cid != "0":
                 card = next(c for c in self.cards if c["id"] == cid)
-                card.update({k: v for k, v in obj.items() if k != "id"})
+                updates = {k: v for k, v in obj.items() if k != "id"}
+                for key in self.card_update_ignore:
+                    updates.pop(key, None)
+                card.update(updates)
                 return json.dumps({"ec": 200, "data": dict(card)})
             card = dict(obj)
             card["id"] = str(194000 + len(self.cards) + 1)
@@ -945,6 +981,17 @@ class EditDeleteTest(unittest.TestCase):
         self.assertEqual(exc.code, "WRITE_UNCONFIRMED")
         self.assertFalse(exc.details["retryable"])
         self.assertEqual(exc.details["accepted_ids"], [PLAIN_BILL["id"]])
+
+    def test_update_verifies_submitted_time(self):
+        client, _server = server_client([PLAIN_BILL])
+        returned = dict(PLAIN_BILL, remark="只改备注",
+                        time=str(int(PLAIN_BILL["time"]) + 1))
+        with mock.patch.object(client, "sync_pull_all", return_value={
+                "bills": [returned], "categories": [], "deletes": []}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(PLAIN_BILL["id"], remark="只改备注")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("时间", ctx.exception.message)
 
 
 class RefundReimburseTest(unittest.TestCase):
@@ -1581,6 +1628,21 @@ class RepeatCreateTest(unittest.TestCase):
         self.assertNotIn("/repeat_task/submit", server.calls)
         self.assertEqual(server.repeat_tasks, [])
 
+    def test_create_verifies_all_submitted_optional_fields(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        fields = {"fromid", "targetid", "fee", "end", "time", "tags"}
+        server.repeat_submit_ignore = set(fields)
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_repeat_task(
+                "-1", "10", "10.00", "month", [1], "2027-01-01",
+                from_asset_id="1001", target_asset_id="1002", fee="1.50",
+                end_date="2027-12-31", end_count=12, time="08:30",
+                tag_ids=["t1"])
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        for field in fields:
+            self.assertIn(field, ctx.exception.message)
+
     def test_create_unknown_category_zero_submit(self):
         client, server = server_client([])
         _seed_global_category(server)
@@ -2172,6 +2234,23 @@ class V080Test(unittest.TestCase):
         out = client.delete_user_card(c1["id"])
         self.assertTrue(out["deleted"])
         self.assertEqual([c["id"] for c in client.list_user_cards()], [c2["id"]])
+
+    def test_usercard_update_verifies_bank_owner_remark_and_images(self):
+        client, server = server_client([])
+        card = client.create_user_card("6222020200112288", bank="原银行")
+        cases = {
+            "bank": {"bank": "新银行"},
+            "owner": {"owner": "新持有人"},
+            "remark": {"remark": "新备注"},
+            "images": {"images": ["card.png"]},
+        }
+        for field, kwargs in cases.items():
+            with self.subTest(field=field):
+                server.card_update_ignore = {field}
+                with self.assertRaises(QianjiError) as ctx:
+                    client.update_user_card(card["id"], **kwargs)
+                self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+                self.assertIn(field, ctx.exception.message)
 
     def test_usercard_masking_handles_dict_envelope(self):
         client, _server = server_client([])
