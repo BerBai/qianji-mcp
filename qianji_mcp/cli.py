@@ -120,7 +120,7 @@ def _clean_for_terminal(value, limit=240):
 
 def _safe_print(*values, sep=" ", end="\n", file=None):
     text = sep.join(_clean_for_terminal(value, limit=None) for value in values)
-    print(text, end=end, file=file)  # codeql[py/clear-text-logging-sensitive-data]
+    print(text, end=end, file=file)
 
 
 def _safe_stream_print(value, end="", file=None):
@@ -228,7 +228,7 @@ def _confirm_dangerous(args):
         return True
     if getattr(args, "yes", False):
         print(
-            f"[AUTO_AUTHORIZED] {args.cmd}: --yes 被解释为自动化授权，"  # codeql[py/clear-text-logging-sensitive-data]
+            f"[AUTO_AUTHORIZED] {args.cmd}: --yes 被解释为自动化授权，"
             "不构成人工交互确认。",
             file=sys.stderr,
         )
@@ -248,7 +248,7 @@ def _confirm_dangerous(args):
         )
     if not sys.stdin.isatty():
         print(
-            f"[CONFIRM_REQUIRED] {args.cmd} 是危险操作；"  # codeql[py/clear-text-logging-sensitive-data]
+            f"[CONFIRM_REQUIRED] {args.cmd} 是危险操作；"
             "非交互环境请显式加 --yes（自动化授权，不是人工确认）"
             + suffix,
             file=sys.stderr,
@@ -474,13 +474,13 @@ def _card_type_arg(value):
 
 def emit_json(args, payload):
     if getattr(args, "json", False):
-        print(_safe_json_dumps(payload))  # codeql[py/clear-text-logging-sensitive-data]
+        print(_safe_json_dumps(payload))
 
 
 def emit_text(args, human_text):
     lines = [_clean_for_terminal(line)
              for line in str(human_text).splitlines()]
-    print("\n".join(lines))  # codeql[py/clear-text-logging-sensitive-data]
+    print("\n".join(lines))
 
 
 def emit(args, payload, human_text):
