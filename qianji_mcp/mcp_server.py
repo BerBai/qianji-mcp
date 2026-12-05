@@ -106,7 +106,7 @@ _UNTRUSTED_TEXT_LIMIT = 500
 _ERROR_TEXT_LIMIT = 240
 _MAX_RESULT_CHARS = 200_000
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_UNSAFE_UNICODE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+_UNSAFE_UNICODE_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
 _SAFE_BILL_FIELDS = (
     "id", "bookid", "cateid", "type", "money", "time", "date",
     "category_name",
@@ -277,6 +277,40 @@ def _safe_bill_summary(bill, category_name=None):
     return out
 
 
+def _merge_categories(*category_groups):
+    """Merge category rows by exact (bookid, category id), later rows win."""
+    merged = {}
+    for categories in category_groups:
+        for category in categories or []:
+            if not isinstance(category, dict) or category.get("id") is None:
+                continue
+            bookid = category.get("bookid")
+            key = (str("-1" if bookid is None else bookid),
+                   str(category["id"]))
+            merged[key] = category
+    return list(merged.values())
+
+
+def _category_name_maps(categories):
+    exact = {}
+    global_names = {}
+    for category in _merge_categories(categories):
+        bookid = str(category.get("bookid", "-1"))
+        cateid = str(category.get("id"))
+        name = _clean_untrusted_text(category.get("name"), 200)
+        exact[(bookid, cateid)] = name
+        if bookid == "-1":
+            global_names[cateid] = name
+    return exact, global_names
+
+
+def _category_name(exact, global_names, bookid, cateid):
+    book_key = str("-1" if bookid is None else bookid)
+    category_key = str(cateid)
+    return exact.get((book_key, category_key),
+                     global_names.get(category_key, ""))
+
+
 def _safe_category_summary(raw):
     return _safe_summary(
         raw, _SAFE_CATEGORY_FIELDS, text_fields=("name",),
@@ -398,9 +432,9 @@ def tool_bills(args):
     include_raw_text = args.get("include_raw_text") is True
     result = _fetch_bills(client, bookid)
     # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
-    cat_names = {str(c.get("id")): c.get("name") for c in result["categories"]}
-    for c in client.list_categories(bookid=None):
-        cat_names[str(c.get("id"))] = c.get("name")
+    categories = _merge_categories(
+        result.get("categories", []), client.list_categories(bookid=None))
+    exact_names, global_names = _category_name_maps(categories)
     bills = []
     for b in result["bills"]:
         d = bill_date(b["time"])
@@ -408,7 +442,9 @@ def tool_bills(args):
             continue
         if date_to and d > date_to:
             continue
-        item = _safe_bill_summary(b, cat_names.get(str(b.get("cateid")), ""))
+        category_name = _category_name(
+            exact_names, global_names, b.get("bookid"), b.get("cateid"))
+        item = _safe_bill_summary(b, category_name)
         item["date"] = d
         _add_optional_raw_text(item, b, include_raw_text)
         bills.append((b, item))
@@ -951,9 +987,14 @@ def tool_search_bills(args):
     keyword = _clean_untrusted_text(args["keyword"], 200)
     result = client.search_bills(str(args["keyword"]), bookid=bookid,
                                  date_from=date_from, date_to=date_to)
+    categories = _merge_categories(client.list_categories(bookid=None))
+    exact_names, global_names = _category_name_maps(categories)
     rows = []
     for raw in result.get("list", []):
-        item = _safe_bill_summary(raw, raw.get("category_name", ""))
+        category_name = _category_name(
+            exact_names, global_names,
+            raw.get("bookid", bookid), raw.get("cateid"))
+        item = _safe_bill_summary(raw, category_name)
         _add_optional_raw_text(item, raw, include_raw_text)
         rows.append(item)
     total = _nonnegative_int(result.get("count"), len(rows))
@@ -1376,13 +1417,15 @@ def tool_stats(args):
     bookid_arg = args.get("bookid")
     result = _fetch_bills(client, str(bookid_arg) if bookid_arg is not None else "-1")
     # 分类层级以全量目录为准（sync 子集缺子分类时归并到一级会算错）。
-    cats = {(str(c.get("bookid")), str(c.get("id"))): c
-            for c in result["categories"]}
-    for c in client.list_categories(bookid=None):
-        cats[(str(c.get("bookid")), str(c.get("id")))] = c
+    cats = _merge_categories(
+        result.get("categories", []), client.list_categories(bookid=None))
+    # compute_stats uses the first category seen as its '*' fallback. Keep the
+    # global catalog first so a missing book-specific key falls back to -1,
+    # rather than whichever other ledger happened to appear first.
+    cats.sort(key=lambda c: 0 if str(c.get("bookid")) == "-1" else 1)
     stats = _clean_output_value(compute_stats(
         result["bills"],
-        list(cats.values()),
+        cats,
         date_from=date_from,
         date_to=date_to,
         bookid=str(bookid_arg) if bookid_arg is not None else None,

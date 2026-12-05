@@ -78,6 +78,49 @@ class McpCategoryTest(unittest.TestCase):
         self.assertIn("餐饮", by_cat)
         self.assertEqual(by_cat["餐饮"]["expense"], "8.00")
 
+    def test_category_names_use_bookid_and_global_fallback(self):
+        class CrossBookCategoryStub:
+            bills = [
+                {"id": "a1", "bookid": "A", "cateid": "10", "type": 0,
+                 "money": "1.00", "time": TS_NOV},
+                {"id": "c1", "bookid": "C", "cateid": "11", "type": 0,
+                 "money": "2.00", "time": TS_NOV},
+            ]
+            categories = [
+                {"id": "10", "bookid": "A", "name": "A-food",
+                 "parentid": "-1", "type": 0, "level": 1},
+                {"id": "10", "bookid": "B", "name": "B-food",
+                 "parentid": "-1", "type": 0, "level": 1},
+                {"id": "11", "bookid": "-1", "name": "Global",
+                 "parentid": "-1", "type": 0, "level": 1},
+            ]
+
+            def sync_pull_all(self, bookid="-1"):
+                return {"bills": self.bills, "categories": [],
+                        "deletes": [], "cursors": {}}
+
+            def list_categories(self, bookid=None):
+                return list(self.categories)
+
+            def search_bills(self, keyword, bookid="-1", date_from=None,
+                             date_to=None):
+                rows = [dict(raw, category_name="B-food")
+                        for raw in self.bills]
+                return {"count": len(rows), "list": rows}
+
+        stub = CrossBookCategoryStub()
+        with mock.patch.object(mcp_server, "get_client", lambda: stub):
+            bills = mcp_server.tool_bills({})
+            search = mcp_server.tool_search_bills({"keyword": "x"})
+            stats_a = mcp_server.tool_stats({"bookid": "A"})
+
+        names = {item["id"]: item["category_name"] for item in bills["list"]}
+        self.assertEqual(names, {"a1": "A-food", "c1": "Global"})
+        search_names = {item["id"]: item["category_name"]
+                        for item in search["list"]}
+        self.assertEqual(search_names, {"a1": "A-food", "c1": "Global"})
+        self.assertEqual(stats_a["by_category"][0]["name"], "A-food")
+
     def test_tool_create_category_carries_sync_note(self):
         out = mcp_server.tool_create_category({"name": "下午茶"})
         self.assertEqual(out["category"]["name"], "下午茶")
@@ -381,6 +424,12 @@ class McpPrivacyTest(unittest.TestCase):
 
     def test_search_and_duplicates_have_bounded_paging(self):
         class PagingStub:
+            def list_categories(self, bookid=None):
+                return [{
+                    "id": "10", "bookid": "-1", "name": "餐饮",
+                    "parentid": "-1", "type": 0, "level": 1,
+                }]
+
             def search_bills(self, keyword, bookid="-1",
                              date_from=None, date_to=None):
                 rows = [{
