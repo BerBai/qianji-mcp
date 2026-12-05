@@ -2729,7 +2729,13 @@ def main(argv=None, client_factory=get_client):
         client = None if getattr(args, "no_client", False) else client_factory()
         return args.fn(client, args)
     except QianjiError as e:
-        _safe_print(f"[{e.code}] {e.message}", file=sys.stderr)
+        if getattr(args, "json", False):
+            payload = {"error": {"code": e.code, "message": e.message}}
+            if getattr(e, "details", None):
+                payload["error"].update(e.details)
+            print(_safe_json_dumps(payload), file=sys.stderr)
+        else:
+            _safe_print(f"[{e.code}] {e.message}", file=sys.stderr)
         return 1
 
 

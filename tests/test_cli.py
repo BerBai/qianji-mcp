@@ -780,6 +780,20 @@ class CliTest(unittest.TestCase):
             cli.cmd_edit(client, mock.Mock(income=True, expense=True))
         self.assertEqual(edit_error.exception.code, "PARAM")
 
+    def test_json_errors_include_machine_readable_details(self):
+        error = QianjiError(
+            "WRITE_PARTIAL_UNCONFIRMED", "部分写入",
+            accepted_ids=["b1"], missing_ids=["b2"], retryable=False)
+        with mock.patch.object(StubClient, "create_bill", side_effect=error, create=True):
+            code, out, err = run_cli([
+                "add", "--money", "1", "--category", "餐饮", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["error"]["code"], "WRITE_PARTIAL_UNCONFIRMED")
+        self.assertEqual(payload["error"]["accepted_ids"], ["b1"])
+        self.assertFalse(payload["error"]["retryable"])
+
     def test_month_range(self):
         self.assertEqual(cli.month_range("2026-11"), ("2026-11-01", "2026-11-30"))
         self.assertEqual(cli.month_range("2024-02"), ("2024-02-01", "2024-02-29"))
