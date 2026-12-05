@@ -25,6 +25,7 @@ import re
 import stat
 import sys
 import tempfile
+import unicodedata
 
 from .client import (
     CATEGORY_SYNC_NOTE,
@@ -40,7 +41,10 @@ from .session_store import (
     load_session,
     save_session,
 )
-from .stats import compute_stats, bill_date, TYPE_LABELS
+from .stats import (
+    TYPE_LABELS, bill_date, compute_stats, _category_name, _category_names,
+    validate_date_range,
+)
 
 _ADVANCED_COMMANDS = frozenset({
     "budget-set", "budget-delete", "loan-add", "loan-finish",
@@ -89,6 +93,21 @@ _ANSI_ESCAPE_RE = re.compile(
 _C0_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _C1_CONTROL_RE = re.compile(r"[\x80-\x9f]")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_CARDNO_TEXT_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+
+
+def _clean_unicode_categories(text, line_separator):
+    """Remove Unicode format controls and normalize Zl/Zp separators."""
+    cleaned = []
+    for char in text:
+        category = unicodedata.category(char)
+        if category == "Cf":
+            continue
+        if category in ("Zl", "Zp"):
+            cleaned.append(line_separator)
+        else:
+            cleaned.append(char)
+    return "".join(cleaned)
 
 
 def _clean_stream_text(value):
@@ -100,7 +119,7 @@ def _clean_stream_text(value):
     text = text.replace("\t", "    ")
     text = _C0_CONTROL_RE.sub("", text)
     text = _C1_CONTROL_RE.sub("", text)
-    return text
+    return _clean_unicode_categories(text, "\n")
 
 
 def _clean_for_terminal(value, limit=240):
@@ -113,6 +132,7 @@ def _clean_for_terminal(value, limit=240):
     text = text.replace("\t", " ")
     text = _C0_CONTROL_RE.sub("", text)
     text = _C1_CONTROL_RE.sub("", text)
+    text = _clean_unicode_categories(text, " ")
     if limit is not None and len(text) > limit:
         text = text[:max(0, limit - 1)] + "…"
     return text
@@ -130,7 +150,17 @@ def _safe_stream_print(value, end="", file=None):
 def _safe_json_dumps(payload):
     # ensure_ascii=True escapes C0/C1 controls and isolated surrogates, so the
     # output remains valid JSON without emitting terminal control sequences.
-    return json.dumps(payload, ensure_ascii=True, indent=2)
+    def clean(value):
+        if isinstance(value, dict):
+            return {_clean_stream_text(key): clean(item)
+                    for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(item) for item in value]
+        if isinstance(value, str):
+            return _clean_stream_text(value)
+        return value
+
+    return json.dumps(clean(payload), ensure_ascii=True, indent=2)
 
 
 def _is_interactive():
@@ -183,7 +213,7 @@ _INVITE_SENSITIVE_KEYS = frozenset({
 
 def _mask_secret(value):
     text = "" if value is None else str(value)
-    if len(text) <= 4:
+    if len(text) <= 8:
         return "*" * max(4, len(text))
     return text[:2] + "*" * max(4, len(text) - 4) + text[-2:]
 
@@ -226,17 +256,10 @@ def _is_invite_sensitive_key(key):
 def _confirm_dangerous(args):
     if getattr(args, "cmd", None) not in _DANGEROUS_COMMANDS:
         return True
-    if getattr(args, "yes", False):
-        print(
-            f"[AUTO_AUTHORIZED] {args.cmd}: --yes 被解释为自动化授权，"
-            "不构成人工交互确认。",
-            file=sys.stderr,
-        )
-        return True
     targets = {
         key: getattr(args, key)
         for key in ("id", "ids", "book", "category", "month", "year",
-                    "file", "asset", "pt", "payload")
+                    "file", "asset", "pt", "payload", "delete_bills")
         if getattr(args, key, None) not in (None, "")
     }
     suffix = (f" {_clean_for_terminal(json.dumps(targets, ensure_ascii=False))}"
@@ -246,6 +269,18 @@ def _confirm_dangerous(args):
             "⚠ import-file 会先把文件上传到七牛/钱迹第三方存储，再提交导入。",
             file=sys.stderr,
         )
+    if args.cmd == "saving-delete" and getattr(args, "delete_bills", False):
+        print(
+            "⚠ saving-delete --delete-bills 会同时删除该存钱计划的关联账单，不可恢复。",
+            file=sys.stderr,
+        )
+    if getattr(args, "yes", False):
+        print(
+            f"[AUTO_AUTHORIZED] {args.cmd}: --yes 被解释为自动化授权，"
+            "不构成人工交互确认。",
+            file=sys.stderr,
+        )
+        return True
     if not sys.stdin.isatty():
         print(
             f"[CONFIRM_REQUIRED] {args.cmd} 是危险操作；"
@@ -436,7 +471,11 @@ def month_range(month_str):
 def resolve_range(args):
     if getattr(args, "month", None):
         return month_range(args.month)
-    return getattr(args, "from_date", None), getattr(args, "to_date", None)
+    try:
+        return validate_date_range(
+            getattr(args, "from_date", None), getattr(args, "to_date", None))
+    except ValueError as exc:
+        raise QianjiError("PERIOD", str(exc)) from exc
 
 
 def resolve_book(client, book_arg):
@@ -523,12 +562,13 @@ def _pull(client, args):
 
 
 def cmd_bills(client, args):
+    if args.limit < 0:
+        raise QianjiError("PARAM", "--limit 不能为负数")
     result, filter_id = _pull(client, args)
     date_from, date_to = resolve_range(args)
     # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
-    cats = {str(c.get("id")): c.get("name") for c in result["categories"]}
-    for c in client.list_categories(bookid=None):
-        cats[str(c.get("id"))] = c.get("name")
+    cats = _category_names(
+        list(result["categories"]) + list(client.list_categories(bookid=None)))
     rows = []
     for b in result["bills"]:
         if filter_id is not None and str(b.get("bookid")) != filter_id:
@@ -546,7 +586,7 @@ def cmd_bills(client, args):
     payload_list = []
     for b, d in shown:
         label = TYPE_LABELS.get(b["type"], f"类型{b['type']}")
-        cate = cats.get(str(b.get("cateid")), "")
+        cate = _category_name(cats, b.get("bookid"), b.get("cateid"))
         desc = b.get("desc") or b.get("remark") or ""
         lines.append(
             f"{d}  {_clean_for_terminal(label, 40):<6} "
@@ -605,6 +645,8 @@ def cmd_budget(client, args):
 def cmd_add(client, args):
     import datetime
 
+    if getattr(args, "income", False) and getattr(args, "reimbursable", False):
+        raise QianjiError("PARAM", "--income 与 --reimbursable 互斥，请只选择一种账单类型")
     bill_type = 1 if args.income else (5 if getattr(args, "reimbursable", False) else 0)
     _pull_id, filter_id = resolve_book(client, args.book)
     bookid = filter_id if filter_id is not None else "-1"
@@ -661,6 +703,8 @@ def _date_when(date_str):
 
 
 def cmd_edit(client, args):
+    if getattr(args, "income", False) and getattr(args, "expense", False):
+        raise QianjiError("PARAM", "--income 与 --expense 互斥，请只选择一种账单类型")
     bill_type = None
     if args.income:
         bill_type = 1
@@ -875,7 +919,9 @@ def cmd_repay(client, args):
 def cmd_asset_delete(client, args):
     try:
         asset = _resolve_asset(client, args.id)
-    except QianjiError:
+    except QianjiError as exc:
+        if exc.code != "ASSET_NOT_FOUND":
+            raise
         # 已结清的借贷不在普通资产列表里，回退到借贷列表解析
         asset = _resolve_loan(client, args.id)
     out = client.delete_asset(asset["id"])
@@ -966,13 +1012,19 @@ def cmd_asset_show(client, args):
 
 def cmd_savings(client, args):
     plans = client.list_saving_plans()
-    emit(args, {"plans": plans}, "")
-    if not args.json:
-        if not plans:
-            print("（暂无存钱计划）")
-        for p in plans:
-            print(f"{_clean_for_terminal(p.get('name'))}｜"
-                  f"{_clean_for_terminal(p.get('id') or p.get('planId'), 80)}")
+    if args.json:
+        emit(args, {"plans": plans}, "")
+        return 0
+    if not plans:
+        print("（暂无存钱计划）")
+    for p in plans:
+        plan_id = p.get("planid")
+        if plan_id in (None, ""):
+            plan_id = p.get("id")
+        if plan_id in (None, ""):
+            plan_id = p.get("planId")
+        print(f"{_clean_for_terminal(p.get('name'))}｜"
+              f"{_clean_for_terminal(plan_id, 80)}")
     return 0
 
 
@@ -1663,6 +1715,19 @@ def _cards_for_output(rows, include_sensitive):
     return rows
 
 
+def _redact_card_error(exc, cardno):
+    message = _clean_for_terminal(str(getattr(exc, "message", exc)), limit=None)
+    if cardno:
+        raw = str(cardno)
+        digits = "".join(char for char in raw if char.isdigit())
+        message = message.replace(raw, _mask_cardno(raw))
+        if digits and digits != raw:
+            message = message.replace(digits, _mask_cardno(digits))
+    message = _CARDNO_TEXT_RE.sub(
+        lambda match: _mask_cardno(match.group(0)), message)
+    return QianjiError(getattr(exc, "code", "CARD_ERROR"), message)
+
+
 def cmd_cards(client, args):
     include_sensitive = _require_sensitive_display(args, "银行卡卡号")
     rows = client.list_user_cards(include_sensitive=include_sensitive)
@@ -1688,11 +1753,14 @@ def _read_cardno_for_write(args, required):
 def cmd_card_add(client, args):
     include_sensitive = _require_sensitive_display(args, "银行卡卡号")
     cardno = _read_cardno_for_write(args, required=True)
-    created = client.create_user_card(
-        cardno=cardno, card_type=args.type, bank=args.bank or "",
-        owner=args.owner or "", remark=args.remark or "",
-        include_sensitive=include_sensitive,
-    )
+    try:
+        created = client.create_user_card(
+            cardno=cardno, card_type=args.type, bank=args.bank or "",
+            owner=args.owner or "", remark=args.remark or "",
+            include_sensitive=include_sensitive,
+        )
+    except QianjiError as exc:
+        raise _redact_card_error(exc, cardno) from exc
     display = _card_for_output(created, include_sensitive)
     human = (f"已创建卡包卡片并核验通过：{display.get('bank') or '（无银行）'}｜"
              f"卡号 {display.get('cardno')}｜卡片 ID {display['id']}")
@@ -1703,12 +1771,15 @@ def cmd_card_add(client, args):
 def cmd_card_edit(client, args):
     include_sensitive = _require_sensitive_display(args, "银行卡卡号")
     cardno = _read_cardno_for_write(args, required=False)
-    out = client.update_user_card(
-        args.id, cardno=cardno,
-        card_type=args.type, bank=args.bank, owner=args.owner,
-        remark=args.remark,
-        include_sensitive=include_sensitive,
-    )
+    try:
+        out = client.update_user_card(
+            args.id, cardno=cardno,
+            card_type=args.type, bank=args.bank, owner=args.owner,
+            remark=args.remark,
+            include_sensitive=include_sensitive,
+        )
+    except QianjiError as exc:
+        raise _redact_card_error(exc, cardno) from exc
     display = _card_for_output(out, include_sensitive)
     human = (f"已修改卡包卡片并核验通过：卡号 {display.get('cardno')}｜"
              f"卡片 ID {display['id']}")
@@ -1888,6 +1959,16 @@ def cmd_stats(client, args):
     return 0
 
 
+def _prompt_login(prompt, secret=False):
+    try:
+        if secret:
+            return getpass.getpass(prompt)
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        _safe_print("登录已取消：未收到完整输入", file=sys.stderr)
+        return None
+
+
 def cmd_login(_client, args):
     existing = load_session()
     if existing:
@@ -1896,13 +1977,18 @@ def cmd_login(_client, args):
             "如需清理本机会话，先运行 qianji logout。"
         )
         return 0
-    email = input("钱迹登录邮箱: ").strip()
-    if not email:
-        print("邮箱为空，已取消。")
+    email = _prompt_login("钱迹登录邮箱: ")
+    if email is None:
         return 1
-    password = getpass.getpass("钱迹密码（输入不显示）: ")
+    email = email.strip()
+    if not email:
+        _safe_print("邮箱为空，已取消。", file=sys.stderr)
+        return 1
+    password = _prompt_login("钱迹密码（输入不显示）: ", secret=True)
+    if password is None:
+        return 1
     if not password:
-        print("密码为空，已取消。")
+        _safe_print("密码为空，已取消。", file=sys.stderr)
         return 1
     try:
         devid = load_or_create_devid(QianjiClient.new_devid)
@@ -1911,9 +1997,12 @@ def cmd_login(_client, args):
             "SESSION_STORE", f"设备文件写入失败，未保存会话：{e}") from e
     client = QianjiClient()
     try:
-        info = client.login(email, password, devid)
+        client.login(email, password, devid)
     except QianjiError as e:
-        _safe_print(f"登录失败 [{e.code}] {e.message}")
+        _safe_print(f"登录失败 [{e.code}] {e.message}", file=sys.stderr)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        _safe_print("登录已取消：登录请求中断", file=sys.stderr)
         return 1
     finally:
         password = None  # 明文尽早释放
@@ -1930,7 +2019,13 @@ def cmd_login(_client, args):
             f"主币种 {(init.get('userconfigs') or {}).get('mcurrency')}"
         )
     except QianjiError as e:
-        _safe_print(f"登录已保存，但自检失败 [{e.code}] {e.message}")
+        _safe_print(
+            f"登录已保存，但自检失败 [{e.code}] {e.message}",
+            file=sys.stderr,
+        )
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        _safe_print("登录已保存，但自检中断", file=sys.stderr)
         return 1
     return 0
 
@@ -1949,14 +2044,50 @@ def cmd_logout(_client, _args):
     return 0
 
 
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        redacted = _CARDNO_TEXT_RE.sub(
+            lambda match: _mask_cardno(match.group(0)), message)
+        if redacted == message and (
+                "unrecognized arguments" in message
+                or "ignored explicit argument" in message):
+            # Unknown/abbreviated options can otherwise echo an arbitrary
+            # secret-looking value that the card-number regex cannot detect.
+            redacted = (
+                "参数错误；敏感值禁止通过命令行参数传递；"
+                "请使用 --cardno-stdin/--code-stdin 或 TTY 隐藏输入")
+        super().error(redacted)
+
+
+def _reject_sensitive_argv(parser, argv):
+    """Reject secret-bearing command-line forms before argparse echoes argv."""
+    for index, token in enumerate(argv):
+        if ((token.startswith("--cardno") and token != "--cardno-stdin")
+                or (token.startswith("--cod") and token != "--code-stdin")):
+            parser.error(
+                "敏感值禁止通过命令行参数传递；"
+                "请使用 --cardno-stdin/--code-stdin 或 TTY 隐藏输入")
+        if (token in ("--cardno-stdin", "--code-stdin")
+                and index + 1 < len(argv)
+                and not argv[index + 1].startswith("-")):
+            parser.error(
+                "敏感值禁止通过命令行参数传递；"
+                "请使用 --cardno-stdin/--code-stdin 或 TTY 隐藏输入")
+
+
 def build_parser():
-    p = argparse.ArgumentParser(
+    p = _SafeArgumentParser(
         prog="qianji",
         description="钱迹 CLI（与 MCP 同口径）",
         epilog="高级/维护命令可用 qianji advanced <command> ... 访问；直接使用旧命令仍兼容。",
     )
     p.add_argument("--yes", action="store_true", help="危险操作跳过交互确认")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(
+        dest="cmd", required=True, parser_class=_SafeArgumentParser)
 
     def common(sp, month=False, book=True):
         sp.add_argument("--json", action="store_true", help="输出 JSON")
@@ -2016,8 +2147,9 @@ def build_parser():
     common(sp)
     sp.add_argument("--money", required=True, help="金额，最多两位小数")
     sp.add_argument("--category", required=True, help="分类名或 ID")
-    sp.add_argument("--income", action="store_true", help="收入（缺省为支出）")
-    sp.add_argument("--reimbursable", action="store_true", help="待报销支出（type=5，与 --income 互斥）")
+    bill_type_group = sp.add_mutually_exclusive_group()
+    bill_type_group.add_argument("--income", action="store_true", help="收入（缺省为支出）")
+    bill_type_group.add_argument("--reimbursable", action="store_true", help="待报销支出（type=5，与 --income 互斥）")
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
     sp.add_argument("--currency", help="原币币种（如 USD）；给出时 --money 为原币金额，自动按汇率折本位币")
@@ -2039,8 +2171,9 @@ def build_parser():
     sp.add_argument("--id", required=True, help="账单 ID")
     sp.add_argument("--money", help="新金额")
     sp.add_argument("--category", help="新分类名或 ID")
-    sp.add_argument("--income", action="store_true", help="改为收入（须同时给 --category）")
-    sp.add_argument("--expense", action="store_true", help="改为支出（须同时给 --category）")
+    edit_type_group = sp.add_mutually_exclusive_group()
+    edit_type_group.add_argument("--income", action="store_true", help="改为收入（须同时给 --category）")
+    edit_type_group.add_argument("--expense", action="store_true", help="改为支出（须同时给 --category）")
     sp.add_argument("--remark", help="新备注")
     sp.add_argument("--date", help="新日期 YYYY-MM-DD")
     sp.add_argument("--tags", help="标签 ID，逗号分隔（空串清空；不给保留原标签）")
@@ -2594,7 +2727,9 @@ def main(argv=None, client_factory=get_client):
     assume_yes = "--yes" in raw_argv
     if assume_yes:
         raw_argv = [arg for arg in raw_argv if arg != "--yes"]
-    args = build_parser().parse_args(raw_argv)
+    parser = build_parser()
+    _reject_sensitive_argv(parser, raw_argv)
+    args = parser.parse_args(raw_argv)
     args.yes = bool(assume_yes or getattr(args, "yes", False))
     if not _confirm_dangerous(args):
         return 1
@@ -2602,7 +2737,13 @@ def main(argv=None, client_factory=get_client):
         client = None if getattr(args, "no_client", False) else client_factory()
         return args.fn(client, args)
     except QianjiError as e:
-        _safe_print(f"[{e.code}] {e.message}", file=sys.stderr)
+        if getattr(args, "json", False):
+            payload = {"error": {"code": e.code, "message": e.message}}
+            if getattr(e, "details", None):
+                payload["error"].update(e.details)
+            print(_safe_json_dumps(payload), file=sys.stderr)
+        else:
+            _safe_print(f"[{e.code}] {e.message}", file=sys.stderr)
         return 1
 
 

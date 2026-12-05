@@ -2,6 +2,8 @@
 """写入（新建账单）离线测试：假传输层捕获载荷，不连真实账号。"""
 import json
 import sys
+import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
@@ -94,6 +96,67 @@ class CreateBillTest(unittest.TestCase):
             client.create_bill("-1", "10", "1.00", 0)
         self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
 
+    def test_post_accept_pull_failure_is_not_retryable_upstream_error(self):
+        client, _ = make_client(
+            {"syncall": ok_syncall, "pull": pull_with(True)})
+        with mock.patch.object(
+                client, "sync_pull_all",
+                side_effect=QianjiError("UPSTREAM_UNCERTAIN", "pull timed out")):
+            with self.assertRaises(QianjiError) as ctx:
+                client.create_bill("-1", "10", "1.00", 0)
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(len(exc.details["accepted_ids"]), 1)
+
+    def test_pull_verification_covers_bookid_remark_and_time(self):
+        for field in ("bookid", "remark", "time"):
+            with self.subTest(field=field):
+                client, captured = make_client(
+                    {"syncall": ok_syncall, "pull": pull_with(True)})
+
+                def bad_pull(_bookid, captured=captured, field=field):
+                    sent = captured["bill"]
+                    row = {
+                        "id": sent["id"], "bookid": sent["bookid"],
+                        "cateid": sent["cateid"], "type": int(sent["type"]),
+                        "money": sent["money"], "time": int(sent["time"]),
+                        "remark": sent.get("remark", ""),
+                    }
+                    if field == "bookid":
+                        row["bookid"] = "999"
+                    elif field == "remark":
+                        row["remark"] = "错误备注"
+                    else:
+                        row["time"] += 1
+                    return {"bills": [row], "categories": [], "deletes": []}
+
+                with mock.patch.object(client, "sync_pull_all",
+                                       side_effect=bad_pull):
+                    with self.assertRaises(QianjiError) as ctx:
+                        client.create_bill("-1", "10", "1.00", 0, "正确备注")
+                self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+                self.assertIn(field, ctx.exception.message)
+
+    def test_partial_batch_never_reports_whole_batch_rejected(self):
+        client, server = server_client([])
+        server.syncall_accept_limit = 1
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bills([
+                {"bookid": "-1", "cateid": "10", "money": "1.00",
+                 "remark": "甲"},
+                {"bookid": "-1", "cateid": "10", "money": "2.00",
+                 "remark": "乙"},
+            ])
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_PARTIAL_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(len(exc.details["accepted_ids"]), 1)
+        self.assertEqual(len(exc.details["missing_ids"]), 1)
+        self.assertEqual(exc.details["verified_accepted_ids"],
+                         exc.details["accepted_ids"])
+        self.assertEqual(len(server.store), 1)
+
     def test_money_validation(self):
         client, _ = make_client({"syncall": ok_syncall, "pull": pull_with(True)})
         for bad in ("0", "-1", "1.005", "abc", "1000000000"):
@@ -124,6 +187,8 @@ class FakeServer:
         self.list_ignores_page = False
         self.installments = []
         self.budgets = {}
+        self.budget_reads = 0
+        self.budget_read_mutation = None
         self.deposits = {}
         self.cards = []
         self.user_name = "测试用户"
@@ -136,12 +201,17 @@ class FakeServer:
         self.import_packs_bad = False
         self.import_delete_keep_pack = False
         self.import_delete_keep_bills = False
+        self.import_delete_extra_ids = set()
+        self.syncall_accept_limit = None
         self.saving_deposit_omit_transactions = False
         self.saving_cancel_noop = False
         self.saving_plan_drop_rule_field = None
         self.installment_bills_override = None
         self.repeat_toggle_noop = False
+        self.repeat_submit_ignore = set()
         self.asset_update_ignore = set()
+        self.card_update_ignore = set()
+        self.card_create_ignore = set()
         self.tag_update_ignore = set()
         self.tag_archive_noop = False
         self.category_submitmultiple_skip = set()
@@ -164,6 +234,10 @@ class FakeServer:
                       "conf_ids": [], "has_failed": 0}
             for bill in bills.get("changelist", []):
                 bid = str(bill["id"])
+                if self.syncall_accept_limit is not None and \
+                        len(result["new_ids"]) + len(result["update_ids"]) >= \
+                        self.syncall_accept_limit:
+                    continue
                 result["update_ids" if bid in self.store else "new_ids"].append(bid)
                 self.store[bid] = dict(bill)
                 if str(bill.get("type")) in ("2", "3"):
@@ -397,6 +471,8 @@ class FakeServer:
                 "type": str(rep.get("type")),
                 "value": [str(v) for v in rep.get("value") or []]}
             row_data.setdefault("time", "12:0")
+            for key in self.repeat_submit_ignore:
+                row_data.pop(key, None)
             self.repeat_tasks.append({
                 "id": new_id, "status": "1", "count": "0",
                 "type": str(task.get("type", 0)),
@@ -475,6 +551,9 @@ class FakeServer:
                 "install": receipt, "bills": bills}})
         if path == "/budget/list":
             key = (form["bookid"][0], form["flts"][0])
+            self.budget_reads += 1
+            if self.budget_reads == 2 and self.budget_read_mutation is not None:
+                self.budget_read_mutation(self, key)
             return json.dumps({"ec": 200, "data": {
                 "list": [dict(r) for r in self.budgets.get(key, [])],
                 "daystats": None}})
@@ -594,12 +673,17 @@ class FakeServer:
             cid = str(obj.get("id") or "")
             if cid and cid != "0":
                 card = next(c for c in self.cards if c["id"] == cid)
-                card.update({k: v for k, v in obj.items() if k != "id"})
+                updates = {k: v for k, v in obj.items() if k != "id"}
+                for key in self.card_update_ignore:
+                    updates.pop(key, None)
+                card.update(updates)
                 return json.dumps({"ec": 200, "data": dict(card)})
             card = dict(obj)
             card["id"] = str(194000 + len(self.cards) + 1)
             card["cardno"] = " ".join(
                 card["cardno"][i:i + 4] for i in range(0, len(card["cardno"]), 4))
+            for key in self.card_create_ignore:
+                card[key] = "WRONG"
             self.cards.append(card)
             return json.dumps({"ec": 200, "data": dict(card)})
         if path == "/usercard/delete":
@@ -669,6 +753,8 @@ class FakeServer:
                 self.store = {
                     bid: bill for bid, bill in self.store.items()
                     if str(bill.get("packid")) != did}
+            for bid in self.import_delete_extra_ids:
+                self.store.pop(str(bid), None)
             if self.import_packs_bad:
                 self.import_packs_bad_after_delete = True
             return json.dumps({"ec": 200, "data": {}})
@@ -891,6 +977,29 @@ class EditDeleteTest(unittest.TestCase):
         with self.assertRaises(QianjiError) as ctx:
             client.update_bill(bill["id"], money="1.00")
         self.assertEqual(ctx.exception.code, "WRITE_SCENARIO")
+
+    def test_update_post_accept_pull_failure_is_unconfirmed(self):
+        client, _server = server_client([PLAIN_BILL])
+        with mock.patch.object(
+                client, "sync_pull_all",
+                side_effect=QianjiError("UPSTREAM_UNCERTAIN", "pull timed out")):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(PLAIN_BILL["id"], remark="新备注")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(exc.details["accepted_ids"], [PLAIN_BILL["id"]])
+
+    def test_update_verifies_submitted_time(self):
+        client, _server = server_client([PLAIN_BILL])
+        returned = dict(PLAIN_BILL, remark="只改备注",
+                        time=str(int(PLAIN_BILL["time"]) + 1))
+        with mock.patch.object(client, "sync_pull_all", return_value={
+                "bills": [returned], "categories": [], "deletes": []}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(PLAIN_BILL["id"], remark="只改备注")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("时间", ctx.exception.message)
 
 
 class RefundReimburseTest(unittest.TestCase):
@@ -1124,6 +1233,25 @@ class CurrencyBatchTest(unittest.TestCase):
         self.assertEqual(Decimal(assets[a["id"]]["money"]), Decimal("100"))
         self.assertEqual(Decimal(assets[b["id"]]["money"]), Decimal("147.5"))
 
+    def test_transfer_post_accept_pull_failure_is_unconfirmed(self):
+        client, _server = server_client([])
+        a, b = self._two_assets(client)
+        original_call_once = client._call_once
+
+        def call_once(path, body=None):
+            if path == "/syncv2/pull":
+                raise QianjiError("UPSTREAM_UNCERTAIN", "pull timed out")
+            return original_call_once(path, body)
+
+        with mock.patch.object(client, "_call_once", side_effect=call_once):
+            with self.assertRaises(QianjiError) as ctx:
+                client.create_transfer("-1", a["id"], b["id"], "30")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "WRITE_UNCONFIRMED")
+        self.assertEqual(exc.details["write_path"], "/bill/syncall")
+        self.assertEqual(exc.details["read_path"], "/syncv2/pull")
+        self.assertFalse(exc.details["retryable"])
+
     def test_transfer_fee_and_discount_conflict(self):
         client, _ = server_client([])
         a, b = self._two_assets(client)
@@ -1275,6 +1403,53 @@ class CategoryAdvancedTest(unittest.TestCase):
         # 字符串数组会被服务端回 Transaction aborted）
         sent_v = json.loads(server.last_submitmultiple_v)
         self.assertEqual(sent_v, [{"name": "批量甲"}, {"name": "批量乙"}])
+
+    def test_create_categories_rejects_duplicate_request_names(self):
+        client, server = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_categories(["重复", "重复"])
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertNotIn("/category/submitmultiple", server.calls)
+
+    def test_create_categories_does_not_claim_existing_same_name(self):
+        client, server = server_client([])
+        server.categories.append({
+            "id": "old", "name": "旧分类", "type": "0", "bookid": "-1",
+            "parentid": "-1", "level": "1", "sort": "500",
+            "userid": "u-test",
+        })
+        original_call = client.call
+
+        def empty_receipt(path, body=None):
+            if path == "/category/submitmultiple":
+                return {"list": []}
+            return original_call(path, body)
+
+        client.call = empty_receipt
+        out = client.create_categories(["旧分类"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["created"], [])
+        self.assertEqual(out["missing"][0]["name"], "旧分类")
+
+    def test_create_categories_rejects_duplicate_returned_ids_by_name(self):
+        client, _server = server_client([])
+        original_call = client.call
+
+        def duplicate_receipt(path, body=None):
+            if path == "/category/submitmultiple":
+                return {"list": [
+                    {"id": "new-1", "name": "同名", "type": "0",
+                     "bookid": "-1", "parentid": "-1"},
+                    {"id": "new-2", "name": "同名", "type": "0",
+                     "bookid": "-1", "parentid": "-1"},
+                ]}
+            return original_call(path, body)
+
+        client.call = duplicate_receipt
+        out = client.create_categories(["同名"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["created"], [])
+        self.assertIn("多个同名", out["missing"][0]["reason"])
 
     def test_move_and_change_level(self):
         client, _ = server_client([])
@@ -1480,6 +1655,21 @@ class RepeatCreateTest(unittest.TestCase):
         self.assertNotIn("/repeat_task/submit", server.calls)
         self.assertEqual(server.repeat_tasks, [])
 
+    def test_create_verifies_all_submitted_optional_fields(self):
+        client, server = server_client([])
+        _seed_global_category(server)
+        fields = {"fromid", "targetid", "fee", "end", "time", "tags"}
+        server.repeat_submit_ignore = set(fields)
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_repeat_task(
+                "-1", "10", "10.00", "month", [1], "2027-01-01",
+                from_asset_id="1001", target_asset_id="1002", fee="1.50",
+                end_date="2027-12-31", end_count=12, time="08:30",
+                tag_ids=["t1"])
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        for field in fields:
+            self.assertIn(field, ctx.exception.message)
+
     def test_create_unknown_category_zero_submit(self):
         client, server = server_client([])
         _seed_global_category(server)
@@ -1659,6 +1849,20 @@ class InstallmentCreateTest(unittest.TestCase):
         self.assertTrue(out_del["verified"])
         self.assertEqual(client.list_installments(), [])
 
+    def test_hidden_credit_card_installments_are_listed_and_verified(self):
+        client, server = server_client([])
+        _seed_credit_asset(server)
+        server.assets["1711207576673"]["status"] = "2"
+        server.installments.append({
+            "id": "hidden-plan", "assetid": "1711207576673",
+            "status": "1", "money": "10.00", "totalmoney": "20.00",
+            "totalcount": "2", "count": "1",
+        })
+        self.assertEqual(
+            [p["id"] for p in client.list_installments()], ["hidden-plan"])
+        out = client.delete_installment("hidden-plan")
+        self.assertTrue(out["verified"])
+
     def test_create_param_validation_zero_submit(self):
         client, server = server_client([])
         _seed_global_category(server)
@@ -1793,6 +1997,70 @@ class BudgetWriteTest(unittest.TestCase):
                 call()
         self.assertNotIn("/budget/submitv2", server.calls)
 
+    def test_set_aborts_when_budget_is_added_before_submit(self):
+        client, server = server_client([])
+        self._seed(server)
+
+        def add_concurrent(_server, key):
+            _server.budgets[key].append({
+                "budgetid": "b3", "bookid": "-1", "cateid": "20",
+                "flag": "2", "type": "1", "typeinfo": "2027,1",
+                "money": "200", "used": "0", "count": "0",
+                "userid": "u-test", "notbudget": "0",
+            })
+
+        server.budget_read_mutation = add_concurrent
+        with self.assertRaises(QianjiError) as ctx:
+            client.budget_set(bookid="-1", money="1200", cateid="10",
+                              kind="month", year=2027, month=1)
+        self.assertEqual(ctx.exception.code, "BUDGET_CONCURRENT_MODIFICATION")
+        self.assertTrue(ctx.exception.details["retryable"])
+        self.assertNotIn("/budget/submitv2", server.calls)
+
+    def test_delete_aborts_when_budget_is_removed_before_submit(self):
+        client, server = server_client([])
+        self._seed(server)
+
+        def remove_concurrent(_server, key):
+            _server.budgets[key] = [
+                row for row in _server.budgets[key]
+                if row["budgetid"] != "b2"]
+
+        server.budget_read_mutation = remove_concurrent
+        with self.assertRaises(QianjiError) as ctx:
+            client.budget_delete(bookid="-1", cateid="10",
+                                 kind="month", year=2027, month=1)
+        self.assertEqual(ctx.exception.code, "BUDGET_CONCURRENT_MODIFICATION")
+        self.assertNotIn("/budget/submitv2", server.calls)
+
+    def test_budget_scope_lock_is_shared_across_client_instances(self):
+        first, _ = server_client([])
+        second, _ = server_client([])
+        entered = threading.Event()
+        release = threading.Event()
+        acquired = threading.Event()
+
+        def hold_first():
+            with first._budget_scope_lock("-1", self.FLTS):
+                entered.set()
+                release.wait(2)
+
+        def acquire_second():
+            with second._budget_scope_lock("-1", self.FLTS):
+                acquired.set()
+
+        holder = threading.Thread(target=hold_first)
+        waiter = threading.Thread(target=acquire_second)
+        holder.start()
+        self.assertTrue(entered.wait(1))
+        waiter.start()
+        time.sleep(0.05)
+        self.assertFalse(acquired.is_set())
+        release.set()
+        holder.join(2)
+        waiter.join(2)
+        self.assertTrue(acquired.is_set())
+
 
 class ReadonlyResearchTest(unittest.TestCase):
     def test_user_cards_and_import_and_account(self):
@@ -1863,6 +2131,41 @@ class V080Test(unittest.TestCase):
         client.update_bill(bill["id"], money="21.00")
         self.assertEqual(server.store[bill["id"]]["extra"]["tags"], ["t5"])
         self.assertEqual(server.store[bill["id"]]["tags"], ["t5"])
+
+    def test_update_inherited_multi_tags_rejected_for_free_user(self):
+        bill = dict(PLAIN_BILL, extra={
+            "flag": 3, "tags": ["t1", "t2"], "transfee": 0})
+        client, server = server_client([bill])
+        server.viptype, server.vipend = "-1", "-1"
+        with self.assertRaises(QianjiError) as ctx:
+            client.update_bill(bill["id"], remark="只改备注")
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+        self.assertNotIn("/bill/syncall", server.calls)
+        self.assertEqual(server.store[bill["id"]]["extra"]["tags"], ["t1", "t2"])
+
+    def test_update_verifies_inherited_tags(self):
+        bill = dict(PLAIN_BILL, extra={
+            "flag": 0, "tags": ["t5"], "transfee": 0})
+        client, _server = server_client([bill])
+        returned = dict(bill, money="21.00", extra={})
+        with mock.patch.object(client, "sync_pull_all", return_value={
+                "bills": [returned], "categories": [], "deletes": []}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(bill["id"], money="21.00")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("标签", ctx.exception.message)
+
+    def test_update_verifies_inherited_flag(self):
+        bill = dict(PLAIN_BILL, extra={
+            "flag": 3, "tags": [], "transfee": 0})
+        client, _server = server_client([bill])
+        returned = dict(bill, remark="只改备注", extra={"tags": []})
+        with mock.patch.object(client, "sync_pull_all", return_value={
+                "bills": [returned], "categories": [], "deletes": []}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(bill["id"], remark="只改备注")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertIn("flag", ctx.exception.message)
 
     def test_batch_modify_tags_and_flag(self):
         b1 = dict(PLAIN_BILL, id="1700000000000100001")
@@ -1990,6 +2293,34 @@ class V080Test(unittest.TestCase):
         out = client.delete_user_card(c1["id"])
         self.assertTrue(out["deleted"])
         self.assertEqual([c["id"] for c in client.list_user_cards()], [c2["id"]])
+
+    def test_usercard_create_verifies_bank_owner_remark_and_images(self):
+        client, server = server_client([])
+        server.card_create_ignore = {"bank", "owner", "remark", "images"}
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_user_card(
+                "6222020200112277", bank="测试银行", owner="张三",
+                remark="新卡", images=["card.png"])
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertFalse(ctx.exception.details["retryable"])
+        self.assertIn("bank", ctx.exception.message)
+
+    def test_usercard_update_verifies_bank_owner_remark_and_images(self):
+        client, server = server_client([])
+        card = client.create_user_card("6222020200112288", bank="原银行")
+        cases = {
+            "bank": {"bank": "新银行"},
+            "owner": {"owner": "新持有人"},
+            "remark": {"remark": "新备注"},
+            "images": {"images": ["card.png"]},
+        }
+        for field, kwargs in cases.items():
+            with self.subTest(field=field):
+                server.card_update_ignore = {field}
+                with self.assertRaises(QianjiError) as ctx:
+                    client.update_user_card(card["id"], **kwargs)
+                self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+                self.assertIn(field, ctx.exception.message)
 
     def test_usercard_masking_handles_dict_envelope(self):
         client, _server = server_client([])
@@ -2589,6 +2920,17 @@ class EntitlementGateTest(unittest.TestCase):
         self.assertTrue(out["verified"])
         self.assertIn("/saving/deposit", server.calls)
 
+    def test_saving_delete_bills_requires_scope_verification(self):
+        client, server = server_client([])
+        server.saving_plans = [{
+            "id": "sp1", "name": "计划一", "transactions": [
+                {"transid": "d1", "billid": "b1"}]}]
+        server.store["b1"] = dict(PLAIN_BILL, id="b1")
+        out = client.delete_saving_plan("sp1", delete_bills=True)
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["status"], "delete_accepted_unverified")
+        self.assertEqual(out["remaining_bill_ids"], ["b1"])
+
     def test_free_saving_and_installment_reach_server(self):
         # 2026-12-04 免费测试账号实测坐实：存钱/分期无会员门槛，
         # v0.11.1 摘除前端拦截——免费档位下两族操作应直达服务端。
@@ -2711,6 +3053,90 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "IMPORT_SUBMIT_AMBIGUOUS")
         self.assertNotIn("/import/confirmresult", server.calls)
 
+    def test_import_poll_failure_after_submit_is_unconfirmed(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        calls = {"n": 0}
+
+        def pack_ids():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {}
+            raise QianjiError("UPSTREAM_UNCERTAIN", "packs timed out")
+
+        with mock.patch.object(client, "_pack_ids", side_effect=pack_ids):
+            with self.assertRaises(QianjiError) as ctx:
+                client.import_submit_file(
+                    "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "IMPORT_SUBMIT_UNCONFIRMED")
+        self.assertFalse(exc.details["retryable"])
+        self.assertEqual(exc.details["key"], "importfile/key.csv")
+
+    def test_import_direct_response_without_key_fails_closed(self):
+        client, _server = self._import_client()
+        original_call = client.call
+
+        def call(path, body=None):
+            if path == "/import/submitfile":
+                return {"id": "p-other"}
+            return original_call(path, body)
+
+        with mock.patch.object(client, "call", side_effect=call):
+            with self.assertRaises(QianjiError) as ctx:
+                client.import_submit_file(
+                    "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "IMPORT_SUBMIT_UNCONFIRMED")
+        self.assertEqual(exc.details["candidate_pack_ids"], ["p-other"])
+        self.assertFalse(exc.details["retryable"])
+
+    def test_import_async_candidate_without_key_fails_closed(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        calls = {"n": 0}
+
+        def pack_ids():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {}
+            return {"p-other": {
+                "id": "p-other", "filename": "x.csv", "pt": "77",
+                "bookid": "-1", "assetid": "-1",
+            }}
+
+        with mock.patch.object(client, "_pack_ids", side_effect=pack_ids):
+            with self.assertRaises(QianjiError) as ctx:
+                client.import_submit_file(
+                    "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        exc = ctx.exception
+        self.assertEqual(exc.code, "IMPORT_SUBMIT_UNCONFIRMED")
+        self.assertEqual(exc.details["candidate_pack_ids"], ["p-other"])
+        self.assertFalse(exc.details["retryable"])
+
+    def test_import_async_candidate_requires_exact_key(self):
+        client, server = self._import_client()
+        server.submitfile_silent = True
+        calls = {"n": 0}
+
+        def pack_ids():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {}
+            common = {"filename": "x.csv", "pt": "77",
+                      "bookid": "-1", "assetid": "-1"}
+            return {
+                "p-other": dict(common, id="p-other",
+                                v="importfile/other.csv"),
+                "p-expected": dict(common, id="p-expected",
+                                   v="importfile/key.csv"),
+            }
+
+        with mock.patch.object(client, "_pack_ids", side_effect=pack_ids):
+            pack = client.import_submit_file(
+                "importfile/key.csv", 77, "-1", "-1", "x.csv")
+        self.assertEqual(pack["id"], "p-expected")
+
     def test_import_delete_residual_data_is_unverified(self):
         client, server = self._import_client()
         client.import_template_file(self.CSV)
@@ -2722,6 +3148,18 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
         self.assertEqual(out["status"], "delete_accepted_unverified")
         self.assertIn("p1", out["remaining_pack_ids"])
         self.assertTrue(out["remaining_bill_ids"])
+
+    def test_import_delete_detects_unrelated_bill_loss(self):
+        client, server = self._import_client()
+        server.store["unrelated"] = dict(
+            PLAIN_BILL, id="unrelated", packid=None)
+        client.import_template_file(self.CSV)
+        server.import_delete_extra_ids = {"unrelated"}
+        out = client.import_delete_pack("p1")
+        self.assertTrue(out["delete_accepted"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["unexpected_missing_bill_ids"], ["unrelated"])
+        self.assertIn("无关账单", out["error"])
 
     def test_import_delete_post_structure_error_is_unverified(self):
         client, server = self._import_client()
@@ -2758,6 +3196,27 @@ class ClientIntegrityHardeningTest(unittest.TestCase):
         out = client.saving_cancel_deposit("dep1")
         self.assertFalse(out["verified"])
         self.assertIn("仍存在", out["error"])
+
+    def test_saving_cancel_only_verifies_target_plan_transactions(self):
+        client, server = server_client([])
+        before = [
+            {"planid": "target", "transactions": [
+                {"transid": "dep1", "amount": "10"}]},
+            {"planid": "other", "transactions": [
+                {"transid": "dep2", "amount": "20"}]},
+        ]
+        after = [
+            {"planid": "target"},
+            {"planid": "other", "transactions": [
+                {"transid": "dep2", "amount": "20"}]},
+        ]
+        with mock.patch.object(
+                client, "list_saving_plans", side_effect=[before, after]):
+            out = client.saving_cancel_deposit("dep1")
+        self.assertTrue(out["confirmed"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["error_code"], "WRITE_UNCONFIRMED")
+        self.assertIn("原目标计划", out["error"])
 
     def test_saving_rule_missing_critical_field_rejected_before_submit(self):
         client, server = server_client([])

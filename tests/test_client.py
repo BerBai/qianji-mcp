@@ -18,7 +18,8 @@ from qianji_mcp import client as client_mod  # noqa: E402
 from qianji_mcp.client import QianjiClient, QianjiError, signature, md5  # noqa: E402
 from qianji_mcp.client import membership_from_userinfo  # noqa: E402
 from qianji_mcp import session_store  # noqa: E402
-from qianji_mcp.stats import bills_to_csv, compute_stats  # noqa: E402
+from qianji_mcp.stats import (  # noqa: E402
+    bills_to_csv, compute_stats, search_bills_local)
 
 
 def envelope(data, ec=200):
@@ -474,6 +475,26 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
         self.assertEqual(len(fake.calls), 3)
 
+    def test_core_list_read_paths_retry_on_9002(self):
+        for path in ("/syncv2/pull", "/repeat_task/list",
+                     "/installment/list"):
+            with self.subTest(path=path):
+                fake = FakeTransport()
+                state = {"n": 0}
+
+                def flaky(_h, _b, state=state):
+                    state["n"] += 1
+                    if state["n"] == 1:
+                        return envelope(None, ec=9002)
+                    return envelope({"list": []})
+
+                fake.add(path, flaky)
+                client = self._client(
+                    fake, min_interval=0, sleeper=lambda _s: None,
+                    clock=lambda: 0.0)
+                self.assertEqual(client.call(path), {"list": []})
+                self.assertEqual(state["n"], 2)
+
     def test_asset_statend_is_write_path_and_not_retried(self):
         fake = FakeTransport()
         fake.add("/asset/statend", lambda h, b: envelope(None, ec=9002))
@@ -493,6 +514,21 @@ class PacingAndThrottleRetryTest(unittest.TestCase):
             client.call("/asset/submit", {"v": "{}"})
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
         self.assertEqual(len(fake.calls), 1)
+
+    def test_paged_list_fails_closed_after_fifty_full_pages(self):
+        calls = {"n": 0}
+
+        def fetcher(_url, _headers, _body):
+            calls["n"] += 1
+            return envelope({"list": [{"id": str(calls["n"])}]})
+
+        client = QianjiClient(
+            session={"uid": "u", "utoken": "t", "devid": "d"},
+            fetcher=fetcher, sleeper=lambda _s: None)
+        with self.assertRaises(QianjiError) as ctx:
+            client._paged_list("/repeat_task/list")
+        self.assertEqual(ctx.exception.code, "PAGINATION_LIMIT")
+        self.assertEqual(calls["n"], 50)
 
 
 class SessionStoreSecurityTest(unittest.TestCase):
@@ -699,6 +735,46 @@ class NormalizeBillTest(unittest.TestCase):
 
 
 class CsvExportSecurityTest(unittest.TestCase):
+    def test_category_names_are_scoped_by_book_with_global_fallback(self):
+        categories = [
+            {"id": "10", "bookid": "A", "name": "A-food"},
+            {"id": "10", "bookid": "B", "name": "B-food"},
+            {"id": "10", "bookid": "-1", "name": "global-food"},
+        ]
+        bills = [
+            {"id": "1", "bookid": "A", "cateid": "10", "type": 0,
+             "money": "1.00", "time": 1700000000, "remark": "a"},
+            {"id": "2", "bookid": "C", "cateid": "10", "type": 0,
+             "money": "2.00", "time": 1700000001, "remark": "c"},
+        ]
+        searched = search_bills_local(bills, categories, "food")
+        self.assertEqual(
+            [(b["id"], b["category_name"]) for b in searched],
+            [("1", "A-food"), ("2", "global-food")])
+        rows = list(csv.reader(io.StringIO(bills_to_csv(bills, categories))))
+        exported = {row[0]: row[5] for row in rows[1:]}
+        self.assertEqual(exported, {"1": "A-food", "2": "global-food"})
+        stats = compute_stats(bills, categories)
+        self.assertEqual(
+            sorted((row["bookid"], row["name"], row["expense"])
+                   for row in stats["by_category"]),
+            [("-1", "global-food", "2.00"), ("A", "A-food", "1.00")])
+
+    def test_merged_categories_keeps_same_id_in_different_books(self):
+        client = QianjiClient(
+            session={"uid": "u", "utoken": "t", "devid": "d"},
+            fetcher=lambda *_args: None)
+        client.list_categories = lambda bookid=None: [
+            {"id": "10", "bookid": "A", "name": "A-full"},
+            {"id": "10", "bookid": "B", "name": "B-full"},
+        ]
+        merged = client._merged_categories([
+            {"id": "10", "bookid": "A", "name": "A-sync"},
+        ])
+        self.assertEqual(len(merged), 2)
+        by_book = {row["bookid"]: row["name"] for row in merged}
+        self.assertEqual(by_book, {"A": "A-full", "B": "B-full"})
+
     def test_formula_injection_is_escaped_without_changing_money(self):
         bills = [{
             "id": "1", "bookid": "-1", "cateid": "10", "type": 0,

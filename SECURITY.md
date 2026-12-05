@@ -8,20 +8,22 @@ and can be backported safely.
 
 Older tags, wheels, and sdists are **historical/unsupported**. They may contain
 pre-fix code, internal research references, or unresolved source/licensing
-issues. Published release assets are immutable: do not delete or replace assets
-under an existing published tag. Mark old releases as historical/unsupported in
-release notes or documentation; publish a new version when content must change.
-A break-glass replacement requires a separately documented security decision,
-audit trail, and explicit maintainer approval.
+issues. Repository immutable releases are enabled as of 2026-12-06, so new
+published release assets cannot be replaced in place. Historical releases are
+not retroactively immutable; do not delete or replace assets under any existing
+published tag. Mark old releases as historical/unsupported in release notes or
+documentation; publish a new version when content must change. A break-glass
+replacement requires a separately documented security decision, audit trail,
+and explicit maintainer approval.
 
 ## Release approval and source gate
 
-As of 2026-12-05, the `release` environment has:
+As of 2026-12-06, the `release` environment has:
 
 - `prevent_self_review=true`;
 - `can_admins_bypass=false`;
-- only one required reviewer, **BerBai**;
-- no deployment branch policy (`deployment_branch_policy=null`).
+- protected-branch deployment policy enabled;
+- only one required reviewer, **BerBai**.
 
 Because the only reviewer is also the normal workflow initiator, the current
 environment cannot provide an independent approval for a release started by
@@ -44,14 +46,15 @@ Current GitHub settings and remaining gaps:
 | `main` branch protection | enabled: PR + required checks, admin enforcement, no force push/deletion, linear history | Keep enabled; add independent approval when a second collaborator exists |
 | Repository rulesets | `Protect release tags` active for `refs/tags/v*`; deletion and non-fast-forward mutation blocked | Keep enabled; creation remains allowed for approved releases |
 | Release environment reviewer | only `BerBai` | Add an independent reviewer/team |
+| Immutable releases | enabled for new releases; historical releases are not retroactive | Keep enabled |
 | Dependabot security updates | enabled | Keep enabled |
 | Secret scanning / push protection | enabled | Keep enabled |
 | Secret scanning non-provider patterns | disabled | Recommended hardening |
 | Secret scanning validity checks | disabled | Recommended hardening |
 | CodeQL trigger | PR to `main`, push to `main`, weekly, manual | Configured in `.github/workflows/codeql.yml` |
 | Required CodeQL/CI checks | enforced: `Analyze Python`, `actionlint`, `Secret scan`, and every `Python 3.x` job | Keep all checks required |
-| Actions allowed policy | `all`; `sha_pinning_required=false` | Restrict to approved actions and enforce SHA pinning |
-| Build tools | exact `build`/`twine`/`setuptools` pins; no hash lock | Add hash-locked constraints; sdist smoke already uses `--no-build-isolation` |
+| Actions allowed policy | `selected`: `actions/*` and `github/codeql-action/*`; `sha_pinning_required=true` | Keep restricted and SHA-pinned |
+| Build tools | exact `build`/`twine`/`setuptools` pins in one pyproject dev group, checked by `tools/check_build_tools.py`; no hash lock | Add hash-locked constraints; sdist smoke already uses `--no-build-isolation` |
 
 `main` currently enforces PR + required checks but does **not** require an
 independent human approval because the repository has only one collaborator.
@@ -125,13 +128,15 @@ Out of scope for this security process:
 Dependabot version updates are configured in `.github/dependabot.yml`.
 Dependabot **security updates** are enabled in the repository settings.
 `pyproject.toml` contains the exact `build`, `twine`, and `setuptools` pins in a
-Dependabot-visible optional dependency group.
+Dependabot-visible optional dependency group. `tools/check_build_tools.py` is the
+single workflow-facing checker, so Dependabot version updates do not require a
+second hard-coded version map in CI or release YAML.
 
 CodeQL runs on pull requests targeting `main`, pushes to `main`, a weekly
 schedule, and manual dispatch. The workflow uses `pull_request`, not
 `pull_request_target`, so fork pull requests do not receive a privileged
-checkout or repository secrets. CodeQL is not an effective merge gate until the
-`Analyze Python` check is required by branch protection.
+checkout or repository secrets. `Analyze Python` is a required branch-protection
+check as of 2026-12-06.
 
 CI also runs a pinned gitleaks scan against the checked-out tree; it does not
 send repository contents to an external service. The release build re-runs both
@@ -139,12 +144,16 @@ actionlint and gitleaks before producing artifacts. Gitleaks uses a current-tree
 scan, not a full Git-history scan. Secret-scanning push protection is enabled on
 GitHub.
 
-Release artifacts are built from a checked-out commit, hashed with
-`SHA256SUMS`, downloaded into the release job, re-verified with `sha256sum -c SHA256SUMS` inside `dist`,
-checked for the exact wheel/sdist file set, and checked for distribution
-metadata version. Recovery mode only accepts an annotated tag that is an
-ancestor of `origin/main` and only repairs a draft release. A published release
-must never be deleted, replaced, or mutated in place.
+Release artifacts are built from a checked-out commit. `BUNDLE.sha256` covers
+the complete bundle: wheel, sdist, `dist/SHA256SUMS`, `__init__.py`,
+`CHANGELOG.md`, and `commit_sha`. The read-only verification job and the
+write-capable publish job both verify the full bundle before use; the release
+job also checks `dist/SHA256SUMS` and wheel/sdist metadata and compares artifact
+metadata with the checked-out commit. Repository immutable releases are enabled
+for new releases as of 2026-12-06, but historical releases are not retroactively
+immutable. Recovery mode only accepts an annotated tag that is an ancestor of
+`origin/main`, runs only from `main`, and only repairs a draft release. A
+published release must never be deleted, replaced, or mutated in place.
 
 Build tools are exact-version pinned, but this is **not** a full hash lock.
 Transitive build dependencies can still be resolved from PyPI; adding a

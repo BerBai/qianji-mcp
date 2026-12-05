@@ -16,7 +16,9 @@ you agree to follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 Run these from the repository root before opening a pull request:
 
 ```bash
-python -m pip install ".[dev]"
+python -m pip install "setuptools==$(python tools/check_build_tools.py --print-version setuptools)"
+python -m pip install --no-build-isolation ".[dev]"
+python tools/check_build_tools.py
 python -m pip check
 python -m unittest discover -s tests -v
 python -m compileall -q qianji_mcp
@@ -32,9 +34,9 @@ before producing artifacts. CodeQL analyzes pull requests to `main`, pushes to
 CI runs the offline suite on Python 3.9, 3.10, 3.11, 3.12, 3.13, and 3.14,
 builds the wheel and sdist, checks metadata, installs both distributions in
 temporary environments, runs `pip check`, and smoke-tests `qianji --help` plus
-MCP `initialize`. The sdist smoke test installs the exact pinned `setuptools`
-and uses `--no-build-isolation`, so it does not silently resolve a newer build
-backend.
+MCP `initialize`. The sdist smoke test reads the exact `setuptools` pin from
+`pyproject.toml` and uses `--no-build-isolation`, so it does not silently
+resolve a newer build backend.
 
 ## Never commit or paste sensitive data
 
@@ -94,10 +96,13 @@ that the checkout equals `origin/main`, runs tests and build checks, and creates
 an annotated `vX.Y.Z` tag on that exact commit after the `release` environment
 approval. The workflow does not commit, rewrite, or push `main`.
 
-The `release` environment currently has `prevent_self_review=true` and
-`can_admins_bypass=false`, but only `BerBai` is a required reviewer. Add a second
-independent reviewer or reviewer team before relying on the approval gate; do
-not disable self-review protection to work around the single-reviewer setup.
+As of 2026-12-06, the repository has immutable releases enabled, the `release`
+environment is restricted to protected branches, `prevent_self_review=true`, and
+`can_admins_bypass=false`. The environment still has only `BerBai` as a required
+reviewer, so it is not yet an independent approval gate. Add a second independent
+reviewer or reviewer team before relying on release approval; do not disable
+self-review protection to work around the single-reviewer setup. Existing
+published releases are not retroactively made immutable.
 
 ### Recovery release
 
@@ -106,7 +111,8 @@ release. The supplied tag must:
 
 - be annotated (signed tags are accepted and should be preferred);
 - point to a commit that is an ancestor of `origin/main`;
-- match the versions in both `pyproject.toml` and `qianji_mcp/__init__.py`.
+- match the versions in both `pyproject.toml` and `qianji_mcp/__init__.py`;
+- be run from `main`; recovery mode does not allow dispatching arbitrary branches.
 
 Recovery only accepts an existing **draft** release. A published release must
 never be deleted, replaced, or mutated in place. If a published artifact is
@@ -116,15 +122,21 @@ with security review and an audit trail.
 ### Artifact and checksum rules
 
 The build job creates exactly one wheel and one sdist, generates
-`SHA256SUMS`, and smoke-tests both distributions. The release job downloads the
-artifact, runs `(cd dist && sha256sum -c SHA256SUMS)`, verifies the exact file set, and
-checks the `qianji-mcp` metadata version in both the wheel and sdist before any
-GitHub release is created or changed.
+`SHA256SUMS`, and smoke-tests both distributions. It also creates
+`BUNDLE.sha256` covering the wheel, sdist, `dist/SHA256SUMS`, `__init__.py`,
+`CHANGELOG.md`, and `commit_sha`. The verification and publish jobs download
+that bundle and first verify the complete manifest and commit binding, then
+verify `dist/SHA256SUMS` and the wheel/sdist metadata. Artifact metadata is
+compared with the checked-out commit; release notes are extracted from the
+checked-out `CHANGELOG.md`, not copied from the artifact.
 
-Build tools are exact-version pinned in `pyproject.toml` and visible to
-Dependabot: `build==1.4.4`, `twine==6.2.0`, and `setuptools==82.0.1`. The
-Dependabot-suggested patched `setuptools==84.1.0` was not installable from PyPI
-as of 2026-12-05, so the two open setuptools alerts remain tracked as an
+The exact build-tool pins live only in
+`[project.optional-dependencies].dev` in `pyproject.toml` and are visible to
+Dependabot. `tools/check_build_tools.py` reads that single source and checks the
+installed versions; CI and release workflows do not keep a second expected-version
+map. Current pins are `build==1.4.4`, `twine==6.2.0`, and `setuptools==82.0.1`.
+The Dependabot-suggested patched `setuptools==84.1.0` was not installable from
+PyPI as of 2026-12-05, so the two open setuptools alerts remain tracked as an
 upstream-patch gap rather than being hidden with an unbuildable pin. The build
 and sdist smoke use `--no-build-isolation`. This is **not** a full hash lock:
 transitive dependencies can still be resolved from PyPI. A hash-locked
@@ -133,16 +145,19 @@ must not be described as complete until implemented.
 
 ## Repository protection runbook
 
-As of 2026-12-05, `main` branch protection and the `Protect release tags`
-ruleset are applied. The commands below are kept for audit and recovery; they
-use GitHub's classic branch protection API and repository rulesets API.
+As of 2026-12-06, `main` branch protection, the `Protect release tags` ruleset,
+repository immutable releases, protected-branch deployment policy for the
+`release` environment, required SHA pinning, and a restricted Actions allowlist
+are applied. The commands below are kept for audit and recovery; they use
+GitHub's classic branch protection API, repository rulesets API, and Actions
+permissions API.
 
 Prerequisites:
 
 1. Add a second independent collaborator and CODEOWNER. An owner cannot approve
    their own pull request, and the current CODEOWNERS file only lists `BerBai`.
-2. Resolve the second reviewer's numeric user ID and restrict the `release`
-   environment to protected branches:
+2. Resolve the second reviewer's numeric user ID and update the `release`
+   environment to protected branches plus two reviewers:
 
    ```bash
    SECOND_REVIEWER_ID=$(gh api users/REPLACE_WITH_SECOND_REVIEWER --jq '.id')
@@ -224,13 +239,31 @@ Prerequisites:
    JSON
    ```
 
-5. Verify the results:
+5. Keep immutable releases and SHA-pinned/allowlisted Actions enabled:
+
+   ```bash
+   gh api --method PUT repos/BerBai/qianji-mcp/immutable-releases      --input - <<'JSON'
+   {"enabled": true}
+   JSON
+   gh api --method PUT repos/BerBai/qianji-mcp/actions/permissions      --input - <<'JSON'
+   {"enabled": true, "allowed_actions": "selected", "sha_pinning_required": true}
+   JSON
+   gh api --method PUT repos/BerBai/qianji-mcp/actions/permissions/selected-actions      --input - <<'JSON'
+   {"github_owned_allowed": true, "verified_allowed": false,
+    "patterns_allowed": ["actions/*", "github/codeql-action/*"]}
+   JSON
+   ```
+
+6. Verify the results:
 
    ```bash
    gh api repos/BerBai/qianji-mcp/branches/main --jq '{protected:.protected}'
    gh api repos/BerBai/qianji-mcp/rulesets --jq '.[] | {name,target,enforcement}'
    gh api repos/BerBai/qianji-mcp/environments/release \
      --jq '{protection_rules:.protection_rules,deployment_branch_policy:.deployment_branch_policy}'
+   gh api repos/BerBai/qianji-mcp/immutable-releases
+   gh api repos/BerBai/qianji-mcp/actions/permissions
+   gh api repos/BerBai/qianji-mcp/actions/permissions/selected-actions
    ```
 
 The current branch protection deliberately uses `required_approving_review_count=0`
@@ -258,6 +291,7 @@ use the private advisory form and do not include exploit details in public.
 - CI and the release build run actionlint and a pinned gitleaks current-tree
   scan. Do not add a secret-scan step that uploads repository contents to an
   external service.
-- GitHub Actions are pinned to commit SHAs in this repository, but the
-  repository-level `sha_pinning_required` setting is not yet enforced. An
-  administrator should enable it and restrict allowed actions after merging.
+- GitHub Actions are pinned to commit SHAs in this repository. As of 2026-12-06,
+  repository-level `sha_pinning_required` is enforced and the Actions allowlist is
+  restricted to `actions/*` and `github/codeql-action/*`. Keep those settings
+  enabled when adding or changing workflows.

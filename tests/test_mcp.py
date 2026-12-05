@@ -78,6 +78,49 @@ class McpCategoryTest(unittest.TestCase):
         self.assertIn("餐饮", by_cat)
         self.assertEqual(by_cat["餐饮"]["expense"], "8.00")
 
+    def test_category_names_use_bookid_and_global_fallback(self):
+        class CrossBookCategoryStub:
+            bills = [
+                {"id": "a1", "bookid": "A", "cateid": "10", "type": 0,
+                 "money": "1.00", "time": TS_NOV},
+                {"id": "c1", "bookid": "C", "cateid": "11", "type": 0,
+                 "money": "2.00", "time": TS_NOV},
+            ]
+            categories = [
+                {"id": "10", "bookid": "A", "name": "A-food",
+                 "parentid": "-1", "type": 0, "level": 1},
+                {"id": "10", "bookid": "B", "name": "B-food",
+                 "parentid": "-1", "type": 0, "level": 1},
+                {"id": "11", "bookid": "-1", "name": "Global",
+                 "parentid": "-1", "type": 0, "level": 1},
+            ]
+
+            def sync_pull_all(self, bookid="-1"):
+                return {"bills": self.bills, "categories": [],
+                        "deletes": [], "cursors": {}}
+
+            def list_categories(self, bookid=None):
+                return list(self.categories)
+
+            def search_bills(self, keyword, bookid="-1", date_from=None,
+                             date_to=None):
+                rows = [dict(raw, category_name="B-food")
+                        for raw in self.bills]
+                return {"count": len(rows), "list": rows}
+
+        stub = CrossBookCategoryStub()
+        with mock.patch.object(mcp_server, "get_client", lambda: stub):
+            bills = mcp_server.tool_bills({})
+            search = mcp_server.tool_search_bills({"keyword": "x"})
+            stats_a = mcp_server.tool_stats({"bookid": "A"})
+
+        names = {item["id"]: item["category_name"] for item in bills["list"]}
+        self.assertEqual(names, {"a1": "A-food", "c1": "Global"})
+        search_names = {item["id"]: item["category_name"]
+                        for item in search["list"]}
+        self.assertEqual(search_names, {"a1": "A-food", "c1": "Global"})
+        self.assertEqual(stats_a["by_category"][0]["name"], "A-food")
+
     def test_tool_create_category_carries_sync_note(self):
         out = mcp_server.tool_create_category({"name": "下午茶"})
         self.assertEqual(out["category"]["name"], "下午茶")
@@ -350,8 +393,43 @@ class McpPrivacyTest(unittest.TestCase):
         self.assertEqual(stats["by_category"][0]["name"], "餐饮")
         self.assertTrue(stats["untrusted_data"])
 
+    def test_stats_payload_is_recursively_cleaned_before_serialization(self):
+        bad_id = "bad\ud800id"
+
+        class StatsSurrogateStub:
+            def sync_pull_all(self, bookid="-1"):
+                return {
+                    "bills": [{
+                        "id": "1", "bookid": "-1", "cateid": bad_id,
+                        "type": 0, "money": "1.00", "time": TS_NOV,
+                    }],
+                    "categories": [{
+                        "id": bad_id, "bookid": "-1", "name": "x",
+                        "parentid": "-1", "type": 0, "level": 1,
+                    }],
+                    "deletes": [], "cursors": {},
+                }
+
+            def list_categories(self, bookid=None):
+                return []
+
+        with mock.patch.object(
+                mcp_server, "get_client", lambda: StatsSurrogateStub()):
+            stats = mcp_server.tool_stats({})
+            result_text = mcp_server.make_result(stats)["content"][0]["text"]
+        self.assertNotIn("\ud800", json.dumps(stats, ensure_ascii=True))
+        self.assertTrue(result_text.isascii())
+        self.assertNotIn("\ud800", json.loads(result_text)["by_category"][0]["id"])
+        result_text.encode("utf-8")
+
     def test_search_and_duplicates_have_bounded_paging(self):
         class PagingStub:
+            def list_categories(self, bookid=None):
+                return [{
+                    "id": "10", "bookid": "-1", "name": "餐饮",
+                    "parentid": "-1", "type": 0, "level": 1,
+                }]
+
             def search_bills(self, keyword, bookid="-1",
                              date_from=None, date_to=None):
                 rows = [{
@@ -640,6 +718,25 @@ class McpOpaqueFieldSanitizationTest(unittest.TestCase):
         self.assertNotIn("\ud800", encoded)
         self.assertIn("CNY 31m", encoded)
         self.assertIn('"kind": "daily"', encoded)
+
+    def test_unicode_format_and_line_separators_are_replaced(self):
+        raw = "safe\u202eevil\u2066\u200b\u2028line\u2029para"
+        cleaned = mcp_server._clean_untrusted_text(raw)
+        for char in ("\u202e", "\u2066", "\u200b", "\u2028", "\u2029"):
+            self.assertNotIn(char, cleaned)
+        self.assertIn("safe", cleaned)
+        self.assertIn("line", cleaned)
+
+        safe_payload = mcp_server._clean_output_value({
+            "value": raw,
+            "nested": [{"value": raw}],
+            "untrusted_data": True,
+        })
+        payload = json.loads(mcp_server.make_result(
+            safe_payload)["content"][0]["text"])
+        for value in (payload["value"], payload["nested"][0]["value"]):
+            for char in ("\u202e", "\u2066", "\u200b", "\u2028", "\u2029"):
+                self.assertNotIn(char, value)
 
 
 class RepeatStubClient:
@@ -991,6 +1088,10 @@ class McpValidationTest(unittest.TestCase):
     def _error_text(response):
         return response["result"]["content"][0]["text"]
 
+    @classmethod
+    def _error_message(cls, response):
+        return json.loads(cls._error_text(response))["error"]["message"]
+
     def test_boolean_strings_and_numbers_are_rejected(self):
         with mock.patch.object(
                 mcp_server, "get_client",
@@ -1046,7 +1147,7 @@ class McpValidationTest(unittest.TestCase):
                 side_effect=AssertionError("validation must run first")):
             response = self._call("qianji_search_bills", {"keyword": 123})
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("keyword 必须是字符串", self._error_text(response))
+        self.assertIn("keyword 必须是字符串", self._error_message(response))
         tool = next(t for t in mcp_server.TOOLS
                     if t["name"] == "qianji_create_credit_asset")
         base = {
@@ -1061,7 +1162,57 @@ class McpValidationTest(unittest.TestCase):
     def test_arguments_must_be_object(self):
         response = self._call("qianji_books", [])
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("arguments 必须是对象", self._error_text(response))
+        self.assertIn("arguments 必须是对象", self._error_message(response))
+
+    def test_invalid_date_ranges_return_param_before_upstream_access(self):
+        with mock.patch.object(
+                mcp_server, "get_client",
+                side_effect=AssertionError("date validation must run first")):
+            for tool in ("qianji_bills", "qianji_search_bills", "qianji_stats"):
+                arguments = {"from": "not-a-date"}
+                if tool == "qianji_search_bills":
+                    arguments["keyword"] = "x"
+                response = self._call(tool, arguments)
+                self.assertTrue(response["result"]["isError"], tool)
+                self.assertIn("[PARAM]", self._error_text(response), tool)
+                self.assertIn("YYYY-MM-DD", self._error_text(response), tool)
+            response = self._call(
+                "qianji_bills", {"from": "2026-11-02", "to": "2026-11-01"})
+            self.assertIn("from 不能晚于 to", self._error_message(response))
+
+    def test_valid_date_ranges_are_normalized_in_outputs(self):
+        class DateRangeStub:
+            def sync_pull_all(self, bookid="-1"):
+                return {
+                    "bills": [{
+                        "id": "1", "bookid": "-1", "cateid": "10",
+                        "type": 0, "money": "1.00", "time": TS_NOV,
+                    }],
+                    "categories": [], "deletes": [], "cursors": {},
+                }
+
+            def list_categories(self, bookid=None):
+                return []
+
+            def search_bills(self, keyword, bookid="-1", date_from=None,
+                             date_to=None):
+                return {"count": 0, "list": []}
+
+        with mock.patch.object(mcp_server, "get_client", lambda: DateRangeStub()):
+            bills = mcp_server.tool_bills({
+                "from": "2026-11-01", "to": "2026-11-30"})
+            search = mcp_server.tool_search_bills({
+                "keyword": "x", "from": "2026-11-01", "to": "2026-11-30"})
+            stats = mcp_server.tool_stats({
+                "from": "2026-11-01", "to": "2026-11-30"})
+        self.assertEqual(
+            bills["range"], {"from": "2026-11-01", "to": "2026-11-30",
+                             "bookid": "-1"})
+        self.assertEqual(
+            search["range"], {"from": "2026-11-01", "to": "2026-11-30"})
+        self.assertEqual(
+            stats["range"]["from"], "2026-11-01")
+        self.assertEqual(stats["range"]["to"], "2026-11-30")
 
 
 class McpProtocolTest(unittest.TestCase):
@@ -1106,13 +1257,39 @@ class McpProtocolTest(unittest.TestCase):
             "jsonrpc": "2.0", "id": 1, "method": "ping", "params": []})
         self.assertEqual(response["error"]["code"], -32602)
 
+    def test_notifications_without_id_do_not_receive_responses(self):
+        self.assertIsNone(mcp_server.handle({
+            "jsonrpc": "2.0", "method": "ping"}))
+        self.assertIsNone(mcp_server.handle({
+            "jsonrpc": "2.0", "method": "unknown/notification"}))
+        self.assertIsNone(mcp_server._process_line(
+            '{"jsonrpc":"2.0","method":"ping"}'))
+        response = mcp_server.handle({
+            "jsonrpc": "2.0", "id": None, "method": "ping"})
+        self.assertEqual(response["id"], None)
+        self.assertEqual(response["result"], {})
+
+    def test_main_suppresses_notification_output_and_keeps_request_output(self):
+        stdin = io.StringIO(
+            '{"jsonrpc":"2.0","method":"ping"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+        )
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", stdin):
+            with mock.patch.object(sys, "stdout", stdout):
+                mcp_server.main()
+        responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(responses[0]["id"], 2)
+
     def test_tools_call_name_must_be_string(self):
         response = mcp_server.handle({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": 123, "arguments": {}},
         })
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("name 必须是字符串", response["result"]["content"][0]["text"])
+        payload = json.loads(response["result"]["content"][0]["text"])
+        self.assertIn("name 必须是字符串", payload["error"]["message"])
 
     def test_main_reports_parse_and_invalid_request_and_continues(self):
         stdin = io.StringIO(

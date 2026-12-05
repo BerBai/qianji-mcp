@@ -14,6 +14,8 @@ import math
 import os
 import re
 import sys
+import datetime
+import unicodedata
 from copy import deepcopy
 
 from .client import CATEGORY_SYNC_NOTE, QianjiClient, QianjiError
@@ -104,6 +106,7 @@ _UNTRUSTED_TEXT_LIMIT = 500
 _ERROR_TEXT_LIMIT = 240
 _MAX_RESULT_CHARS = 200_000
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_UNSAFE_UNICODE_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
 _SAFE_BILL_FIELDS = (
     "id", "bookid", "cateid", "type", "money", "time", "date",
     "category_name",
@@ -143,10 +146,14 @@ _SAFE_INSTALLMENT_FIELDS = (
 
 
 def _clean_untrusted_text(value, limit=_UNTRUSTED_TEXT_LIMIT):
-    """清洗控制字符/孤立代理项并截断用户可控文本。"""
+    """清洗控制/格式字符与代理项并截断用户可控文本。"""
     if value is None:
         return ""
     text = _CONTROL_CHARS.sub(" ", str(value))
+    text = "".join(
+        " " if unicodedata.category(char) in _UNSAFE_UNICODE_CATEGORIES else char
+        for char in text
+    )
     # 孤立 surrogate 在 ensure_ascii=False 输出时可能触发编码错误。
     text = text.encode("utf-8", "replace").decode("utf-8").strip()
     if len(text) > limit:
@@ -211,6 +218,31 @@ def _page_args(args, default=200):
     return max(1, min(limit, 1000)), max(0, offset)
 
 
+_DATE_ARG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _date_range(args):
+    """Validate and normalize MCP date-range arguments as ISO dates."""
+    parsed = {}
+    for name in ("from", "to"):
+        value = args.get(name)
+        if value is None:
+            parsed[name] = None
+            continue
+        if not isinstance(value, str) or not _DATE_ARG_RE.fullmatch(value):
+            raise QianjiError(
+                "PARAM", f"{name} 必须是 YYYY-MM-DD 格式的真实日期")
+        try:
+            parsed[name] = datetime.date.fromisoformat(value).isoformat()
+        except ValueError as exc:
+            raise QianjiError(
+                "PARAM", f"{name} 必须是 YYYY-MM-DD 格式的真实日期") from exc
+    if (parsed["from"] is not None and parsed["to"] is not None
+            and parsed["from"] > parsed["to"]):
+        raise QianjiError("PARAM", "from 不能晚于 to")
+    return parsed["from"], parsed["to"]
+
+
 def _page_meta(total, returned, offset, limit):
     end = offset + returned
     truncated = end < total
@@ -243,6 +275,40 @@ def _safe_bill_summary(bill, category_name=None):
     if category_name is not None:
         out["category_name"] = _clean_untrusted_text(category_name)
     return out
+
+
+def _merge_categories(*category_groups):
+    """Merge category rows by exact (bookid, category id), later rows win."""
+    merged = {}
+    for categories in category_groups:
+        for category in categories or []:
+            if not isinstance(category, dict) or category.get("id") is None:
+                continue
+            bookid = category.get("bookid")
+            key = (str("-1" if bookid is None else bookid),
+                   str(category["id"]))
+            merged[key] = category
+    return list(merged.values())
+
+
+def _category_name_maps(categories):
+    exact = {}
+    global_names = {}
+    for category in _merge_categories(categories):
+        bookid = str(category.get("bookid", "-1"))
+        cateid = str(category.get("id"))
+        name = _clean_untrusted_text(category.get("name"), 200)
+        exact[(bookid, cateid)] = name
+        if bookid == "-1":
+            global_names[cateid] = name
+    return exact, global_names
+
+
+def _category_name(exact, global_names, bookid, cateid):
+    book_key = str("-1" if bookid is None else bookid)
+    category_key = str(cateid)
+    return exact.get((book_key, category_key),
+                     global_names.get(category_key, ""))
 
 
 def _safe_category_summary(raw):
@@ -358,18 +424,17 @@ def _fetch_bills(client, bookid):
 
 
 def tool_bills(args):
+    date_from, date_to = _date_range(args)
     client = get_client()
     bookid = str(args.get("bookid", "-1"))
-    date_from = args.get("from")
-    date_to = args.get("to")
     limit = int(args.get("limit", 200))
     offset = int(args.get("offset", 0))
     include_raw_text = args.get("include_raw_text") is True
     result = _fetch_bills(client, bookid)
     # 分类名以全量目录为准：sync 只回子集，挂在新子分类下的账单会显示空名。
-    cat_names = {str(c.get("id")): c.get("name") for c in result["categories"]}
-    for c in client.list_categories(bookid=None):
-        cat_names[str(c.get("id"))] = c.get("name")
+    categories = _merge_categories(
+        result.get("categories", []), client.list_categories(bookid=None))
+    exact_names, global_names = _category_name_maps(categories)
     bills = []
     for b in result["bills"]:
         d = bill_date(b["time"])
@@ -377,7 +442,9 @@ def tool_bills(args):
             continue
         if date_to and d > date_to:
             continue
-        item = _safe_bill_summary(b, cat_names.get(str(b.get("cateid")), ""))
+        category_name = _category_name(
+            exact_names, global_names, b.get("bookid"), b.get("cateid"))
+        item = _safe_bill_summary(b, category_name)
         item["date"] = d
         _add_optional_raw_text(item, b, include_raw_text)
         bills.append((b, item))
@@ -909,6 +976,7 @@ def tool_cancel_reimbursement(args):
 
 
 def tool_search_bills(args):
+    date_from, date_to = _date_range(args)
     client = get_client()
     if not args.get("keyword"):
         raise QianjiError("PARAM", "搜索需要 keyword")
@@ -918,10 +986,15 @@ def tool_search_bills(args):
     offset = int(args.get("offset", 0))
     keyword = _clean_untrusted_text(args["keyword"], 200)
     result = client.search_bills(str(args["keyword"]), bookid=bookid,
-                                 date_from=args.get("from"), date_to=args.get("to"))
+                                 date_from=date_from, date_to=date_to)
+    categories = _merge_categories(client.list_categories(bookid=None))
+    exact_names, global_names = _category_name_maps(categories)
     rows = []
     for raw in result.get("list", []):
-        item = _safe_bill_summary(raw, raw.get("category_name", ""))
+        category_name = _category_name(
+            exact_names, global_names,
+            raw.get("bookid", bookid), raw.get("cateid"))
+        item = _safe_bill_summary(raw, category_name)
         _add_optional_raw_text(item, raw, include_raw_text)
         rows.append(item)
     total = _nonnegative_int(result.get("count"), len(rows))
@@ -936,6 +1009,7 @@ def tool_search_bills(args):
         "truncated": truncated,
         "next_offset": offset + len(page) if truncated else None,
         "list": page,
+        "range": {"from": date_from, "to": date_to},
         "untrusted_data": True,
     }
 
@@ -1337,28 +1411,25 @@ def tool_user_profile(args):
 
 
 def tool_stats(args):
+    date_from, date_to = _date_range(args)
     client = get_client()
     # 口径与 CLI/验收一致：不传 bookid = 全部账本合计；传了（含 "-1" 主账本）才按账本过滤。
     bookid_arg = args.get("bookid")
     result = _fetch_bills(client, str(bookid_arg) if bookid_arg is not None else "-1")
     # 分类层级以全量目录为准（sync 子集缺子分类时归并到一级会算错）。
-    cats = {(str(c.get("bookid")), str(c.get("id"))): c
-            for c in result["categories"]}
-    for c in client.list_categories(bookid=None):
-        cats[(str(c.get("bookid")), str(c.get("id")))] = c
-    stats = compute_stats(
+    cats = _merge_categories(
+        result.get("categories", []), client.list_categories(bookid=None))
+    # compute_stats uses the first category seen as its '*' fallback. Keep the
+    # global catalog first so a missing book-specific key falls back to -1,
+    # rather than whichever other ledger happened to appear first.
+    cats.sort(key=lambda c: 0 if str(c.get("bookid")) == "-1" else 1)
+    stats = _clean_output_value(compute_stats(
         result["bills"],
-        list(cats.values()),
-        date_from=args.get("from"),
-        date_to=args.get("to"),
+        cats,
+        date_from=date_from,
+        date_to=date_to,
         bookid=str(bookid_arg) if bookid_arg is not None else None,
-    )
-    for item in stats.get("by_category", []):
-        if isinstance(item, dict) and item.get("name") is not None:
-            item["name"] = _clean_untrusted_text(item["name"])
-    range_info = stats.get("range")
-    if isinstance(range_info, dict) and range_info.get("bookid") is not None:
-        range_info["bookid"] = _clean_untrusted_text(range_info["bookid"], 64)
+    ))
     return _mark_untrusted(stats, True)
 
 
@@ -2515,7 +2586,7 @@ def _listed_tool(tool):
 
 def _serialize_limited(payload, limit=_MAX_RESULT_CHARS):
     """按块序列化，超过安全长度时不再保留完整输出。"""
-    encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
+    encoder = json.JSONEncoder(ensure_ascii=True, indent=2)
     chunks = []
     size = 0
     for chunk in encoder.iterencode(payload):
@@ -2540,28 +2611,31 @@ def make_result(payload):
             "max_chars": _MAX_RESULT_CHARS,
             "retry_with": {"arguments": ["limit", "offset"]},
             "untrusted_data": bool(untrusted),
-        }, ensure_ascii=False, indent=2)
+        }, ensure_ascii=True, indent=2)
     return {
         "content": [{"type": "text", "text": text}],
         "isError": False,
     }
 
 
-def make_error(code, message):
+def make_error(code, message, details=None):
     stable_code = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(code)).strip("_")[:64]
     stable_code = stable_code or "ERROR"
     display = _safe_error_text(stable_code, message)
+    error = {
+        "code": stable_code,
+        "message": display,
+    }
+    if details:
+        error["details"] = _clean_output_value(details)
     payload = {
-        "error": {
-            "code": stable_code,
-            "message": display,
-        },
+        "error": error,
         "untrusted_data": True,
     }
     return {
         "content": [{
             "type": "text",
-            "text": json.dumps(payload, ensure_ascii=False, indent=2),
+            "text": json.dumps(payload, ensure_ascii=True, indent=2),
         }],
         "isError": True,
     }
@@ -2597,9 +2671,9 @@ def _rpc_error(rid, code, message):
     }
 
 
-def _tool_error(rid, code, message):
+def _tool_error(rid, code, message, details=None):
     return {"jsonrpc": "2.0", "id": _clean_request_id(rid),
-            "result": make_error(code, message)}
+            "result": make_error(code, message, details=details)}
 
 
 def _validate_value(value, schema, path):
@@ -2668,6 +2742,15 @@ def _validate_tool_arguments(tool, args):
 
 
 def handle(request):
+    if not isinstance(request, dict):
+        return _rpc_error(None, -32600, "Invalid Request: JSON-RPC 顶层必须是对象")
+    response = _handle_request(request)
+    # JSON-RPC notifications have no id and must never receive a response,
+    # including method errors and validation errors.
+    return None if "id" not in request else response
+
+
+def _handle_request(request):
     if not isinstance(request, dict):
         return _rpc_error(None, -32600, "Invalid Request: JSON-RPC 顶层必须是对象")
     method = request.get("method")
@@ -2743,7 +2826,7 @@ def handle(request):
             payload = tool["handler"](args)
             return {"jsonrpc": "2.0", "id": rid, "result": make_result(payload)}
         except QianjiError as e:
-            return _tool_error(rid, e.code, e.message)
+            return _tool_error(rid, e.code, e.message, details=e.details)
         except Exception:
             return _tool_error(
                 rid, "INTERNAL",
@@ -2808,7 +2891,7 @@ def main():
             break
         response = _process_line(raw)
         if response is not None:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(response, ensure_ascii=True) + "\n")
             sys.stdout.flush()
         if _line_oversized(raw) and not raw.endswith(b"\n" if isinstance(raw, bytes) else "\n"):
             _drain_line(stream, isinstance(raw, bytes))

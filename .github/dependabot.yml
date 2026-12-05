@@ -2,8 +2,8 @@ version: 2
 
 # Dependabot version updates are configured here. Security updates are enabled
 # in the repository settings as of 2026-12-05; keep them enabled and review
-# alerts promptly. The pip entries below cover pyproject.toml, including the
-# exact build/twine/setuptools pins used by CI and release workflows.
+# alerts promptly. The pip entry below covers pyproject.toml, the single source
+# for the exact build/twine/setuptools pins checked by CI and release workflows.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"

@@ -73,25 +73,12 @@ jobs:
       - name: Install pinned build tools
         run: |
           set -euo pipefail
-          python -m pip install --disable-pip-version-check --no-input ".[dev]"
+          python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==$(python tools/check_build_tools.py --print-version setuptools)"
+          python -m pip install --disable-pip-version-check --no-input \
+            --no-build-isolation ".[dev]"
+          python tools/check_build_tools.py
           python -m pip check
-
-      - name: Verify pinned build tool versions
-        run: |
-          python - <<'PY'
-          from importlib.metadata import version
-
-          expected = {
-              "build": "1.4.4",
-              "twine": "6.2.0",
-              "setuptools": "82.0.1",
-          }
-          for package, want in expected.items():
-              got = version(package)
-              if got != want:
-                  raise SystemExit(f"{package} version mismatch: expected {want}, got {got}")
-              print(f"{package}=={got}")
-          PY
 
       - name: Run offline tests
         run: python -m unittest discover -s tests -v
@@ -128,8 +115,10 @@ jobs:
       - name: Install sdist without build isolation and smoke test entry points
         run: |
           set -euo pipefail
+          SETUPTOOLS_VERSION=$(python tools/check_build_tools.py --print-version setuptools)
           python -m venv .sdist-smoke-venv
-          .sdist-smoke-venv/bin/python -m pip install --disable-pip-version-check --no-input "setuptools==82.0.1"
+          .sdist-smoke-venv/bin/python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==${SETUPTOOLS_VERSION}"
           .sdist-smoke-venv/bin/python -m pip install --disable-pip-version-check --no-input --no-build-isolation --no-deps dist/*.tar.gz
           .sdist-smoke-venv/bin/python -m pip check
           .sdist-smoke-venv/bin/qianji --help >/dev/null
