@@ -987,6 +987,13 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["v"], INVITE_CODE)
 
+    def test_abbreviated_code_option_does_not_echo_invite(self):
+        code, out, err = run_cli_parse_error(
+            ["book-info-by-code", "--co", INVITE_CODE, "--json"])
+        self.assertEqual(code, 2)
+        self.assertNotIn(INVITE_CODE, out + err)
+        self.assertIn("--code-stdin", err)
+
     def test_book_info_code_argv_is_rejected(self):
         for argv in (
                 ["book-info-by-code", "--code", INVITE_CODE, "--json"],

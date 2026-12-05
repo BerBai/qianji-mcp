@@ -2042,9 +2042,17 @@ class _SafeArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
 
     def error(self, message):
-        message = _CARDNO_TEXT_RE.sub(
+        redacted = _CARDNO_TEXT_RE.sub(
             lambda match: _mask_cardno(match.group(0)), message)
-        super().error(message)
+        if redacted == message and (
+                "unrecognized arguments" in message
+                or "ignored explicit argument" in message):
+            # Unknown/abbreviated options can otherwise echo an arbitrary
+            # secret-looking value that the card-number regex cannot detect.
+            redacted = (
+                "参数错误；敏感值禁止通过命令行参数传递；"
+                "请使用 --cardno-stdin/--code-stdin 或 TTY 隐藏输入")
+        super().error(redacted)
 
 
 def _reject_sensitive_argv(parser, argv):
