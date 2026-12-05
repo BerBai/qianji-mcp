@@ -169,6 +169,18 @@ class WorkflowVersionSourceTest(unittest.TestCase):
         self.assertNotIn("cp release-artifacts/__init__.py qianji_mcp/__init__.py", workflow)
         self.assertNotIn("cp release-artifacts/CHANGELOG.md CHANGELOG.md", workflow)
 
+    def test_security_docs_describe_applied_controls_and_remaining_gap(self):
+        contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for text in (contributing, security, readme):
+            self.assertIn("immutable releases", text.lower())
+            self.assertIn("hash", text.lower())
+        self.assertIn("sha_pinning_required", contributing)
+        self.assertIn("single source", contributing)
+        self.assertNotIn("sha_pinning_required` 尚未强制", readme)
+        self.assertIn("BUNDLE.sha256", security)
+
     def test_release_verification_and_write_jobs_are_separated(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         verify = workflow.split("  verify:\n", 1)[1].split("  publish:\n", 1)[0]
