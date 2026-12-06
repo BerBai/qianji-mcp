@@ -173,6 +173,10 @@ class WorkflowVersionSourceTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertNotIn("expected = {", workflow)
         self.assertIn("tools/check_build_tools.py", workflow)
+        self.assertIn(
+            'check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml"',
+            workflow,
+        )
         self.assertIn("release_bundle.py create", workflow)
         self.assertIn("release_bundle.py verify", workflow)
         self.assertIn("--source-root .", workflow)
