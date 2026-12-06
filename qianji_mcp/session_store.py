@@ -13,6 +13,7 @@ session.json 只存 uid / utoken / devid，device.json 只存 devid，均为 060
 import json
 import glob
 import os
+import re
 import stat
 import tempfile
 import warnings
@@ -37,6 +38,7 @@ def _legacy_path(name):
 
 SESSION_PATH = _path("session.json")
 DEVICE_PATH = _path("device.json")
+_MKSTEMP_SUFFIX_RE = re.compile(r"[a-z0-9_]{8}\Z")
 
 
 def _warn(message):
@@ -45,9 +47,39 @@ def _warn(message):
 
 def _path_remains(path):
     try:
-        return os.path.lexists(path)
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
+    return True
+
+
+def _legacy_mkstemp_paths(directory, name):
+    """Return legacy mkstemp files that are safe to remove."""
+    prefix = name + "."
+    matches = []
+    try:
+        entries = os.listdir(directory)
+    except FileNotFoundError:
+        return matches
+    for entry in entries:
+        if not entry.startswith(prefix):
+            continue
+        suffix = entry[len(prefix):]
+        if not _MKSTEMP_SUFFIX_RE.fullmatch(suffix):
+            continue
+        candidate = os.path.join(directory, entry)
+        try:
+            candidate_stat = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        if stat.S_ISREG(candidate_stat.st_mode) or stat.S_ISLNK(
+                candidate_stat.st_mode):
+            matches.append(candidate)
+    return matches
 
 
 def _cleanup_path(path):
@@ -200,6 +232,7 @@ def delete_session():
             (os.path.dirname(DEVICE_PATH), os.path.basename(DEVICE_PATH)),
             (_LEGACY_DIR, "session.json"),
             (_LEGACY_DIR, "device.json")):
+        paths.extend(_legacy_mkstemp_paths(directory, name))
         paths.extend(glob.glob(os.path.join(directory, name + ".*.tmp")))
         paths.append(os.path.join(directory, name + ".tmp"))
     for p in dict.fromkeys(paths):

@@ -815,6 +815,84 @@ class SessionStoreSecurityTest(unittest.TestCase):
             self.assertFalse(os.path.exists(session))
             self.assertTrue(os.path.exists(device))
 
+    def test_delete_session_lstat_permission_error_is_residual(self):
+        with tempfile.TemporaryDirectory() as td:
+            legacy = os.path.join(td, "legacy")
+            os.makedirs(legacy)
+            session = os.path.join(td, "session.json")
+            device = os.path.join(td, "device.json")
+            with open(device, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            real_remove = os.remove
+            real_lstat = os.lstat
+
+            def deny_device_remove(target):
+                if target == device:
+                    raise PermissionError("remove denied")
+                return real_remove(target)
+
+            def deny_device_lstat(target):
+                if target == device:
+                    raise PermissionError("lstat denied")
+                return real_lstat(target)
+
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_LEGACY_DIR", legacy), \
+                    mock.patch.object(session_store.os, "remove",
+                                      side_effect=deny_device_remove), \
+                    mock.patch.object(session_store.os, "lstat",
+                                      side_effect=deny_device_lstat):
+                with self.assertRaises(OSError) as ctx:
+                    session_store.delete_session()
+            self.assertIn(device, str(ctx.exception))
+            self.assertTrue(os.path.exists(device))
+
+    def test_delete_session_cleans_legacy_mkstemp_names_safely(self):
+        with tempfile.TemporaryDirectory() as td:
+            current = os.path.join(td, "current")
+            legacy = os.path.join(td, "legacy")
+            os.makedirs(current)
+            os.makedirs(legacy)
+            session = os.path.join(current, "session.json")
+            device = os.path.join(current, "device.json")
+            legacy_session = os.path.join(legacy, "session.json")
+            legacy_device = os.path.join(legacy, "device.json")
+            targets = [
+                session + ".abcdefgh",
+                device + ".12345678",
+                legacy_session + "._abcdefg",
+                legacy_device + ".abcdefgh",
+            ]
+            for path in targets:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+            symlink_target = os.path.join(td, "keep-target")
+            symlink = session + ".linkname"
+            with open(symlink_target, "w", encoding="utf-8") as fh:
+                fh.write("keep")
+            os.symlink(symlink_target, symlink)
+            targets.append(symlink)
+            preserved_files = [
+                session + ".bak",
+                device + ".abcdefghi",
+            ]
+            for path in preserved_files:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("keep")
+            preserved_dir = device + ".dirname_"
+            os.makedirs(preserved_dir)
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_LEGACY_DIR", legacy):
+                self.assertTrue(session_store.delete_session())
+            for path in targets:
+                self.assertFalse(os.path.lexists(path))
+            for path in preserved_files:
+                self.assertTrue(os.path.exists(path))
+            self.assertTrue(os.path.isdir(preserved_dir))
+            self.assertTrue(os.path.exists(symlink_target))
+
     def test_delete_session_returns_false_when_no_files_exist(self):
         with tempfile.TemporaryDirectory() as td:
             legacy = os.path.join(td, "legacy")
