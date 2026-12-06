@@ -231,17 +231,17 @@ jobs:
           mkdir -p /tmp/qianji-release-tools
           git show "$WORKFLOW_SHA:tools/check_build_tools.py" > /tmp/qianji-release-tools/check_build_tools.py
           git show "$WORKFLOW_SHA:tools/release_bundle.py" > /tmp/qianji-release-tools/release_bundle.py
-          python /tmp/qianji-release-tools/check_build_tools.py --print-version build >/dev/null
+          python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml" --print-version build >/dev/null
 
       - name: Install pinned build tools
         run: |
           set -euo pipefail
-          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --print-version setuptools)
+          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml" --print-version setuptools)
           python -m pip install --disable-pip-version-check --no-input \
             "setuptools==${SETUPTOOLS_VERSION}"
           python -m pip install --disable-pip-version-check --no-input \
             --no-build-isolation ".[dev]"
-          python /tmp/qianji-release-tools/check_build_tools.py
+          python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml"
           python -m pip check
 
       - name: Run actionlint in release pipeline
@@ -328,7 +328,7 @@ jobs:
       - name: Install sdist without build isolation and smoke test entry points
         run: |
           set -euo pipefail
-          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --print-version setuptools)
+          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml" --print-version setuptools)
           python -m venv .release-sdist-smoke
           .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input \
             "setuptools==${SETUPTOOLS_VERSION}"
