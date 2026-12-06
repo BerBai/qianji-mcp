@@ -132,10 +132,11 @@ def _write_json(path, data):
                 pass
             raise OSError(f"会话文件权限不是 0600，拒绝保留：{path}")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:

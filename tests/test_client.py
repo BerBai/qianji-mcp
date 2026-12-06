@@ -578,13 +578,17 @@ class SessionStoreSecurityTest(unittest.TestCase):
             real_chmod = os.chmod
 
             def insecure_chmod(target, mode):
-                real_chmod(target, 0o644)
+                if target == td:
+                    real_chmod(target, 0o700)
+                else:
+                    real_chmod(target, 0o644)
 
             with mock.patch.object(session_store.os, "chmod",
                                    side_effect=insecure_chmod):
                 with self.assertRaises(OSError):
                     session_store._write_json(path, {"uid": "u1"})
             self.assertFalse(os.path.exists(path))
+            self.assertEqual(os.listdir(td), [])
 
     def test_read_json_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as td:
