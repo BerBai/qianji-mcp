@@ -437,13 +437,34 @@ def _atomic_write_private(path, text, encoding="utf-8", newline=""):
     except OSError as e:
         raise QianjiError("OUTPUT_WRITE", f"写入输出文件失败：{e.strerror or e}") from e
     finally:
+        active_error = sys.exc_info()[1]
+        close_error = None
         if fd is not None:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as e:
+                close_error = e
         if tmp is not None:
             try:
                 os.unlink(tmp)
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError as cleanup_cause:
+                message = (
+                    f"输出写入失败且无法删除残留临时文件：{tmp}"
+                    f"（{cleanup_cause.strerror or cleanup_cause}）")
+                if close_error is not None:
+                    message += (
+                        f"；关闭临时文件也失败："
+                        f"{close_error.strerror or close_error}")
+                cleanup_error = QianjiError(
+                    "OUTPUT_CLEANUP_FAILED", message)
+                raise cleanup_error from (active_error or cleanup_cause)
+        if active_error is None and close_error is not None:
+            close_failure = QianjiError(
+                "OUTPUT_WRITE",
+                f"关闭输出临时文件失败：{close_error.strerror or close_error}")
+            raise close_failure from close_error
 
 
 def get_client():
@@ -2031,7 +2052,13 @@ def cmd_login(_client, args):
 
 
 def cmd_logout(_client, _args):
-    if delete_session():
+    try:
+        removed = delete_session()
+    except OSError as e:
+        raise QianjiError(
+            "LOGOUT_CLEANUP_FAILED",
+            f"删除本机会话文件失败：{e.strerror or e}") from e
+    if removed:
         print(
             "已删除本机会话文件（session.json/device.json）。"
             "仅清理本地文件，不会撤销上游服务已签发的 token。"

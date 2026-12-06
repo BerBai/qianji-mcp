@@ -321,6 +321,16 @@ class CliTest(unittest.TestCase):
         self.assertIn("仅清理本地文件", out)
         self.assertIn("不会撤销上游", out)
 
+    def test_logout_delete_failure_is_reported_without_success_message(self):
+        with mock.patch.object(
+                cli, "delete_session", side_effect=OSError("permission denied")):
+            code, out, err = run_cli(["logout"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("LOGOUT_CLEANUP_FAILED", err)
+        self.assertIn("permission denied", err)
+        self.assertNotIn("已删除本机会话文件", out + err)
+
     def test_dangerous_command_requires_confirmation_without_yes(self):
         with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
             code, out, err = run_cli(["asset-delete", "--id", "L1", "--json"])
@@ -363,6 +373,100 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("OUTPUT_PERMISSION", err)
         self.assertFalse(exists)
+
+    def test_atomic_write_primary_failure_not_masked_by_close_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bills.csv")
+            write_error = OSError("write failed")
+            real_close = os.close
+
+            def close_then_fail(fd):
+                real_close(fd)
+                raise OSError("close failed")
+
+            with mock.patch.object(cli.os, "fdopen", side_effect=write_error), \
+                    mock.patch.object(cli.os, "close",
+                                      side_effect=close_then_fail):
+                with self.assertRaises(QianjiError) as ctx:
+                    cli._atomic_write_private(path, "sensitive")
+        self.assertEqual(ctx.exception.code, "OUTPUT_WRITE")
+        self.assertIn("write failed", ctx.exception.message)
+        self.assertNotIn("close failed", ctx.exception.message)
+        self.assertIs(ctx.exception.__cause__, write_error)
+
+    def test_atomic_write_reports_residual_temp_when_cleanup_fails(self):
+        created_temps = []
+        real_mkstemp = tempfile.mkstemp
+
+        def record_mkstemp(*args, **kwargs):
+            fd, tmp = real_mkstemp(*args, **kwargs)
+            created_temps.append(tmp)
+            return fd, tmp
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bills.csv")
+            replace_error = OSError("replace failed")
+            with mock.patch.object(
+                    cli.tempfile, "mkstemp", side_effect=record_mkstemp), \
+                    mock.patch.object(
+                        cli.os, "replace", side_effect=replace_error), \
+                    mock.patch.object(
+                        cli.os, "unlink", side_effect=OSError("unlink failed")):
+                with self.assertRaises(QianjiError) as ctx:
+                    cli._atomic_write_private(path, "sensitive")
+            residual = created_temps[0]
+            self.assertTrue(os.path.exists(residual))
+            os.unlink(residual)
+        self.assertEqual(ctx.exception.code, "OUTPUT_CLEANUP_FAILED")
+        self.assertIn(residual, ctx.exception.message)
+        self.assertEqual(ctx.exception.__cause__.code, "OUTPUT_WRITE")
+        self.assertIs(ctx.exception.__cause__.__cause__, replace_error)
+
+    def test_atomic_write_cleans_temp_when_replace_is_interrupted(self):
+        created_temps = []
+        real_mkstemp = tempfile.mkstemp
+
+        def record_mkstemp(*args, **kwargs):
+            fd, tmp = real_mkstemp(*args, **kwargs)
+            created_temps.append(tmp)
+            return fd, tmp
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bills.csv")
+            with mock.patch.object(
+                    cli.tempfile, "mkstemp", side_effect=record_mkstemp), \
+                    mock.patch.object(
+                        cli.os, "replace", side_effect=KeyboardInterrupt()):
+                with self.assertRaises(KeyboardInterrupt):
+                    cli._atomic_write_private(path, "sensitive")
+            self.assertFalse(os.path.exists(created_temps[0]))
+            self.assertFalse(os.path.exists(path))
+
+    def test_atomic_write_replace_then_interrupt_keeps_completed_file(self):
+        created_temps = []
+        real_mkstemp = tempfile.mkstemp
+        real_replace = os.replace
+
+        def record_mkstemp(*args, **kwargs):
+            fd, tmp = real_mkstemp(*args, **kwargs)
+            created_temps.append(tmp)
+            return fd, tmp
+
+        def replace_then_interrupt(src, dst):
+            real_replace(src, dst)
+            raise KeyboardInterrupt()
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bills.csv")
+            with mock.patch.object(
+                    cli.tempfile, "mkstemp", side_effect=record_mkstemp), \
+                    mock.patch.object(
+                        cli.os, "replace", side_effect=replace_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    cli._atomic_write_private(path, "sensitive")
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertFalse(os.path.exists(created_temps[0]))
 
     def test_export_stdout_requires_raw(self):
         code, out, err = run_cli(["export", "--month", "2026-11"])
