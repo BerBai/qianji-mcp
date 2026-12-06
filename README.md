@@ -101,9 +101,9 @@
 本 clean-room 分支：
 
 ```bash
-pipx install "git+https://github.com/BerBai/qianji-mcp.git@codex/clean-room-main"
+pipx install "git+https://github.com/BerBai/qianji-mcp.git@dev"
 # 或
-uv tool install "git+https://github.com/BerBai/qianji-mcp.git@codex/clean-room-main"
+uv tool install "git+https://github.com/BerBai/qianji-mcp.git@dev"
 ```
 
 装好后得到两个命令：`qianji`（CLI）和 `qianji-mcp`（只读 MCP 服务器）。也可以克隆该分支后在仓库目录 `pip install .`。
@@ -271,16 +271,16 @@ python3 -m unittest discover -s tests -v
 
 ## 版本规范
 
-严格遵循 [SemVer](https://semver.org/lang/zh-CN/)：MAJOR 为不兼容的 API 修改，MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后兼容的问题修复。版本号写在 `pyproject.toml`。发布保持 manual-only：release 仅通过 GitHub Actions 的 `workflow_dispatch` 手动触发，运行前必须确认 clean-room 来源/第三方声明审查和独立审批，不会在 push main 时自动发版；已发布过的版本不会重复发版。
+严格遵循 [SemVer](https://semver.org/lang/zh-CN/)：MAJOR 为不兼容的 API 修改，MINOR 为向后兼容的新功能（递增时 PATCH 归零），PATCH 为向后兼容的问题修复。版本号写在 `pyproject.toml`。发布保持 manual-only：release 仅通过 GitHub Actions 的 `workflow_dispatch` 手动触发，运行前必须确认 clean-room 来源/第三方声明审查和独立审批，不会在 push dev 时自动发版；已发布过的版本不会重复发版。
 
 ### 发布与供应链状态
 
-- 正常发布不再在 workflow 中直接提交或 push `main`。版本变更应通过一个 release PR 同时更新 `pyproject.toml`、`qianji_mcp/__init__.py` 和 `CHANGELOG.md`；合并后在 `main` 手动触发，审批通过才在同一个已合并 commit 上创建 annotated tag。
-- 恢复发布只接受指向 `origin/main` 祖先的 annotated tag，并要求 tag、`pyproject.toml`、`__init__.py` 三处版本一致。只有 draft release 允许补建/修复；已 published 的资产不可删除或替换，必须发新版本或走独立 break-glass 流程。
+- 正常发布不再在 workflow 中直接提交或 push `dev`。版本变更应通过一个 release PR 同时更新 `pyproject.toml`、`qianji_mcp/__init__.py` 和 `CHANGELOG.md`；合并后在 `dev` 手动触发，审批通过才在同一个已合并 commit 上创建 annotated tag。`main` 保留为旧历史基线。
+- 恢复发布只接受指向 `origin/dev` 祖先的 annotated tag，并要求 tag、`pyproject.toml`、`__init__.py` 三处版本一致。只有 draft release 允许补建/修复；已 published 的资产不可删除或替换，必须发新版本或走独立 break-glass 流程。
 - release build 会在发布前重跑 actionlint 和 pinned gitleaks；发布包生成覆盖完整 bundle 的 `BUNDLE.sha256`（wheel/sdist/`dist/SHA256SUMS`/`__init__.py`/`CHANGELOG.md`/`commit_sha`），只读验证 job 和写发布 job 都先校验完整 bundle，再校验 dist SHA256SUMS、wheel/sdist 元数据及与已检出 commit 的一致性，避免只相信 artifact 中的元数据。
-- CodeQL 现在覆盖 `main` 的 pull request、push、每周 schedule 和手动触发；`main` 已启用 branch protection，`actionlint`、Secret scan、全部 Python 矩阵和 `Analyze Python` 是强制 required checks。
+- CodeQL 现在覆盖 `main` 与 `dev` 的 pull request/push，并保留每周 schedule 和手动触发；`main` 与 `dev` 均启用 branch protection，`actionlint`、Secret scan、全部 Python 矩阵和 `Analyze Python` 是强制 required checks。
 - Dependabot security updates 已启用；Actions 已固定到 SHA，仓库级 `sha_pinning_required` 已强制，允许的 Actions 已收紧到 `actions/*` 和 `github/codeql-action/*`（2026-12-06 实际状态）。
-- `release` environment 当前为 `prevent_self_review=true`、`can_admins_bypass=false`，并限制到 protected branches；reviewer 仍只有 `BerBai`，所以还不是独立审批。`main` 已启用 branch protection，`v*` tag ruleset 已禁止删除/移动，仓库 immutable releases 已启用（新 release 适用；历史 v0.11.1 不会追溯变更）。独立 release reviewer 仍是待补项。精确的 `gh api` 审计/重应用命令见 [CONTRIBUTING.md](CONTRIBUTING.md#repository-protection-runbook)。
+- `release` environment 当前为 `prevent_self_review=true`、`can_admins_bypass=false`，并限制到 protected branches；reviewer 仍只有 `BerBai`，所以还不是独立审批。`main` 与 `dev` 已启用 branch protection，`v*` tag ruleset 已禁止删除/移动，仓库 immutable releases 已启用（新 release 适用；历史 v0.11.1 不会追溯变更）。独立 release reviewer 仍是待补项。精确的 `gh api` 审计/重应用命令见 [CONTRIBUTING.md](CONTRIBUTING.md#repository-protection-runbook)。
 - 构建工具已精确固定到 `build==1.4.4`、`twine==6.2.0`、`setuptools==82.0.1`，唯一版本源是 `pyproject.toml` 的 dev extra；CI/release 通过 `tools/check_build_tools.py` 动态校验，sdist smoke 使用 `--no-build-isolation`。仍没有 hash lock/`--require-hashes`，这是已知剩余硬化项。Dependabot 当前建议的 `setuptools==84.1.0` 在 2026-12-05 的 PyPI 尚不可安装，因此两个 setuptools 告警继续按上游补丁待发布跟踪，不擅自固定到无法构建的版本。
 
 ## 普通用户与会员权限边界

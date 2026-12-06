@@ -8,7 +8,11 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 ## [Unreleased]
 
-> 本小节包含不兼容的 MCP 工具面变更。`pyproject.toml` 当前为 `0.11.2`；release 继续采用 manual-only，运行前必须确认 clean-room 来源/第三方声明审查与独立审批。
+暂无。
+
+## [1.0.0] - 2026-12-06
+
+首个 clean-room 正式版本：请求/签名兼容层独立实现，来源、第三方许可和发布门禁已落地。
 
 ### Changed
 
@@ -31,7 +35,7 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 - **治理文件**：补充 `CODEOWNERS`、`SECURITY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、issue/PR 模板和 Dependabot。
 - CLI 导入加固：第三方 CSV 导入在读取/上传前校验普通文件、拒绝 symlink、限制大小/行数/表头，上传使用固定 HTTPS 与固定 multipart 文件名；危险命令需要确认。
 - CLI 安全加固（P1/P2）：批量改删补本人账单 ownership 检查，写/删除目标改为 ID 优先并对名称歧义拒绝，卡号默认脱敏，危险命令确认与导出文件权限同步加固。
-- 文档/元数据 P1/P2 修复：补充官方用户协议、风控与封禁风险说明；修正 MCP 永久只读、字段白名单、`untrusted_data`、`--json`、`statedate`、周期任务和导入链路等文档口径。
+- **Clean-room 来源基线**：本分支从孤儿根提交重建，不继承旧历史、tag 或 release artifact；移除来源研究痕迹和 APK 派生错误码定义，新增 `PROVENANCE.md`、`THIRD_PARTY_NOTICES.md`，并重新实现请求装配、签名计算与错误映射。MIT 只覆盖本分支中有权授权的代码；历史版本不受该授权覆盖。
 
 ### Fixed
 
@@ -39,7 +43,7 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 - 写操作完整性：批量记账部分成功不再报成整批拒绝；写入已接受后的回拉失败保留 accepted/retryable 状态；继承多标签账单编辑前执行权限拦截；异步导入只接受精确 key 匹配。
 - 数据核验与并发：预算全量替换增加范围锁和提交前快照复检；补齐账单/周期任务/卡包字段回拉；删包检查无关账单意外消失；分期查询包含隐藏信用卡。
 - MCP/session：当前会话损坏或权限不安全时 fail closed；日期范围严格校验；stats 输出递归清洗；分类名按账本隔离；JSON-RPC 通知不再返回响应。
-- Release/供应链：构建工具版本改为 pyproject 单一来源并增加 Python 3.9/3.10 无依赖启动回退；完整 bundle manifest 绑定 commit；release 验证与写发布拆分；normal/recovery 均只允许从 `main` 触发。
+- Release/供应链：构建工具版本改为 pyproject 单一来源并增加 Python 3.9/3.10 无依赖启动回退；完整 bundle manifest 绑定 commit；release 验证与写发布拆分；normal/recovery 均只允许从 `dev` 触发。
 - 修正 README 默认工具数、MCP 永久只读/专用 PII/字段白名单/`untrusted_data` 边界、`--json` 适用范围、v0.8.0 发版状态、`statedate` 范围和 pyproject 描述。
 - 清理公开文档中不可访问的资料编号与脚本引用，避免读者依赖仓库外材料。
 - 发布前重新运行全量离线测试并更新测试数量；本小节不固化测试数。
@@ -51,7 +55,6 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 - 分页列表去重：服务端部分端点忽略 `page` 参数、每页回同一批数据，`_paged_list` 改为按 id 去重、整页无新 id 即停；修复周期任务列表把 1 个任务返回 50 份、连带 `create_repeat_task` 差集核验误报失败的问题，也消除了每次列表打满 50 次请求的频控风险。
 - 分期计划列表口径纠正：`/installment/list` 按资产 id 返回计划（旧实现传 `did="-1"` 恒为空），`list_installments` 改为遍历信用卡资产逐个查询后按计划 id 合并去重。
 - 重置周期任务计数改为已知限制：`/repeat_task/resetcount` 在生产服务端未注册（实测被明确拒绝），`reset_repeat_count` 按 packbills 先例直接抛 UNSUPPORTED 并说明，不再发注定失败的请求。
-- **Clean-room 来源基线**：本分支从孤儿根提交重建，不继承旧历史、tag 或 release artifact；移除 APK/反编译来源痕迹和 APK 派生错误码定义，新增 `PROVENANCE.md`、`THIRD_PARTY_NOTICES.md`，并重新实现请求装配、签名计算与错误映射。MIT 只覆盖本分支中有权授权的代码；历史版本不受该授权覆盖。
 
 ## [0.11.1] - 2026-12-04
 

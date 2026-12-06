@@ -217,18 +217,18 @@ class WorkflowVersionSourceTest(unittest.TestCase):
                 step_block = step_block[:next_step]
             self.assertIn("GH_TOKEN:", step_block)
 
-    def test_release_workflow_runs_only_from_main_for_all_modes(self):
+    def test_release_workflow_runs_only_from_dev_for_all_modes(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn(
-            "if: github.ref_type == 'branch' && github.ref_name == 'main'", workflow
+            "if: github.ref_type == 'branch' && github.ref_name == 'dev'", workflow
         )
         self.assertIn(
-            "release workflow 必须从 main 分支触发；恢复模式也必须从 main 运行", workflow
+            "release workflow 必须从 dev 分支触发；恢复模式也必须从 dev 运行", workflow
         )
 
         recovery_block = workflow.split("if recovery:", 1)[1]
         self.assertIn("annotated tag", recovery_block)
-        self.assertIn("origin/main 的祖先提交", recovery_block)
+        self.assertIn("origin/dev 的祖先提交", recovery_block)
         self.assertIn("Published release", workflow)
         self.assertIn("--json isDraft", workflow)
 

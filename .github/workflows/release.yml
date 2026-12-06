@@ -5,19 +5,19 @@ name: Manual release
 # - MINOR：向后兼容的新功能（递增时 PATCH 归零）
 # - PATCH：向后兼容的问题修复
 #
-# 重要：本 workflow 只允许手动触发；不得在 push main 时自动发版。
+# 重要：本 workflow 只允许手动触发；不得在 push dev 时自动发版。
 #
 # 正常发布（branch protection 下）：
 # 1. 通过 PR 将 pyproject.toml、qianji_mcp/__init__.py、CHANGELOG.md 的版本更新
-#    合并到 main；三处版本必须一致。
-# 2. 在 main 上手动运行，tag 留空。
+#    合并到 dev；三处版本必须一致。
+# 2. 在 dev 上手动运行，tag 留空。
 # 3. build job 校验版本、运行测试、构建并校验 wheel/sdist/SHA256SUMS。
 # 4. release environment 独立审批后，在同一个已合并 commit 上创建 annotated tag，
-#    只推送 tag，不直接推送 main，也不在 release workflow 中改版本文件。
+#    只推送 tag，不直接推送 dev，也不在 release workflow 中改版本文件。
 # 5. 创建 draft release，上传并校验资产；全部通过后才发布 draft。
 #
 # 恢复发布：
-# - 只接受指向 origin/main 祖先的 annotated tag；tag、pyproject.toml、__init__.py
+# - 只接受指向 origin/dev 祖先的 annotated tag；tag、pyproject.toml、__init__.py
 #   三处版本必须一致。
 # - 只能补建/修复 draft release。已 published 的 release 资产不可删除或替换；
 #   请发布新版本，或走独立的 break-glass 流程并留下审计记录。
@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "恢复模式：已存在且指向 origin/main 祖先的 annotated tag（如 v1.2.3）；正常发版留空"
+        description: "恢复模式：已存在且指向 origin/dev 祖先的 annotated tag（如 v1.2.3）；正常发版留空"
         required: false
         type: string
       confirm_provenance_review:
@@ -44,7 +44,7 @@ concurrency:
 jobs:
   build:
     name: Test and build release
-    if: github.ref_type == 'branch' && github.ref_name == 'main'
+    if: github.ref_type == 'branch' && github.ref_name == 'dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --force --prune origin \
-            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/dev:refs/remotes/origin/dev' \
             '+refs/tags/*:refs/tags/*'
 
       - name: Checkout recovery tag
@@ -154,8 +154,8 @@ jobs:
 
           if not semver.fullmatch(version):
               raise SystemExit(f"pyproject/tag 版本不是严格 SemVer：{version!r}")
-          if os.environ.get("GITHUB_REF_TYPE") != "branch" or os.environ.get("GITHUB_REF_NAME") != "main":
-              raise SystemExit("release workflow 必须从 main 分支触发；恢复模式也必须从 main 运行")
+          if os.environ.get("GITHUB_REF_TYPE") != "branch" or os.environ.get("GITHUB_REF_NAME") != "dev":
+              raise SystemExit("release workflow 必须从 dev 分支触发；恢复模式也必须从 dev 运行")
           if project_version != init_version:
               raise SystemExit(
                   "版本不一致：pyproject.toml="
@@ -186,9 +186,9 @@ jobs:
               head_commit = git_text("rev-parse", "HEAD")
               if tag_commit != head_commit:
                   raise SystemExit("恢复 tag 未指向当前 checkout")
-              ancestor = git("merge-base", "--is-ancestor", tag_commit, "origin/main", check=False)
+              ancestor = git("merge-base", "--is-ancestor", tag_commit, "origin/dev", check=False)
               if ancestor.returncode != 0:
-                  raise SystemExit("恢复 tag 必须指向 origin/main 的祖先提交")
+                  raise SystemExit("恢复 tag 必须指向 origin/dev 的祖先提交")
               signature = subprocess.run(
                   ["git", "verify-tag", f"refs/tags/{tag}"],
                   stdout=subprocess.DEVNULL,
@@ -200,10 +200,10 @@ jobs:
               if git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0:
                   raise SystemExit(f"tag 已存在，拒绝重复发布：{tag}")
               head_commit = git_text("rev-parse", "HEAD")
-              origin_main = git_text("rev-parse", "origin/main")
-              if head_commit != origin_main:
+              origin_dev = git_text("rev-parse", "origin/dev")
+              if head_commit != origin_dev:
                   raise SystemExit(
-                      "正常发版要求当前 checkout 等于 origin/main；请先合并版本 PR，再重新触发"
+                      "正常发版要求当前 checkout 等于 origin/dev；请先合并版本 PR，再重新触发"
                   )
 
           commit_sha = git_text("rev-parse", "HEAD")
@@ -379,17 +379,17 @@ jobs:
   verify:
     name: Verify release bundle
     needs: build
-    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'main'
+    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
 
     steps:
-      - name: Enforce main workflow ref
-        if: github.ref_type != 'branch' || github.ref_name != 'main'
+      - name: Enforce dev workflow ref
+        if: github.ref_type != 'branch' || github.ref_name != 'dev'
         run: |
-          echo "::error::Release verification must run from main"
+          echo "::error::Release verification must run from dev"
           exit 1
 
       - name: Checkout release commit
@@ -436,7 +436,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --force --prune origin \
-            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/dev:refs/remotes/origin/dev' \
             '+refs/tags/*:refs/tags/*'
           git check-ref-format "refs/tags/$RELEASE_TAG"
           python - <<'PY'
@@ -462,35 +462,35 @@ jobs:
               exit 1
             fi
             test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-            git merge-base --is-ancestor HEAD origin/main
-            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/main and will not be moved."
+            git merge-base --is-ancestor HEAD origin/dev
+            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/dev and will not be moved."
           else
             if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
               echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
               exit 1
             fi
-            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
-            echo "Normal release: current commit equals origin/main; tag will be created after environment approval."
+            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/dev)"
+            echo "Normal release: current commit equals origin/dev; tag will be created after environment approval."
           fi
 
   publish:
     name: Publish release
     needs: [build, verify]
-    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'main'
+    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # The release environment must require independent approval:
     # prevent_self_review=true and can_admins_bypass=false.
-    # The source-review input above is an engineering gate, not legal compliance.
+    # The provenance-review input above is an engineering gate, not legal compliance.
     environment: release
     permissions:
       contents: write
 
     steps:
-      - name: Enforce main workflow ref
-        if: github.ref_type != 'branch' || github.ref_name != 'main'
+      - name: Enforce dev workflow ref
+        if: github.ref_type != 'branch' || github.ref_name != 'dev'
         run: |
-          echo "::error::Release publication must run from main"
+          echo "::error::Release publication must run from dev"
           exit 1
 
       - name: Checkout release commit
@@ -540,7 +540,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --force --prune origin \
-            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/dev:refs/remotes/origin/dev' \
             '+refs/tags/*:refs/tags/*'
           git check-ref-format "refs/tags/$RELEASE_TAG"
           python - <<'PY'
@@ -566,15 +566,15 @@ jobs:
               exit 1
             fi
             test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-            git merge-base --is-ancestor HEAD origin/main
-            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/main and will not be moved."
+            git merge-base --is-ancestor HEAD origin/dev
+            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/dev and will not be moved."
           else
             if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
               echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
               exit 1
             fi
-            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
-            echo "Normal release: current commit equals origin/main; tag will be created after environment approval."
+            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/dev)"
+            echo "Normal release: current commit equals origin/dev; tag will be created after environment approval."
           fi
 
       - name: Extract release notes from checked-out CHANGELOG

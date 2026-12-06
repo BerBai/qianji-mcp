@@ -28,8 +28,8 @@ python -m twine check dist/*
 
 If you have `git diff --check` available, also run it. CI runs `actionlint` and
 a pinned gitleaks scan as separate jobs. The release build re-runs both checks
-before producing artifacts. CodeQL analyzes pull requests to `main`, pushes to
-`main`, a weekly schedule, and manual dispatch.
+before producing artifacts. CodeQL analyzes pull requests to `main` and `dev`, pushes to
+`main` and `dev`, a weekly schedule, and manual dispatch.
 
 CI runs the offline suite on Python 3.9, 3.10, 3.11, 3.12, 3.13, and 3.14,
 builds the wheel and sdist, checks metadata, installs both distributions in
@@ -86,13 +86,13 @@ that a write was verified when the implementation could only submit the request.
 
 ## Releases
 
-Versions follow SemVer. Release is **manual-only**: a push to `main` must not
-create a tag or publish a release. Before a release, review `PROVENANCE.md`,
+Versions follow SemVer. Release is **manual-only**: a push to `dev` must not
+create a tag or publish a release. `main` remains the legacy baseline. Before a release, review `PROVENANCE.md`,
 `LICENSE`, and `THIRD_PARTY_NOTICES.md`, and obtain independent approval.
 
 ### Normal release through a protected branch
 
-Do not push version changes directly to `main` after branch protection is
+Do not push version changes directly to `dev` after branch protection is
 enabled. Prepare one release PR that updates all three version sources together:
 
 - `pyproject.toml` (`project.version`);
@@ -100,10 +100,10 @@ enabled. Prepare one release PR that updates all three version sources together:
 - `CHANGELOG.md` (`## [x.y.z]` with release notes).
 
 Merge that PR through the protected branch, then run **Manual release** from
-`main` with `tag` empty and `confirm_provenance_review=true`. The workflow validates
-that the checkout equals `origin/main`, runs tests and build checks, and creates
+`dev` with `tag` empty and `confirm_provenance_review=true`. The workflow validates
+that the checkout equals `origin/dev`, runs tests and build checks, and creates
 an annotated `vX.Y.Z` tag on that exact commit after the `release` environment
-approval. The workflow does not commit, rewrite, or push `main`.
+approval. The workflow does not commit, rewrite, or push `dev`.
 
 As of 2026-12-06, the repository has immutable releases enabled, the `release`
 environment is restricted to protected branches, `prevent_self_review=true`, and
@@ -119,9 +119,9 @@ Recovery is for repairing a draft release, not for changing a published
 release. The supplied tag must:
 
 - be annotated (signed tags are accepted and should be preferred);
-- point to a commit that is an ancestor of `origin/main`;
+- point to a commit that is an ancestor of `origin/dev`;
 - match the versions in both `pyproject.toml` and `qianji_mcp/__init__.py`;
-- be run from `main`; recovery mode does not allow dispatching arbitrary branches.
+- be run from `dev`; recovery mode does not allow dispatching arbitrary branches.
 
 Recovery only accepts an existing **draft** release. A published release must
 never be deleted, replaced, or mutated in place. If a published artifact is
@@ -154,7 +154,7 @@ must not be described as complete until implemented.
 
 ## Repository protection runbook
 
-As of 2026-12-06, `main` branch protection, the `Protect release tags` ruleset,
+As of 2026-12-06, `main`/`dev` branch protection, the `Protect release tags` ruleset,
 repository immutable releases, protected-branch deployment policy for the
 `release` environment, required SHA pinning, and a restricted Actions allowlist
 are applied. The commands below are kept for audit and recovery; they use
@@ -294,7 +294,7 @@ use the private advisory form and do not include exploit details in public.
 - Keep Dependabot version-update configuration in `.github/dependabot.yml`.
 - Dependabot security updates are enabled in repository settings; keep them
   enabled and review alerts promptly.
-- CodeQL runs on pull requests targeting `main`, pushes to `main`, a weekly
+- CodeQL runs on pull requests targeting `main` and `dev`, pushes to `main` and `dev`, a weekly
   schedule, and manual dispatch. A `pull_request_target` checkout must not be
   introduced for untrusted fork code.
 - CI and the release build run actionlint and a pinned gitleaks current-tree

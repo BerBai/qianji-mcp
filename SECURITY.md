@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes are prioritized for the latest published release and the current
-`main` branch. Older releases may receive a fix only when the issue is critical
+`dev` release branch. `main` remains the legacy baseline. Older releases may receive a fix only when the issue is critical
 and can be backported safely.
 
 Older tags, wheels, and sdists are **historical/unsupported**. They may contain
@@ -29,7 +29,7 @@ Because the only reviewer is also the normal workflow initiator, the current
 environment cannot provide an independent approval for a release started by
 that account. Before using the release workflow, add a second independent
 reviewer or a reviewer team, and restrict the environment to protected branches
-(`main`). Do not weaken `prevent_self_review` or re-enable admin bypass to work
+(`dev`). Do not weaken `prevent_self_review` or re-enable admin bypass to work
 around the single-reviewer limitation.
 
 The release workflow is manual-only. It also requires the operator to set
@@ -44,7 +44,7 @@ Current GitHub settings and remaining gaps:
 
 | Control | Current state | Required status |
 |---|---|---|
-| `main` branch protection | enabled: PR + required checks, admin enforcement, no force push/deletion, linear history | Keep enabled; add independent approval when a second collaborator exists |
+| `main` and `dev` branch protection | enabled: PR + required checks, admin enforcement, no force push/deletion, linear history | Keep enabled; add independent approval when a second collaborator exists |
 | Repository rulesets | `Protect release tags` active for `refs/tags/v*`; deletion and non-fast-forward mutation blocked | Keep enabled; creation remains allowed for approved releases |
 | Release environment reviewer | only `BerBai` | Add an independent reviewer/team |
 | Immutable releases | enabled for new releases; historical releases are not retroactive | Keep enabled |
@@ -52,12 +52,12 @@ Current GitHub settings and remaining gaps:
 | Secret scanning / push protection | enabled | Keep enabled |
 | Secret scanning non-provider patterns | disabled | Recommended hardening |
 | Secret scanning validity checks | disabled | Recommended hardening |
-| CodeQL trigger | PR to `main`, push to `main`, weekly, manual | Configured in `.github/workflows/codeql.yml` |
+| CodeQL trigger | PR/push to `main` and `dev`, weekly, manual | Configured in `.github/workflows/codeql.yml` |
 | Required CodeQL/CI checks | enforced: `Analyze Python`, `actionlint`, `Secret scan`, and every `Python 3.x` job | Keep all checks required |
 | Actions allowed policy | `selected`: `actions/*` and `github/codeql-action/*`; `sha_pinning_required=true` | Keep restricted and SHA-pinned |
 | Build tools | exact `build`/`twine`/`setuptools` pins in one pyproject dev group, checked by `tools/check_build_tools.py`; no hash lock | Add hash-locked constraints; sdist smoke already uses `--no-build-isolation` |
 
-`main` currently enforces PR + required checks but does **not** require an
+`main` and `dev` currently enforce PR + required checks but do **not** require an
 independent human approval because the repository has only one collaborator.
 Add a second independent reviewer/team before treating the release approval
 gate as usable. The exact `gh api` commands for auditing or re-applying branch
@@ -133,7 +133,7 @@ Dependabot-visible optional dependency group. `tools/check_build_tools.py` is th
 single workflow-facing checker, so Dependabot version updates do not require a
 second hard-coded version map in CI or release YAML.
 
-CodeQL runs on pull requests targeting `main`, pushes to `main`, a weekly
+CodeQL runs on pull requests targeting `main` and `dev`, pushes to `main` and `dev`, a weekly
 schedule, and manual dispatch. The workflow uses `pull_request`, not
 `pull_request_target`, so fork pull requests do not receive a privileged
 checkout or repository secrets. `Analyze Python` is a required branch-protection
@@ -153,7 +153,7 @@ job also checks `dist/SHA256SUMS` and wheel/sdist metadata and compares artifact
 metadata with the checked-out commit. Repository immutable releases are enabled
 for new releases as of 2026-12-06, but historical releases are not retroactively
 immutable. Recovery mode only accepts an annotated tag that is an ancestor of
-`origin/main`, runs only from `main`, and only repairs a draft release. A
+`origin/dev`, runs only from `dev`, and only repairs a draft release. A
 published release must never be deleted, replaced, or mutated in place.
 
 Build tools are exact-version pinned, but this is **not** a full hash lock.
