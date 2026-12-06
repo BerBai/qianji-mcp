@@ -390,6 +390,33 @@ class MembershipTranslationTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "QIANJI_9002")
 
 
+class ErrorCodeDefsTest(unittest.TestCase):
+    """错误码定义表（2026-12-06，APK 4.5.6 实证）：9001/9002 的
+    写死定义进单一事实源 ERROR_CODE_DEFS；9002 的兜底文案与 APK
+    定义对齐（服务端 em 非空时仍原样抛出、不翻译）。"""
+
+    def test_defs_cover_9001_9002_with_apk_text(self):
+        from qianji_mcp.client import ERROR_CODE_DEFS
+        self.assertEqual(ERROR_CODE_DEFS[9001]["name"],
+                         "NETWORK_UNAVAILABLE")
+        self.assertEqual(ERROR_CODE_DEFS[9001]["definition"],
+                         "当前网络不可用，请稍后重试！")
+        self.assertEqual(ERROR_CODE_DEFS[9002]["name"],
+                         "PAGE_REQUEST_TIMEOUT")
+        self.assertEqual(ERROR_CODE_DEFS[9002]["definition"],
+                         "请求页面超时，请稍后重试！")
+
+    def test_9002_empty_em_falls_back_to_apk_definition(self):
+        fake = FakeTransport()
+        fake.add("/book/submit", lambda h, b: _env_em(9002, ""))
+        client = make_client(fake)
+        client.session = {"uid": "1", "utoken": "t", "devid": "mac-0"}
+        with self.assertRaises(QianjiError) as ctx:
+            client.call("/book/submit", {})
+        self.assertEqual(ctx.exception.code, "QIANJI_9002")
+        self.assertIn("请求页面超时", ctx.exception.message)
+
+
 class PacingAndThrottleRetryTest(unittest.TestCase):
     """请求频率优化（2026-12-04）：相邻请求最小间隔 + 纯读路径在
     ec=9002 时退避重试、写路径绝不自动重试。"""
