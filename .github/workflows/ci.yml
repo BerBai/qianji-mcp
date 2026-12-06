@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install and run actionlint
+        run: |
+          ACTIONLINT_VERSION=1.7.12
+          ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o /tmp/actionlint.tar.gz
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install and run gitleaks
+        run: |
+          GITLEAKS_VERSION=8.30.1
+          GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --no-git --redact --verbose --exit-code 1
+
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pinned build tools
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==$(python tools/check_build_tools.py --print-version setuptools)"
+          python -m pip install --disable-pip-version-check --no-input \
+            --no-build-isolation ".[dev]"
+          python tools/check_build_tools.py
+          python -m pip check
+
+      - name: Run offline tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Compile package
+        run: python -m compileall -q qianji_mcp
+
+      - name: Build distributions
+        run: python -m build --no-isolation
+
+      - name: Check distributions
+        run: python -m twine check dist/*
+
+      - name: Install wheel and smoke test entry points
+        run: |
+          set -euo pipefail
+          python -m venv .smoke-venv
+          .smoke-venv/bin/python -m pip install --disable-pip-version-check --no-input --no-deps dist/*.whl
+          .smoke-venv/bin/python -m pip check
+          .smoke-venv/bin/qianji --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"0"}}}' \
+            | .smoke-venv/bin/qianji-mcp > /tmp/qianji-mcp-initialize.json
+          .smoke-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          response = json.loads(Path("/tmp/qianji-mcp-initialize.json").read_text(encoding="utf-8"))
+          assert response["jsonrpc"] == "2.0"
+          assert response["id"] == 1
+          assert response["result"]["serverInfo"]["name"] == "qianji-mcp-unofficial"
+          print("MCP initialize smoke test passed")
+          PY
+
+      - name: Install sdist without build isolation and smoke test entry points
+        run: |
+          set -euo pipefail
+          SETUPTOOLS_VERSION=$(python tools/check_build_tools.py --print-version setuptools)
+          python -m venv .sdist-smoke-venv
+          .sdist-smoke-venv/bin/python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==${SETUPTOOLS_VERSION}"
+          .sdist-smoke-venv/bin/python -m pip install --disable-pip-version-check --no-input --no-build-isolation --no-deps dist/*.tar.gz
+          .sdist-smoke-venv/bin/python -m pip check
+          .sdist-smoke-venv/bin/qianji --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-sdist-smoke","version":"0"}}}' \
+            | .sdist-smoke-venv/bin/qianji-mcp > /tmp/qianji-mcp-sdist-initialize.json
+          .sdist-smoke-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          response = json.loads(Path("/tmp/qianji-mcp-sdist-initialize.json").read_text(encoding="utf-8"))
+          assert response["jsonrpc"] == "2.0"
+          assert response["id"] == 1
+          assert response["result"]["serverInfo"]["name"] == "qianji-mcp-unofficial"
+          print("MCP sdist initialize smoke test passed")
+          PY
