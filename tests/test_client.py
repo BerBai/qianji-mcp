@@ -590,6 +590,47 @@ class SessionStoreSecurityTest(unittest.TestCase):
             self.assertFalse(os.path.exists(path))
             self.assertEqual(os.listdir(td), [])
 
+    def test_write_json_keyboard_interrupt_removes_real_temp_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "session.json")
+            with mock.patch.object(session_store.os, "replace",
+                                   side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    session_store._write_json(path, {"uid": "u1"})
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(os.listdir(td), [])
+
+    def test_write_json_cleanup_failure_reports_residual_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "session.json")
+            real_chmod = os.chmod
+            real_unlink = os.unlink
+
+            def insecure_chmod(target, mode):
+                if target == td:
+                    real_chmod(target, 0o700)
+                else:
+                    real_chmod(target, 0o644)
+
+            def deny_final_unlink(target):
+                if target == path:
+                    raise PermissionError("denied")
+                return real_unlink(target)
+
+            with mock.patch.object(session_store.os, "chmod",
+                                   side_effect=insecure_chmod), \
+                    mock.patch.object(session_store.os, "unlink",
+                                      side_effect=deny_final_unlink):
+                with self.assertRaises(OSError) as ctx:
+                    session_store._write_json(path, {"uid": "u1"})
+            self.assertIn(path, str(ctx.exception))
+            self.assertIsInstance(ctx.exception.__cause__, OSError)
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(
+                [name for name in os.listdir(td)
+                 if name.startswith("session.json.") and name.endswith(".tmp")],
+                [])
+
     def test_read_json_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as td:
             target = os.path.join(td, "target.json")
@@ -707,9 +748,11 @@ class SessionStoreSecurityTest(unittest.TestCase):
             session = os.path.join(td, "session.json")
             device = os.path.join(td, "device.json")
             paths = [
-                session, os.path.join(td, "session.json.abc.tmp"),
+                session, device,
+                os.path.join(td, "session.json.abc.tmp"),
                 os.path.join(td, "device.json.abc.tmp"),
                 os.path.join(legacy, "session.json"),
+                os.path.join(legacy, "device.json"),
                 os.path.join(legacy, "session.json.abc.tmp"),
                 os.path.join(legacy, "device.json.abc.tmp"),
             ]
@@ -721,11 +764,67 @@ class SessionStoreSecurityTest(unittest.TestCase):
                     mock.patch.object(session_store, "_LEGACY_DIR", legacy):
                 self.assertTrue(session_store.delete_session())
             self.assertFalse(os.path.exists(session))
+            self.assertFalse(os.path.exists(device))
             self.assertFalse(os.path.exists(paths[1]))
             self.assertFalse(os.path.exists(paths[2]))
             self.assertFalse(os.path.exists(paths[3]))
             self.assertFalse(os.path.exists(paths[4]))
             self.assertFalse(os.path.exists(paths[5]))
+            self.assertFalse(os.path.exists(paths[6]))
+            self.assertFalse(os.path.exists(paths[7]))
+
+    def test_delete_session_cleans_real_mkstemp_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            legacy = os.path.join(td, "legacy")
+            os.makedirs(legacy)
+            session = os.path.join(td, "session.json")
+            device = os.path.join(td, "device.json")
+            fd, tmp = tempfile.mkstemp(
+                prefix=os.path.basename(session) + ".", suffix=".tmp", dir=td)
+            os.close(fd)
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_LEGACY_DIR", legacy):
+                self.assertTrue(session_store.delete_session())
+            self.assertFalse(os.path.exists(tmp))
+
+    def test_delete_session_partial_failure_raises_with_residual_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            legacy = os.path.join(td, "legacy")
+            os.makedirs(legacy)
+            session = os.path.join(td, "session.json")
+            device = os.path.join(td, "device.json")
+            for path in (session, device):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+            real_remove = os.remove
+
+            def deny_device(target):
+                if target == device:
+                    raise PermissionError("denied")
+                return real_remove(target)
+
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_LEGACY_DIR", legacy), \
+                    mock.patch.object(session_store.os, "remove",
+                                      side_effect=deny_device):
+                with self.assertRaises(OSError) as ctx:
+                    session_store.delete_session()
+            self.assertIn(device, str(ctx.exception))
+            self.assertFalse(os.path.exists(session))
+            self.assertTrue(os.path.exists(device))
+
+    def test_delete_session_returns_false_when_no_files_exist(self):
+        with tempfile.TemporaryDirectory() as td:
+            legacy = os.path.join(td, "legacy")
+            os.makedirs(legacy)
+            session = os.path.join(td, "session.json")
+            device = os.path.join(td, "device.json")
+            with mock.patch.object(session_store, "SESSION_PATH", session), \
+                    mock.patch.object(session_store, "DEVICE_PATH", device), \
+                    mock.patch.object(session_store, "_LEGACY_DIR", legacy):
+                self.assertFalse(session_store.delete_session())
 
 
 class NormalizeBillTest(unittest.TestCase):

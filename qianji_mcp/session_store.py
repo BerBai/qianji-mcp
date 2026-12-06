@@ -43,6 +43,24 @@ def _warn(message):
     warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
+def _path_remains(path):
+    try:
+        return os.path.lexists(path)
+    except OSError:
+        return True
+
+
+def _cleanup_path(path):
+    """Remove a sensitive path and return ``(residual, error)``."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return _path_remains(path), exc
+    return False, None
+
+
 def _read_json_state(path, require_private=False):
     """Return ``(exists, data)`` without conflating rejected files with missing."""
     try:
@@ -99,7 +117,7 @@ def _write_json(path, data):
             f"会话目录权限无法设为 0700，拒绝写入敏感会话：{directory}"
         ) from exc
     fd, tmp = tempfile.mkstemp(
-        prefix=os.path.basename(path) + ".", dir=directory)
+        prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
     replaced = False
     try:
         try:
@@ -126,26 +144,28 @@ def _write_json(path, data):
         except OSError as exc:
             raise OSError(f"无法校验会话文件权限：{path}（{exc}）") from exc
         if mode != 0o600:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
             raise OSError(f"会话文件权限不是 0600，拒绝保留：{path}")
-    except Exception:
+    except BaseException as original:
+        cleanup_errors = []
+        residual = []
         if fd is not None:
             try:
                 os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        if replaced:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            except OSError as exc:
+                cleanup_errors.append(f"关闭文件描述符失败：{exc}")
+        for candidate in (tmp, path if replaced else None):
+            if candidate is None:
+                continue
+            remains, exc = _cleanup_path(candidate)
+            if remains:
+                residual.append(candidate)
+            if exc is not None:
+                cleanup_errors.append(f"删除失败：{candidate}（{exc}）")
+        if residual:
+            message = "敏感会话文件清理失败，残留路径：" + ", ".join(residual)
+            if cleanup_errors:
+                message += "；" + "；".join(cleanup_errors)
+            raise OSError(message) from original
         raise
 
 
@@ -168,7 +188,13 @@ def save_session(session, path=None):
 
 def delete_session():
     removed = False
-    paths = [SESSION_PATH, _legacy_path("session.json")]
+    failures = []
+    paths = [
+        SESSION_PATH,
+        DEVICE_PATH,
+        _legacy_path("session.json"),
+        _legacy_path("device.json"),
+    ]
     for directory, name in (
             (os.path.dirname(SESSION_PATH), os.path.basename(SESSION_PATH)),
             (os.path.dirname(DEVICE_PATH), os.path.basename(DEVICE_PATH)),
@@ -180,8 +206,16 @@ def delete_session():
         try:
             os.remove(p)
             removed = True
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            if _path_remains(p):
+                failures.append((p, exc))
+            else:
+                removed = True
+    if failures:
+        residual = ", ".join(path for path, _exc in failures)
+        raise OSError(f"会话文件删除失败，残留路径：{residual}") from failures[0][1]
     return removed
 
 
