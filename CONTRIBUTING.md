@@ -93,11 +93,12 @@ create a tag or publish a release. `main` remains the legacy baseline. Before a 
 ### Normal release through a protected branch
 
 Do not push version changes directly to `dev` after branch protection is
-enabled. Prepare one release PR that updates all three version sources together:
+enabled. Prepare one release PR that updates all four version sources together:
 
 - `pyproject.toml` (`project.version`);
 - `qianji_mcp/__init__.py` (the literal fallback `__version__`);
-- `CHANGELOG.md` (`## [x.y.z]` with release notes).
+- `CHANGELOG.md` (`## [x.y.z]` with release notes);
+- `qianji_mcp/skills/qianji/SKILL.md` (front matter `metadata.version`).
 
 Merge that PR through the protected branch, then run **Manual release** from
 `dev` with `tag` empty and `confirm_provenance_review=true`. The workflow validates

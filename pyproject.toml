@@ -28,3 +28,6 @@ qianji-mcp = "qianji_mcp.mcp_server:main"
 
 [tool.setuptools]
 packages = ["qianji_mcp"]
+
+[tool.setuptools.package-data]
+qianji_mcp = ["skills/**/*.md"]

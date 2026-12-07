@@ -8,7 +8,14 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 ## [Unreleased]
 
-暂无。
+### Added
+
+- 新增 `qianji skill path|print|install` 子命令：skill 随 wheel/sdist 一起发布，可一键安装到 `~/.codex/skills/qianji`。
+- `qianji_mcp/skills/qianji/SKILL.md` 纳入包数据；其 `metadata.version` 与 `pyproject.toml`、`__init__.py` 统一，由 CI 与 release 门禁强制校验一致。
+
+### Changed
+
+- skill 源文件从仓库顶层 `skills/qianji/` 移入包内 `qianji_mcp/skills/qianji/`，全仓只保留一份 skill 和一份版本号。
 
 ## [1.0.0] - 2026-12-06
 
