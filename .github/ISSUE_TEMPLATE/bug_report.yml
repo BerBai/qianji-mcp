@@ -1,0 +1,96 @@
+name: Bug report
+description: Report a reproducible, non-sensitive bug in the CLI or MCP server
+title: "[Bug]: "
+labels: ["bug"]
+assignees: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste credentials or real account data here.** Remove
+        `session.json`, `device.json`, tokens, passwords, real bill CSVs, card
+        numbers, login records, and unredacted MCP transcripts. For security
+        issues, use private vulnerability reporting instead of this form.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release version (`pip show qianji-mcp`) or the commit SHA you tested.
+      placeholder: "0.11.1 or commit SHA"
+    validations:
+      required: true
+
+  - type: input
+    id: python
+    attributes:
+      label: Python version and OS
+      placeholder: "Python 3.12.4, macOS 15.2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      options:
+        - CLI
+        - MCP server
+        - Both
+        - Documentation or installation
+    validations:
+      required: true
+
+  - type: input
+    id: install
+    attributes:
+      label: Installation method
+      placeholder: "pipx / uv / pip / source checkout / wheel"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Use synthetic account data and the smallest command sequence that reproduces the issue.
+      placeholder: |
+        1. Run ...
+        2. Configure ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the error code and a redacted traceback if available.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or MCP transcript
+      description: Remove tokens, account identifiers, bill contents, and local paths before submitting.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: I removed credentials, session files, real bills, card numbers, and other sensitive data.
+          required: true
+        - label: This is not a security vulnerability that should be reported privately.
+          required: true

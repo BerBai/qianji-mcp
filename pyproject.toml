@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qianji-mcp"
+version = "1.0.0"
+description = "钱迹（Qianji）非官方 CLI 与只读 MCP 服务器：核心功能零第三方 Python 依赖，查询账单/分类/预算/资产/标签等，并提供部分账本管理能力"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "PROVENANCE.md"]
+authors = [{ name = "BerBai" }]
+keywords = ["qianji", "mcp", "bookkeeping", "cli"]
+
+[project.optional-dependencies]
+# Keep CI/release build tooling visible to Dependabot. These are exact-version
+# pins, not a full hash lock; see CONTRIBUTING.md for the remaining gap.
+dev = [
+    "build==1.4.4",
+    "twine==6.2.0",
+    "setuptools==82.0.1",
+]
+
+[project.scripts]
+qianji = "qianji_mcp.cli:main"
+qianji-mcp = "qianji_mcp.mcp_server:main"
+
+[tool.setuptools]
+packages = ["qianji_mcp"]

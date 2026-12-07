@@ -1,0 +1,803 @@
+name: Manual release
+
+# 发版规则（严格遵循 SemVer，版本号由开发者按变更类型决定，CI 不自动递增）：
+# - MAJOR：不兼容的 API 修改（删除/重命名公开函数等破坏性变更）
+# - MINOR：向后兼容的新功能（递增时 PATCH 归零）
+# - PATCH：向后兼容的问题修复
+#
+# 重要：本 workflow 只允许手动触发；不得在 push dev 时自动发版。
+#
+# 正常发布（branch protection 下）：
+# 1. 通过 PR 将 pyproject.toml、qianji_mcp/__init__.py、CHANGELOG.md 的版本更新
+#    合并到 dev；三处版本必须一致。
+# 2. 在 dev 上手动运行，tag 留空。
+# 3. build job 校验版本、运行测试、构建并校验 wheel/sdist/SHA256SUMS。
+# 4. release environment 独立审批后，在同一个已合并 commit 上创建 annotated tag，
+#    只推送 tag，不直接推送 dev，也不在 release workflow 中改版本文件。
+# 5. 创建 draft release，上传并校验资产；全部通过后才发布 draft。
+#
+# 恢复发布：
+# - 只接受指向 origin/dev 祖先的 annotated tag；tag、pyproject.toml、__init__.py
+#   三处版本必须一致。
+# - 只能补建/修复 draft release。已 published 的 release 资产不可删除或替换；
+#   请发布新版本，或走独立的 break-glass 流程并留下审计记录。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "恢复模式：已存在且指向 origin/dev 祖先的 annotated tag（如 v1.2.3）；正常发版留空"
+        required: false
+        type: string
+      confirm_provenance_review:
+        description: "确认已复核 clean-room 来源、LICENSE 与 THIRD_PARTY_NOTICES（工程门禁，不等于法律结论）"
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test and build release
+    if: github.ref_type == 'branch' && github.ref_name == 'dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      recovery: ${{ steps.plan.outputs.recovery }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      commit_sha: ${{ steps.plan.outputs.commit_sha }}
+
+    steps:
+      - name: Enforce clean-room provenance gate
+        if: inputs.confirm_provenance_review != true
+        run: |
+          echo "::error::Release blocked: set confirm_provenance_review=true only after reviewing PROVENANCE.md, LICENSE, and THIRD_PARTY_NOTICES.md. This is an engineering gate, not a legal conclusion."
+          exit 1
+
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Fetch release refs
+        run: |
+          set -euo pipefail
+          git fetch --force --prune origin \
+            '+refs/heads/dev:refs/remotes/origin/dev' \
+            '+refs/tags/*:refs/tags/*'
+
+      - name: Checkout recovery tag
+        if: inputs.tag != ''
+        env:
+          RECOVERY_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/$RECOVERY_TAG"
+          git rev-parse --verify "refs/tags/$RECOVERY_TAG^{commit}" >/dev/null
+          if [ "$(git cat-file -t "refs/tags/$RECOVERY_TAG")" != "tag" ]; then
+            echo "Recovery tag must be annotated: $RECOVERY_TAG" >&2
+            exit 1
+          fi
+          git checkout --detach "refs/tags/$RECOVERY_TAG"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Plan release
+        id: plan
+        env:
+          RECOVERY_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          core = r"(0|[1-9][0-9]*)"
+          prerelease = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+          build = r"[0-9A-Za-z-]+"
+          semver = re.compile(
+              rf"^{core}\.{core}\.{core}"
+              rf"(?:-{prerelease}(?:\.{prerelease})*)?"
+              rf"(?:\+{build}(?:\.{build})*)?$"
+          )
+
+          def git(*args, check=True):
+              return subprocess.run(
+                  ["git", *args],
+                  check=check,
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+              )
+
+          def git_text(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          with Path("pyproject.toml").open("rb") as fh:
+              project_version = str(tomllib.load(fh)["project"]["version"])
+
+          init_text = Path("qianji_mcp/__init__.py").read_text(encoding="utf-8")
+          init_matches = re.findall(r'(?m)^[ \t]*__version__\s*=\s*"([^"]+)"$', init_text)
+          if len(init_matches) != 1:
+              raise SystemExit(
+                  f"qianji_mcp/__init__.py 必须恰好包含一个字面量 __version__，实际 {init_matches!r}"
+              )
+          init_version = init_matches[0]
+
+          recovery_tag = os.environ.get("RECOVERY_TAG", "").strip()
+          recovery = bool(recovery_tag)
+          if recovery:
+              if not recovery_tag.startswith("v"):
+                  raise SystemExit("恢复 tag 必须形如 v1.2.3")
+              version = recovery_tag[1:]
+              tag = recovery_tag
+          else:
+              version = project_version
+              tag = f"v{version}"
+
+          if not semver.fullmatch(version):
+              raise SystemExit(f"pyproject/tag 版本不是严格 SemVer：{version!r}")
+          if os.environ.get("GITHUB_REF_TYPE") != "branch" or os.environ.get("GITHUB_REF_NAME") != "dev":
+              raise SystemExit("release workflow 必须从 dev 分支触发；恢复模式也必须从 dev 运行")
+          if project_version != init_version:
+              raise SystemExit(
+                  "版本不一致：pyproject.toml="
+                  f"{project_version!r}，qianji_mcp/__init__.py={init_version!r}"
+              )
+          if version != project_version:
+              raise SystemExit(
+                  f"tag 版本 {version!r} 与 pyproject.toml {project_version!r} 不一致"
+              )
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          version_header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)", re.M)
+          matches = list(version_header.finditer(changelog))
+          if len(matches) != 1:
+              raise SystemExit(
+                  f"CHANGELOG.md 必须恰好包含一个 [{version}] 小节，实际 {len(matches)} 个"
+              )
+          next_header = re.search(r"^## \[", changelog[matches[0].end():], re.M)
+          section_end = matches[0].end() + (next_header.start() if next_header else len(changelog))
+          if not changelog[matches[0].end():section_end].strip():
+              raise SystemExit(f"CHANGELOG.md 的 [{version}] 小节为空")
+
+          if recovery:
+              tag_object = git_text("cat-file", "-t", f"refs/tags/{tag}")
+              if tag_object != "tag":
+                  raise SystemExit(f"恢复 tag 必须是 annotated tag（实际对象类型：{tag_object}）")
+              tag_commit = git_text("rev-parse", f"{tag}^{{commit}}")
+              head_commit = git_text("rev-parse", "HEAD")
+              if tag_commit != head_commit:
+                  raise SystemExit("恢复 tag 未指向当前 checkout")
+              ancestor = git("merge-base", "--is-ancestor", tag_commit, "origin/dev", check=False)
+              if ancestor.returncode != 0:
+                  raise SystemExit("恢复 tag 必须指向 origin/dev 的祖先提交")
+              signature = subprocess.run(
+                  ["git", "verify-tag", f"refs/tags/{tag}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              signature_note = "verified" if signature.returncode == 0 else "not signed/verified"
+              print(f"Recovery tag {tag}: annotated, signature {signature_note}")
+          else:
+              if git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0:
+                  raise SystemExit(f"tag 已存在，拒绝重复发布：{tag}")
+              head_commit = git_text("rev-parse", "HEAD")
+              origin_dev = git_text("rev-parse", "origin/dev")
+              if head_commit != origin_dev:
+                  raise SystemExit(
+                      "正常发版要求当前 checkout 等于 origin/dev；请先合并版本 PR，再重新触发"
+                  )
+
+          commit_sha = git_text("rev-parse", "HEAD")
+          values = {
+              "should_release": "true",
+              "recovery": "true" if recovery else "false",
+              "version": version,
+              "tag": tag,
+              "commit_sha": commit_sha,
+          }
+          output = os.environ["GITHUB_OUTPUT"]
+          with open(output, "a", encoding="utf-8") as fh:
+              for key, value in values.items():
+                  fh.write(f"{key}={value}\n")
+          print(f"release={tag} recovery={recovery} commit={commit_sha} version={version}")
+          PY
+
+      - name: Materialize trusted workflow tooling
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git cat-file -t "$WORKFLOW_SHA")" = "commit"
+          rm -rf /tmp/qianji-release-tools
+          mkdir -p /tmp/qianji-release-tools
+          git show "$WORKFLOW_SHA:tools/check_build_tools.py" > /tmp/qianji-release-tools/check_build_tools.py
+          git show "$WORKFLOW_SHA:tools/release_bundle.py" > /tmp/qianji-release-tools/release_bundle.py
+          python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml" --print-version build >/dev/null
+
+      - name: Install pinned build tools
+        run: |
+          set -euo pipefail
+          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml" --print-version setuptools)
+          python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==${SETUPTOOLS_VERSION}"
+          python -m pip install --disable-pip-version-check --no-input \
+            --no-build-isolation ".[dev]"
+          python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml"
+          python -m pip check
+
+      - name: Run actionlint in release pipeline
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION=1.7.12
+          ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o /tmp/actionlint.tar.gz
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color
+
+      - name: Run secret scan in release pipeline
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION=8.30.1
+          GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --no-git --redact --verbose --exit-code 1
+
+      - name: Run offline tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Compile package
+        run: python -m compileall -q qianji_mcp
+
+      - name: Build distributions
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          python -m build --no-isolation
+
+      - name: Check distributions
+        run: python -m twine check dist/*
+
+      - name: Verify distribution set and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+
+          paths = sorted(Path("dist").iterdir())
+          if any(not path.is_file() for path in paths):
+              raise SystemExit("dist 中不允许出现目录或非普通文件")
+          wheels = [path.name for path in paths if path.suffix == ".whl"]
+          sdists = [path.name for path in paths if path.name.endswith(".tar.gz")]
+          names = {path.name for path in paths}
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit(f"dist 必须恰好包含一个 wheel 和一个 sdist，实际 {sorted(names)}")
+          if names != set(wheels + sdists):
+              raise SystemExit(f"dist 包含非预期文件：{sorted(names - set(wheels + sdists))}")
+          print(f"Distribution set verified: {wheels[0]}, {sdists[0]}")
+          PY
+          cd dist
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Install wheel and smoke test entry points
+        run: |
+          set -euo pipefail
+          python -m venv .release-smoke
+          .release-smoke/bin/python -m pip install --disable-pip-version-check --no-input --no-deps dist/*.whl
+          .release-smoke/bin/python -m pip check
+          .release-smoke/bin/qianji --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-smoke","version":"0"}}}' \
+            | .release-smoke/bin/qianji-mcp > /tmp/qianji-mcp-initialize.json
+          .release-smoke/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          response = json.loads(Path("/tmp/qianji-mcp-initialize.json").read_text(encoding="utf-8"))
+          assert response["jsonrpc"] == "2.0"
+          assert response["id"] == 1
+          assert response["result"]["serverInfo"]["name"] == "qianji-mcp-unofficial"
+          print("MCP initialize smoke test passed")
+          PY
+
+      - name: Install sdist without build isolation and smoke test entry points
+        run: |
+          set -euo pipefail
+          SETUPTOOLS_VERSION=$(python /tmp/qianji-release-tools/check_build_tools.py --pyproject "$GITHUB_WORKSPACE/pyproject.toml" --print-version setuptools)
+          python -m venv .release-sdist-smoke
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input \
+            "setuptools==${SETUPTOOLS_VERSION}"
+          .release-sdist-smoke/bin/python -m pip install --disable-pip-version-check --no-input --no-build-isolation --no-deps dist/*.tar.gz
+          .release-sdist-smoke/bin/python -m pip check
+          .release-sdist-smoke/bin/qianji --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-sdist-smoke","version":"0"}}}' \
+            | .release-sdist-smoke/bin/qianji-mcp > /tmp/qianji-mcp-sdist-initialize.json
+          .release-sdist-smoke/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          response = json.loads(Path("/tmp/qianji-mcp-sdist-initialize.json").read_text(encoding="utf-8"))
+          assert response["jsonrpc"] == "2.0"
+          assert response["id"] == 1
+          assert response["result"]["serverInfo"]["name"] == "qianji-mcp-unofficial"
+          print("MCP sdist initialize smoke test passed")
+          PY
+
+      - name: Prepare and verify release bundle
+        env:
+          RELEASE_COMMIT: ${{ steps.plan.outputs.commit_sha }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf release-artifacts
+          mkdir -p release-artifacts/dist
+          cp dist/* release-artifacts/dist/
+          cp qianji_mcp/__init__.py release-artifacts/__init__.py
+          cp CHANGELOG.md release-artifacts/CHANGELOG.md
+          python /tmp/qianji-release-tools/release_bundle.py create \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT"
+          python /tmp/qianji-release-tools/release_bundle.py verify \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT" \
+            --version "$RELEASE_VERSION" \
+            --source-root .
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: release-artifacts/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify release bundle
+    needs: build
+    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Enforce dev workflow ref
+        if: github.ref_type != 'branch' || github.ref_name != 'dev'
+        run: |
+          echo "::error::Release verification must run from dev"
+          exit 1
+
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: release-artifacts
+
+      - name: Materialize trusted workflow tooling
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git cat-file -t "$WORKFLOW_SHA")" = "commit"
+          rm -rf /tmp/qianji-release-tools
+          mkdir -p /tmp/qianji-release-tools
+          git show "$WORKFLOW_SHA:tools/check_build_tools.py" > /tmp/qianji-release-tools/check_build_tools.py
+          git show "$WORKFLOW_SHA:tools/release_bundle.py" > /tmp/qianji-release-tools/release_bundle.py
+
+      - name: Verify complete downloaded release bundle
+        env:
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit_sha }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          python /tmp/qianji-release-tools/release_bundle.py verify \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT" \
+            --version "$RELEASE_VERSION" \
+            --source-root .
+
+      - name: Validate release commit and tag
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
+        run: |
+          set -euo pipefail
+          git fetch --force --prune origin \
+            '+refs/heads/dev:refs/remotes/origin/dev' \
+            '+refs/tags/*:refs/tags/*'
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["RELEASE_VERSION"]
+          with Path("pyproject.toml").open("rb") as fh:
+              project_version = str(tomllib.load(fh)["project"]["version"])
+          text = Path("qianji_mcp/__init__.py").read_text(encoding="utf-8")
+          matches = re.findall(r'(?m)^[ \t]*__version__\s*=\s*"([^"]+)"$', text)
+          if matches != [expected] or project_version != expected:
+              raise SystemExit(
+                  "发布包版本校验失败："
+                  f"expected={expected!r} pyproject={project_version!r} init={matches!r}"
+              )
+          PY
+          if [ "$RECOVERY" = "true" ]; then
+            if [ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != "tag" ]; then
+              echo "Recovery tag must be annotated: $RELEASE_TAG" >&2
+              exit 1
+            fi
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+            git merge-base --is-ancestor HEAD origin/dev
+            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/dev and will not be moved."
+          else
+            if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
+              echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
+              exit 1
+            fi
+            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/dev)"
+            echo "Normal release: current commit equals origin/dev; tag will be created after environment approval."
+          fi
+
+  publish:
+    name: Publish release
+    needs: [build, verify]
+    if: needs.build.outputs.should_release == 'true' && github.ref_type == 'branch' && github.ref_name == 'dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The release environment must require independent approval:
+    # prevent_self_review=true and can_admins_bypass=false.
+    # The provenance-review input above is an engineering gate, not legal compliance.
+    environment: release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Enforce dev workflow ref
+        if: github.ref_type != 'branch' || github.ref_name != 'dev'
+        run: |
+          echo "::error::Release publication must run from dev"
+          exit 1
+
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: release-artifacts
+
+      - name: Materialize trusted workflow tooling
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git cat-file -t "$WORKFLOW_SHA")" = "commit"
+          rm -rf /tmp/qianji-release-tools
+          mkdir -p /tmp/qianji-release-tools
+          git show "$WORKFLOW_SHA:tools/check_build_tools.py" > /tmp/qianji-release-tools/check_build_tools.py
+          git show "$WORKFLOW_SHA:tools/release_bundle.py" > /tmp/qianji-release-tools/release_bundle.py
+
+      - name: Verify complete downloaded release bundle
+        env:
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit_sha }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          python /tmp/qianji-release-tools/release_bundle.py verify \
+            --bundle release-artifacts \
+            --commit-sha "$RELEASE_COMMIT" \
+            --version "$RELEASE_VERSION" \
+            --source-root .
+          rm -rf dist
+          mkdir -p dist
+          cp release-artifacts/dist/* dist/
+
+      - name: Validate release commit and tag
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
+        run: |
+          set -euo pipefail
+          git fetch --force --prune origin \
+            '+refs/heads/dev:refs/remotes/origin/dev' \
+            '+refs/tags/*:refs/tags/*'
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["RELEASE_VERSION"]
+          with Path("pyproject.toml").open("rb") as fh:
+              project_version = str(tomllib.load(fh)["project"]["version"])
+          text = Path("qianji_mcp/__init__.py").read_text(encoding="utf-8")
+          matches = re.findall(r'(?m)^[ \t]*__version__\s*=\s*"([^"]+)"$', text)
+          if matches != [expected] or project_version != expected:
+              raise SystemExit(
+                  "发布包版本校验失败："
+                  f"expected={expected!r} pyproject={project_version!r} init={matches!r}"
+              )
+          PY
+          if [ "$RECOVERY" = "true" ]; then
+            if [ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != "tag" ]; then
+              echo "Recovery tag must be annotated: $RELEASE_TAG" >&2
+              exit 1
+            fi
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+            git merge-base --is-ancestor HEAD origin/dev
+            echo "Recovery mode: annotated tag $RELEASE_TAG is an ancestor of origin/dev and will not be moved."
+          else
+            if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
+              echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
+              exit 1
+            fi
+            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/dev)"
+            echo "Normal release: current commit equals origin/dev; tag will be created after environment approval."
+          fi
+
+      - name: Extract release notes from checked-out CHANGELOG
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)")
+          starts = [i for i, line in enumerate(lines) if header.match(line)]
+          if len(starts) != 1:
+              raise SystemExit(f"CHANGELOG 必须恰好有一个 [{version}] 小节，实际 {len(starts)} 个")
+          start = starts[0]
+          end = next(
+              (i for i in range(start + 1, len(lines)) if lines[i].startswith("## [")),
+              len(lines),
+          )
+          section = "\n".join(lines[start:end]).strip()
+          if not section:
+              raise SystemExit(f"CHANGELOG [{version}] 小节为空")
+          Path("/tmp/release-notes.md").write_text(section + "\n", encoding="utf-8")
+          print(f"Release notes extracted from CHANGELOG [{version}]")
+          PY
+          test -s /tmp/release-notes.md
+
+      - name: Create and push annotated tag
+        if: needs.build.outputs.recovery != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
+            echo "Refusing to overwrite existing tag $RELEASE_TAG" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG" "$(git rev-parse HEAD)"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "refs/tags/$RELEASE_TAG"
+
+      - name: Create draft release or verify existing draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ "$RECOVERY" != "true" ]; then
+              echo "Refusing to reuse an existing release during normal release mode: $RELEASE_TAG" >&2
+              exit 1
+            fi
+            is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')
+            if [ "$is_draft" != "true" ]; then
+              echo "Published release $RELEASE_TAG is immutable; publish a new version or use a break-glass process." >&2
+              exit 1
+            fi
+            echo "Recovery mode: completing existing draft release $RELEASE_TAG"
+          else
+            gh release create "$RELEASE_TAG" \
+              --draft \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --notes-file /tmp/release-notes.md
+          fi
+
+      - name: Upload or verify release assets by SHA256
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          recovery = os.environ.get("RECOVERY") == "true"
+          dist = Path("dist")
+
+          def sha256(path):
+              digest = hashlib.sha256()
+              with Path(path).open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def read_sums():
+              sums = {}
+              for line in (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+                  if not line.strip():
+                      continue
+                  digest, name = line.split(maxsplit=1)
+                  sums[name.lstrip("*")] = digest
+              return sums
+
+          local_hashes = {path.name: sha256(path) for path in dist.iterdir() if path.is_file()}
+          sums = read_sums()
+          if set(local_hashes) != set(sums) | {"SHA256SUMS"}:
+              raise SystemExit(f"Local dist file set mismatch: {sorted(local_hashes)}")
+          for name, expected in sums.items():
+              if local_hashes[name] != expected:
+                  raise SystemExit(f"Local SHA256SUMS mismatch for {name}")
+
+          def release_is_draft():
+              output = subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "isDraft"],
+                  text=True,
+              )
+              return json.loads(output)["isDraft"]
+
+          def ensure_draft():
+              if not release_is_draft():
+                  raise SystemExit(
+                      f"Published release {tag} is immutable; refusing to add, delete, or replace assets"
+                  )
+
+          def remote_assets():
+              output = subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "assets"],
+                  text=True,
+              )
+              return {asset["name"]: asset for asset in json.loads(output)["assets"]}
+
+          def download(name, directory):
+              subprocess.run(
+                  [
+                      "gh",
+                      "release",
+                      "download",
+                      tag,
+                      "--pattern",
+                      name,
+                      "--dir",
+                      str(directory),
+                      "--clobber",
+                  ],
+                  check=True,
+              )
+              path = Path(directory) / name
+              if not path.is_file():
+                  raise SystemExit(f"Downloaded asset is missing: {name}")
+              return path
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmpdir = Path(tmp)
+              remote = remote_assets()
+              unexpected = set(remote) - set(local_hashes)
+              if unexpected:
+                  raise SystemExit(
+                      f"Release {tag} contains unexpected assets: {sorted(unexpected)}; "
+                      "refusing to publish an incomplete or ambiguous asset set"
+                  )
+
+              for local in sorted(dist.iterdir()):
+                  if not local.is_file():
+                      continue
+                  remote_asset = remote.get(local.name)
+                  local_hash = local_hashes[local.name]
+                  if remote_asset is not None:
+                      remote_path = download(local.name, tmpdir)
+                      remote_hash = sha256(remote_path)
+                      if remote_hash != local_hash:
+                          if not recovery:
+                              raise SystemExit(
+                                  f"Asset content mismatch for {local.name}: "
+                                  f"local={local_hash} remote={remote_hash}; recovery mode is required"
+                              )
+                          ensure_draft()
+                          print(f"Replacing mismatched asset in draft recovery mode: {local.name}")
+                          subprocess.run(
+                              ["gh", "release", "delete-asset", tag, local.name, "--yes"],
+                              check=True,
+                          )
+                          remote_asset = None
+                      else:
+                          print(f"Asset already matches SHA256: {local.name}")
+
+                  if remote_asset is None:
+                      ensure_draft()
+                      print(f"Uploading asset: {local.name}")
+                      subprocess.run(["gh", "release", "upload", tag, str(local)], check=True)
+
+              final_remote = remote_assets()
+              if set(final_remote) != set(local_hashes):
+                  raise SystemExit(
+                      f"Release asset set mismatch: expected={sorted(local_hashes)} "
+                      f"remote={sorted(final_remote)}"
+                  )
+              for name, expected in local_hashes.items():
+                  remote_path = download(name, tmpdir)
+                  remote_hash = sha256(remote_path)
+                  if remote_hash != expected:
+                      raise SystemExit(
+                          f"Release asset verification failed for {name}: "
+                          f"expected={expected} remote={remote_hash}"
+                      )
+              print(f"Verified {len(local_hashes)} release assets against SHA256SUMS")
+          PY
+
+      - name: Publish draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
+            gh release edit "$RELEASE_TAG" --draft=false
+            echo "Published draft release $RELEASE_TAG"
+          else
+            echo "Release $RELEASE_TAG is already published; refusing to mutate it" >&2
+            exit 1
+          fi

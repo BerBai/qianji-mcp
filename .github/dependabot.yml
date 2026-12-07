@@ -1,0 +1,30 @@
+version: 2
+
+# Dependabot version updates are configured here. Security updates are enabled
+# in the repository settings as of 2026-12-05; keep them enabled and review
+# alerts promptly. The pip entry below covers pyproject.toml, the single source
+# for the exact build/twine/setuptools pins checked by CI and release workflows.
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "github_actions"]
+    commit-message:
+      prefix: "ci"
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "deps"
+    ignore:
+      # The project supports Python 3.9. These releases require Python >=3.10.
+      - dependency-name: "build"
+        versions: [">=1.5.0"]
+      - dependency-name: "twine"
+        versions: [">=7.0.0"]

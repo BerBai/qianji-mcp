@@ -1,0 +1,4 @@
+# Enforcement requires a protected main branch with CODEOWNER review enabled.
+# Add at least one independent maintainer before requiring CODEOWNER reviews;
+# an owner cannot approve their own pull request.
+* @BerBai
