@@ -98,15 +98,17 @@
 
 推荐用 [pipx](https://pipx.pypa.io/) 或 [uv](https://docs.astral.sh/uv/) 安装为独立命令。
 
-本 clean-room 分支：
+正式版（可复现，指向 `v1.0.0` tag）：
 
 ```bash
-pipx install "git+https://github.com/BerBai/qianji-mcp.git@dev"
+pipx install "git+https://github.com/BerBai/qianji-mcp.git@v1.0.0"
 # 或
-uv tool install "git+https://github.com/BerBai/qianji-mcp.git@dev"
+uv tool install "git+https://github.com/BerBai/qianji-mcp.git@v1.0.0"
 ```
 
-装好后得到两个命令：`qianji`（CLI）和 `qianji-mcp`（只读 MCP 服务器）。也可以克隆该分支后在仓库目录 `pip install .`。
+装好后得到两个命令：`qianji`（CLI）和 `qianji-mcp`（只读 MCP 服务器）。也可以克隆仓库后在仓库目录 `pip install .`。
+
+开发版（跟进最新修复）：把上面的 `@v1.0.0` 替换为 `@dev`。
 
 > `v0.11.1` 及更早的 tag/release 属于历史版本，未纳入本分支的 clean-room 来源基线，也不受本分支 MIT 授权覆盖；请勿继续使用。当前仍以 manual-only release 和独立审批作为发布门禁。
 
