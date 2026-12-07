@@ -4,7 +4,8 @@ description: >-
   钱迹（Qianji）记账 CLI 操作手册。当用户要用 qianji 命令查询账本/账单/分类/预算/资产，
   或需要记账、改账、删账、退款、报销、转账、批量导入、设置预算时使用。
   也用于判断某个需求该走只读 MCP 还是写入 CLI。不适用于：调用钱迹官方 API、
-  开发 qianji-mcp 源码（那是仓库开发任务，不是使用任务）。
+  开发 qianji-mcp 源码（那是仓库开发任务，不是使用任务）、一般理财建议、
+  非钱迹账本，或未安装本 CLI 的纯咨询场景。
 metadata:
   author: "Jason Pai (@BerBai)"
   email: "jason.pai.work@gmail.com"
@@ -17,77 +18,104 @@ metadata:
 
 ## 1. 先选通道：MCP 还是 CLI
 
-- **只读查询** → 优先 MCP（`qianji-mcp`）：默认 `core` 暴露 11 个只读工具，`QIANJI_MCP_TOOLSET=full` 暴露 16 个。
+- **只读查询**：如果当前会话已经暴露了 `qianji-mcp` 的只读工具，优先调用这些工具；
+  MCP 工具不可用时，再用 `qianji` 的只读子命令。**不要为了查账直接启动 `qianji-mcp` 服务器**
+  （它是长驻进程，前台运行会挂住）。
 - **任何写入**（记账、改账、删账、退款、转账、预算、分类/资产/标签变更）→ 只能走 CLI，MCP 永久只读。
 - 用户只说"查一下"时不要顺手写库；写操作必须来自用户的明确意图。
 
 ## 2. 前置条件：登录态
 
-1. 先跑 `qianji status` 确认已登录、并顺带拿到账本列表。
-2. 未登录时，**让用户自己在终端运行 `qianji login`**。该命令交互式输入邮箱和密码（密码无回显），
-   agent 不应代输、不应把密码写进命令行或环境变量。
-3. `qianji logout` 只删除本机会话文件，不撤销上游 token。
+1. 先跑 `qianji status` 确认登录态，顺带拿到账本列表。
+2. 未登录时，**让用户自己在终端运行 `qianji login`**。该命令用 `getpass` 隐藏输入密码，
+   项目纪律：agent 不代输密码、不把密码写进命令行/环境变量/日志。
+3. **登录失效**：不要把写操作反复重试。提示用户先 `qianji logout`（只删本机会话，不撤销上游 token），
+   再由用户 `qianji login` 重新登录。
+4. **多账本**：读命令不传 `--book` 可能覆盖全部账本；写命令不传 `--book` 会落到默认账本语义。
+   账号有多个账本且用户未指定时，必须询问目标账本并显式传 `--book`，不得自行推断。
 
 ## 3. 安全铁律
 
-危险命令执行前默认要终端确认（输入 y）。**非交互环境下不加 `--yes` 会直接失败并输出 `[CONFIRM_REQUIRED]`。**
+需要交互确认的命令（与 CLI 的 `_DANGEROUS_COMMANDS` 一致）：
 
-- `--yes` 是"自动化授权"，**不是人工确认**。只有用户明确授权本次自动化操作时才加；
-  用户没表态时，先把要执行的内容列给用户确认。
-- 危险命令包括：`delete`、`batch-modify`、`batch-delete`、`budget-delete`、`category-delete`、
-  `asset-delete`、`tag-delete`、`tag-group-delete`、`tag-archive`、`upgrade-reimbursement`、
-  `cancel-reimburse`、`saving-delete`、`saving-cancel-deposit`、`repeat-delete`、`repeat-reset`、
-  `installment-delete`、`installment-prepay`、`card-delete`、`import-delete-pack`、`import-file`、
-  `import`、`loan-finish`、`book-invite-code`、`book-info-by-code`。
+- **破坏性/不可逆写入**：`delete`、`batch-modify`、`batch-delete`、`budget-delete`、
+  `category-delete`、`asset-delete`、`tag-delete`、`tag-group-delete`、`tag-archive`、
+  `upgrade-reimbursement`、`cancel-reimburse`、`saving-delete`、`saving-cancel-deposit`、
+  `repeat-delete`、`repeat-reset`、`installment-delete`、`installment-prepay`、`card-delete`、
+  `import-delete-pack`、`import`、`import-file`、`loan-finish`
+- **账号级/敏感操作**：`book-invite-code`、`book-info-by-code`
+
+规则：
+
+- 非交互环境下不加 `--yes` 会直接失败并输出 `[CONFIRM_REQUIRED]`。
+- `--yes` 是"自动化授权"，**不是人工确认**；只有用户明确授权本次自动化操作时才加，
+  否则先把要执行的内容列给用户确认。
 - 删除类操作不可恢复。执行前先用 `--json` 查询并回显目标（ID、金额、备注、日期），确认无误再删。
-- `import-file` 会把文件先上传到第三方存储再提交导入；`saving-delete --delete-bills` 会连带删除关联账单。
+- `import-file` 会先把文件上传到第三方存储再提交导入；`saving-delete --delete-bills`
+  会连带删除关联账单。
+- **敏感值**（密码、验证码、银行卡号、邀请码）只允许 stdin/TTY 隐藏输入
+  （如 `--cardno-stdin`/`--code-stdin`），不写进命令行参数、脚本、日志或聊天记录；
+  除非用户明确要求且环境安全，不要使用 `--show-sensitive`。
 
 ## 4. 标准写入流程
 
 1. **查语境**：`qianji books`、`qianji categories`（写账前确认分类与账本），必要时 `qianji bills --json` 找目标 ID。
 2. **执行**：写命令尽量加 `--json`。
-3. **核验**：多数写命令写入后自动回拉核验，输出里有 `verified` 字段；退出码 0 表示核验通过。
-4. **如实报告**：`verified` 不为 true 时，报"未确认/待核对"，绝不谎称成功。失败时把错误码与信息原样带回。
+3. **核验**：以输出中的结构化字段为准（`verified`/`status`/`confirmed` 等），**退出码只是辅助**。
+   退出码 0 只表示命令流程完成——部分命令（如 `import-file`、`saving-*`、`installment-*`、
+   `import-delete-pack`）在未能回拉核验时仍可能返回 0。
+4. **如实报告**：`verified` 不为 true 时，报"已提交但未确认/待核对"，绝不谎称成功。
+5. **结果不明时**：遇到 `WRITE_UNCONFIRMED`、超时、连接中断或上游结果不明，不要直接重试写操作；
+   先用 `bills --json` 等只读命令确认是否已经落账，再决定下一步。
 
 ## 5. 输出与解析
 
-- 需要程序解析时一律加 `--json`；错误 JSON 输出到 stderr（`{"error": {"code", "message"}}`）。
-- 金额、ID 全程按字符串/Decimal 处理；不要做浮点运算或四舍五入。
-- 长列表用 `--limit` 控制条数（`bills --limit 0` 为全部，默认 50）。
+- 需要程序解析时加 `--json`；业务错误（`QianjiError`）在 `--json` 下通常以 JSON 输出到 stderr，
+  参数解析错误等仍可能是普通文本。
+- 金额输入、校验与核验优先使用字符串/Decimal；部分历史接口载荷仍使用 JSON 数字（float），
+  不要据此自行做浮点金额运算或四舍五入。
+- `bills --limit` 控制条数（`--limit 0` 为全部，默认 50）；`search` 返回全量匹配结果，
+  不要假设 `--limit` 能截断它。
 
 ## 6. 批量导入
 
-- 用 CSV 文件 + `qianji import --file <path>`，不要让模型拼超长命令行或逐条循环写入。
-- 列名：`date,type,money,category,remark,currency,base_money,book`；行内 `book` 优先于 `--book`。
-- 导入前先小样本（1~2 行）试跑，确认分类名匹配与金额格式，再跑全量。
+- **`import`**：本地解析 CSV 后直接写账单，默认使用这一条。
+- **`import-file`**：先把文件上传到七牛/钱迹第三方存储，再提交导入包；
+  只有用户明确要求平台导入并确认上传时才使用。
+- CSV 必需列：`date,type,money,category`；可选列：`remark,currency,base_money,book`；
+  行内 `book` 优先于 `--book`。
+- **没有 dry-run**：任何"小样本试跑"都会真实创建账单。不要在生产账本上试跑；
+  需要验证时使用用户明确授权的测试账号/测试账本。
+- `import` 会在写入前做整表校验，校验不通过则整体放弃（不会进入写入阶段）。
 
 ## 7. 常见语义坑
 
-- **`budget-set` 是全量替换语义**：会替换该范围内现有预算集合。先 `qianji budget --month/--year --json` 查看现状，
-  再决定传哪些参数；删除单条预算用 `budget-delete`。
-- **`--tags ""`（空串）才是清空标签**；不给 `--tags` 表示保留原标签。
+- **`budget-set`**：底层 `/budget/submitv2` 是全量替换接口，但 `qianji budget-set` 会自动先拉取
+  当前预算集合、合并本次修改后整集提交——只改目标总预算/分类预算，其他预算不会被清空。
+  删除单条预算用 `budget-delete`；可先 `qianji budget --month <YYYY-MM> --json` 查看现状。
+- **`--tags`**：完全不传表示保留原标签；传不含标签 ID 的值（通常写成 `--tags ""`）表示清空。
 - **分类/账本参数接受"名称或 ID"**：名称有歧义时先查 `categories`/`books` 用 ID。
 - **`--flag` 是位掩码**：1 = 不计收支，2 = 不计预算，可叠加（如 3）。
-- **外币**：给 `--currency` 时 `--money` 是原币金额，会自动按汇率折算；`--base-money` 覆盖折算结果（如银行卡实际结算额）。
+- **外币**：仅非本位币会自动按汇率折算；给 `--currency` 时 `--money` 是原币金额，
+  `--base-money` 可覆盖折算后的本位币金额。本位币账单不能传 `--base-money`；
+  该说明适用于 `add`/`import`，`edit` 不支持 `--base-money`。
 - **`edit` 未提供的字段保持原值**；`--income`/`--expense` 切换类型时必须同时给 `--category`。
-- **金额**：最多两位小数、正数；方向由 `--income`/`--reimbursable` 决定。
+- **金额**：账单 `add`/`edit` 最多两位小数且必须大于 0；资产金额允许 0，
+  信用卡类资产允许负数——不要把账单规则套到所有命令。
 
-## 8. 命令速查（细节看 --help）
+## 8. 命令索引
 
-- 登录/账本：`login` `logout` `status` `books`
-- 查询：`bills` `categories` `budget` `assets` `debts` `search` `duplicates` `stats` `export` `currencies`
-- 记账：`add` `import` `edit` `delete` `transfer` `refund` `reimburse` `cancel-reimburse` `upgrade-reimbursement`
-- 预算：`budget-set` `budget-delete`
-- 借贷：`loan-add` `loan-finish`
-- 资产：`asset-add` `asset-edit` `asset-delete` `asset-hide` `asset-show` `asset-reorder`
-- 分类：`category-add` `category-edit` `category-delete` `category-move` `category-add-multiple`
-- 标签：`tag-add` `tag-edit` `tag-delete` `tag-archive` `tag-group-add` `tag-group-edit` `tag-group-delete`
-- 批量：`batch-modify` `batch-delete`（先用 `bills --json` 锁定 ID 清单）
-- 高级命令：`qianji advanced --help`
+- 命令全集以 `qianji --help` 为准；高级/维护命令以 `qianji advanced --help` 为准。
+- 常用入口：`status` `books` `bills` `categories` `budget` `add` `import` `edit` `delete` `stats`。
+- skill 自身管理：`qianji skill path`（打印随包路径）、`qianji skill print`（输出内容）、
+  `qianji skill install`（默认装到 `~/.codex/skills/qianji`，可用 `--target` 指定根目录、
+  `--force` 覆盖；已存在且未加 `--force` 时返回 1 并输出 `[SKILL_EXISTS]`）。
 
 ## 9. 禁止事项
 
-- 不代用户输入密码，不把密码/验证码写进命令、脚本或日志。
+- 不代用户输入密码/验证码；不把敏感值写进命令、脚本或日志。
 - 不用 `--yes` 替代用户确认。
-- 不把"写入成功"当成"已核验"；以 `verified` 与退出码为准。
+- 不以退出码 0 当作"写入已核验"；以 `verified` 等结构化字段为准。
+- 不在生产账本上"试跑"导入。
+- 不为查账直接启动 `qianji-mcp` 服务器。
 - 不在一次调用里混合多个不相关写操作；拆开执行、逐条核验，便于定位失败。
