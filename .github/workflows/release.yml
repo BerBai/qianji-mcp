@@ -8,8 +8,9 @@ name: Manual release
 # 重要：本 workflow 只允许手动触发；不得在 push dev 时自动发版。
 #
 # 正常发布（branch protection 下）：
-# 1. 通过 PR 将 pyproject.toml、qianji_mcp/__init__.py、CHANGELOG.md 的版本更新
-#    合并到 dev；三处版本必须一致。
+# 1. 通过 PR 将 pyproject.toml、qianji_mcp/__init__.py、CHANGELOG.md、
+#    qianji_mcp/skills/qianji/SKILL.md（metadata.version）的版本更新合并到 dev；
+#    四处版本必须一致。
 # 2. 在 dev 上手动运行，tag 留空。
 # 3. build job 校验版本、运行测试、构建并校验 wheel/sdist/SHA256SUMS。
 # 4. release environment 独立审批后，在同一个已合并 commit 上创建 annotated tag，
@@ -17,8 +18,8 @@ name: Manual release
 # 5. 创建 draft release，上传并校验资产；全部通过后才发布 draft。
 #
 # 恢复发布：
-# - 只接受指向 origin/dev 祖先的 annotated tag；tag、pyproject.toml、__init__.py
-#   三处版本必须一致。
+# - 只接受指向 origin/dev 祖先的 annotated tag；tag、pyproject.toml、__init__.py、
+#   SKILL.md（metadata.version）四处版本必须一致。
 # - 只能补建/修复 draft release。已 published 的 release 资产不可删除或替换；
 #   请发布新版本，或走独立的 break-glass 流程并留下审计记录。
 
@@ -141,6 +142,19 @@ jobs:
               )
           init_version = init_matches[0]
 
+          skill_text = Path("qianji_mcp/skills/qianji/SKILL.md").read_text(encoding="utf-8")
+          skill_parts = skill_text.split("---", 2)
+          if len(skill_parts) < 3:
+              raise SystemExit("qianji_mcp/skills/qianji/SKILL.md 缺少 YAML front matter")
+          skill_matches = re.findall(
+              r'(?m)^\s+version:\s*"([^"]+)"\s*$', skill_parts[1])
+          if len(skill_matches) != 1:
+              raise SystemExit(
+                  "qianji_mcp/skills/qianji/SKILL.md front matter 必须恰好包含一个 version，"
+                  f"实际 {skill_matches!r}"
+              )
+          skill_version = skill_matches[0]
+
           recovery_tag = os.environ.get("RECOVERY_TAG", "").strip()
           recovery = bool(recovery_tag)
           if recovery:
@@ -160,6 +174,11 @@ jobs:
               raise SystemExit(
                   "版本不一致：pyproject.toml="
                   f"{project_version!r}，qianji_mcp/__init__.py={init_version!r}"
+              )
+          if skill_version != project_version:
+              raise SystemExit(
+                  "版本不一致：pyproject.toml="
+                  f"{project_version!r}，qianji_mcp/skills/qianji/SKILL.md={skill_version!r}"
               )
           if version != project_version:
               raise SystemExit(

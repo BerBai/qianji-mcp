@@ -108,6 +108,17 @@ uv tool install "git+https://github.com/BerBai/qianji-mcp.git@v1.0.0"
 
 装好后得到两个命令：`qianji`（CLI）和 `qianji-mcp`（只读 MCP 服务器）。也可以克隆仓库后在仓库目录 `pip install .`。
 
+随包提供 agent skill（供 Codex 等使用），一条命令即可安装：
+
+```bash
+qianji skill install            # 默认安装到 ~/.codex/skills/qianji
+qianji skill install --force    # CLI 升级后同步覆盖
+qianji skill path               # 查看随包 SKILL.md 位置
+qianji skill print              # 直接输出内容
+```
+
+skill 与 CLI 在同一个 wheel/sdist 中发布，`metadata.version` 与包版本由 CI 和发布门禁强制一致。
+
 开发版（跟进最新修复）：把上面的 `@v1.0.0` 替换为 `@dev`。
 
 > `v0.11.1` 及更早的 tag/release 属于历史版本，未纳入本分支的 clean-room 来源基线，也不受本分支 MIT 授权覆盖；请勿继续使用。当前仍以 manual-only release 和独立审批作为发布门禁。
@@ -277,8 +288,8 @@ python3 -m unittest discover -s tests -v
 
 ### 发布与供应链状态
 
-- 正常发布不再在 workflow 中直接提交或 push `dev`。版本变更应通过一个 release PR 同时更新 `pyproject.toml`、`qianji_mcp/__init__.py` 和 `CHANGELOG.md`；合并后在 `dev` 手动触发，审批通过才在同一个已合并 commit 上创建 annotated tag。`main` 保留为旧历史基线。
-- 恢复发布只接受指向 `origin/dev` 祖先的 annotated tag，并要求 tag、`pyproject.toml`、`__init__.py` 三处版本一致。只有 draft release 允许补建/修复；已 published 的资产不可删除或替换，必须发新版本或走独立 break-glass 流程。
+- 正常发布不再在 workflow 中直接提交或 push `dev`。版本变更应通过一个 release PR 同时更新 `pyproject.toml`、`qianji_mcp/__init__.py`、`CHANGELOG.md` 和 `qianji_mcp/skills/qianji/SKILL.md`（`metadata.version`）；合并后在 `dev` 手动触发，审批通过才在同一个已合并 commit 上创建 annotated tag。`main` 保留为旧历史基线。
+- 恢复发布只接受指向 `origin/dev` 祖先的 annotated tag，并要求 tag、`pyproject.toml`、`__init__.py`、`skills/qianji/SKILL.md` 四处版本一致。只有 draft release 允许补建/修复；已 published 的资产不可删除或替换，必须发新版本或走独立 break-glass 流程。
 - release build 会在发布前重跑 actionlint 和 pinned gitleaks；发布包生成覆盖完整 bundle 的 `BUNDLE.sha256`（wheel/sdist/`dist/SHA256SUMS`/`__init__.py`/`CHANGELOG.md`/`commit_sha`），只读验证 job 和写发布 job 都先校验完整 bundle，再校验 dist SHA256SUMS、wheel/sdist 元数据及与已检出 commit 的一致性，避免只相信 artifact 中的元数据。
 - CodeQL 现在覆盖 `main` 与 `dev` 的 pull request/push，并保留每周 schedule 和手动触发；`main` 与 `dev` 均启用 branch protection，`actionlint`、Secret scan、全部 Python 矩阵和 `Analyze Python` 是强制 required checks。
 - Dependabot security updates 已启用；Actions 已固定到 SHA，仓库级 `sha_pinning_required` 已强制，允许的 Actions 已收紧到 `actions/*` 和 `github/codeql-action/*`（2026-12-06 实际状态）。

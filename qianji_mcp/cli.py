@@ -26,6 +26,7 @@ import stat
 import sys
 import tempfile
 import unicodedata
+from pathlib import Path
 
 from .client import (
     CATEGORY_SYNC_NOTE,
@@ -548,6 +549,37 @@ def emit(args, payload, human_text):
         emit_json(args, payload)
     else:
         emit_text(args, human_text)
+
+
+def _skill_source_path():
+    """随包 skill 的唯一源文件位置。"""
+    return Path(__file__).resolve().parent / "skills" / "qianji" / "SKILL.md"
+
+
+def cmd_skill(_client, args):
+    """定位、打印或安装随包 qianji skill（不访问上游）。"""
+    source = _skill_source_path()
+    if not source.is_file():
+        _safe_print(f"[SKILL_MISSING] 随包 skill 文件缺失：{source}", file=sys.stderr)
+        return 1
+    action = getattr(args, "skill_action", None)
+    if action == "path":
+        print(source)
+        return 0
+    if action == "print":
+        sys.stdout.write(source.read_text(encoding="utf-8"))
+        return 0
+    root = (Path(args.target).expanduser()
+            if args.target else Path.home() / ".codex" / "skills")
+    dest = root / "qianji"
+    if dest.exists() and not args.force:
+        _safe_print(f"[SKILL_EXISTS] {dest} 已存在；使用 --force 覆盖", file=sys.stderr)
+        return 1
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "SKILL.md").write_text(
+        source.read_text(encoding="utf-8"), encoding="utf-8")
+    print(dest / "SKILL.md")
+    return 0
 
 
 def cmd_status(client, args):
@@ -2139,6 +2171,17 @@ def build_parser():
     common(sp, book=False)
     sp.add_argument("--hidden", action="store_true", help="含隐藏账本")
     sp.set_defaults(fn=cmd_books)
+
+    sp = sub.add_parser("skill", help="随包 qianji skill：path / print / install")
+    ssub = sp.add_subparsers(dest="skill_action", required=True)
+    sp = ssub.add_parser("path", help="打印随包 SKILL.md 路径")
+    sp.set_defaults(fn=cmd_skill, no_client=True)
+    sp = ssub.add_parser("print", help="输出随包 SKILL.md 内容")
+    sp.set_defaults(fn=cmd_skill, no_client=True)
+    sp = ssub.add_parser("install", help="安装 skill（默认 ~/.codex/skills/qianji）")
+    sp.add_argument("--target", help="skills 根目录（缺省 ~/.codex/skills）")
+    sp.add_argument("--force", action="store_true", help="覆盖已存在的同名 skill")
+    sp.set_defaults(fn=cmd_skill, no_client=True)
 
     sp = sub.add_parser("bills", help="按范围查账单")
     common(sp, month=True)
