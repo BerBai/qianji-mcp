@@ -8,6 +8,10 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 ## [Unreleased]
 
+暂无。
+
+## [1.1.1] - 2026-12-08
+
 ### Changed
 
 - `qianji skill install` 默认改为软链安装（`--method auto`：macOS/Linux 软链，Windows 或软链失败时复制）；新增 `--method link|copy`、`qianji skill status`、`qianji skill uninstall`。
