@@ -111,11 +111,16 @@ uv tool install "git+https://github.com/BerBai/qianji-mcp.git@v1.1.0"
 随包提供 agent skill（供 Codex 等使用），一条命令即可安装：
 
 ```bash
-qianji skill install            # 默认安装到 $CODEX_HOME/skills/qianji（未设置时 ~/.codex/skills/qianji）
-qianji skill install --force    # CLI 升级后同步覆盖
-qianji skill path               # 查看随包 SKILL.md 位置
-qianji skill print              # 直接输出内容
+qianji skill install                 # 默认软链到 $CODEX_HOME/skills/qianji（未设置时 ~/.codex/skills/qianji）
+qianji skill install --method copy   # 快照模式（复制，不随 CLI 升级变化）
+qianji skill status                  # 查看安装方式、版本与是否悬空
+qianji skill uninstall               # 卸载前清理（先于 pipx/uv uninstall）
+qianji skill path                    # 查看随包 SKILL.md 位置
+qianji skill print                   # 直接输出内容
 ```
+
+默认 `auto`：macOS/Linux 创建目录软链（随 CLI 升级自动更新），Windows 或软链失败时回退复制并明确提示。
+卸载 CLI 前请先执行 `qianji skill uninstall`，避免留下悬空软链；换 Python 版本后可用 `qianji skill status` 检查。
 
 skill 与 CLI 在同一个 wheel/sdist 中发布，`metadata.version` 与包版本由 CI 和发布门禁强制一致。
 
