@@ -37,6 +37,25 @@ class StubClient:
         return [{"bookid": "-1", "name": "主账本"},
                 {"bookid": "42", "name": "副账本"}]
 
+    def search_bills(self, keyword, bookid="-1", date_from=None, date_to=None,
+                     limit=None, offset=0):
+        rows = [
+            {"id": "1", "date": "2026-11-01", "money": "100.00",
+             "category_name": "餐饮", "remark": "午餐"},
+            {"id": "2", "date": "2026-11-02", "money": "50.00",
+             "category_name": "餐饮", "remark": "晚餐"},
+            {"id": "3", "date": "2026-11-03", "money": "20.00",
+             "category_name": "餐饮", "remark": "早餐"},
+        ]
+        rows = [row for row in rows
+                if keyword in row["remark"] or keyword in row["category_name"]
+                or keyword in row["id"]]
+        total = len(rows)
+        shown = rows[offset:offset + limit] if limit is not None else rows[offset:]
+        return {"keyword": keyword, "count": total, "total": total,
+                "returned": len(shown), "offset": offset, "limit": limit,
+                "truncated": len(shown) < total, "list": shown}
+
     def sync_pull_all(self, bookid="-1"):
         bills = [
             {"id": "1", "bookid": "-1", "cateid": "10", "type": 0,
@@ -93,6 +112,9 @@ class StubClient:
 
     def create_saving_plan(self, name, **kwargs):
         return {"id": "sp9", "name": name, "verified": True}
+
+    def delete_saving_plan(self, plan_id, delete_bills=False):
+        return {"plan_id": str(plan_id), "deleted": True, "verified": True}
 
     def create_installment(self, **kwargs):
         return {"id": "in9", "verified": True, "bill_ids": ["b9"],
@@ -188,11 +210,17 @@ class StubClient:
                 "format": "legacy7", "pt": 77, "platform": "模板导入"}
 
 
-def run_cli(argv):
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        code = cli.main(argv, client_factory=lambda: StubClient())
-    return code, out.getvalue(), err.getvalue()
+def run_cli(argv, tty=None):
+    def invoke():
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(argv, client_factory=lambda: StubClient())
+        return code, out.getvalue(), err.getvalue()
+
+    if tty is None:
+        return invoke()
+    with mock.patch.object(cli.sys.stdin, "isatty", return_value=tty):
+        return invoke()
 
 
 def run_cli_stdin(argv, value):
@@ -250,12 +278,22 @@ class CliTest(unittest.TestCase):
             self.assertNotIn(control, out)
         self.assertIn("uid=u1mid", out)
 
+    def test_login_requires_tty_without_reading_input(self):
+        with mock.patch.object(cli, "load_session", return_value=None), \
+                mock.patch.object(cli.sys.stdin, "isatty", return_value=False), \
+                mock.patch("builtins.input") as input_mock:
+            code, out, err = run_cli(["login"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("LOGIN_REQUIRES_TTY", err)
+        input_mock.assert_not_called()
+
     def test_login_input_eof_and_interrupt_are_controlled(self):
         for failure in (EOFError(), KeyboardInterrupt()):
             with self.subTest(failure=type(failure).__name__):
                 with mock.patch.object(cli, "load_session", return_value=None), \
                         mock.patch("builtins.input", side_effect=failure):
-                    code, out, err = run_cli(["login"])
+                    code, out, err = run_cli(["login"], tty=True)
                 self.assertEqual(code, 1)
                 self.assertEqual(out, "")
                 self.assertIn("登录已取消", err)
@@ -263,7 +301,7 @@ class CliTest(unittest.TestCase):
     def test_login_empty_email_and_password_go_to_stderr(self):
         with mock.patch.object(cli, "load_session", return_value=None), \
                 mock.patch("builtins.input", return_value="   "):
-            code, out, err = run_cli(["login"])
+            code, out, err = run_cli(["login"], tty=True)
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("邮箱为空", err)
@@ -271,7 +309,7 @@ class CliTest(unittest.TestCase):
         with mock.patch.object(cli, "load_session", return_value=None), \
                 mock.patch("builtins.input", return_value="a@example.com"), \
                 mock.patch.object(cli.getpass, "getpass", return_value=""):
-            code, out, err = run_cli(["login"])
+            code, out, err = run_cli(["login"], tty=True)
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("密码为空", err)
@@ -291,7 +329,7 @@ class CliTest(unittest.TestCase):
                 mock.patch.object(cli, "QianjiClient", LoginFailure), \
                 mock.patch("builtins.input", return_value="a@example.com"), \
                 mock.patch.object(cli.getpass, "getpass", return_value="pw"):
-            code, out, err = run_cli(["login"])
+            code, out, err = run_cli(["login"], tty=True)
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("登录失败", err)
@@ -309,7 +347,7 @@ class CliTest(unittest.TestCase):
                 mock.patch.object(cli, "save_session"), \
                 mock.patch("builtins.input", return_value="a@example.com"), \
                 mock.patch.object(cli.getpass, "getpass", return_value="pw"):
-            code, out, err = run_cli(["login"])
+            code, out, err = run_cli(["login"], tty=True)
         self.assertEqual(code, 1)
         self.assertIn("登录成功", out)
         self.assertIn("自检失败", err)
@@ -665,6 +703,69 @@ class CliTest(unittest.TestCase):
         self.assertEqual(payload["id"], "rt9")
         self.assertTrue(payload["verified"])
 
+    def test_search_limit_truncates_json_and_preserves_total(self):
+        code, out, err = run_cli([
+            "search", "--keyword", "餐", "--limit", "2", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["limit"], 2)
+        self.assertEqual(payload["returned"], 2)
+        self.assertIs(payload["truncated"], True)
+        self.assertEqual([b["id"] for b in payload["list"]], ["1", "2"])
+
+    def test_search_limit_above_total_returns_all(self):
+        code, out, err = run_cli([
+            "search", "--keyword", "餐", "--limit", "5", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["limit"], 5)
+        self.assertEqual(payload["returned"], 3)
+        self.assertIs(payload["truncated"], False)
+        self.assertEqual(len(payload["list"]), 3)
+
+    def test_search_limit_zero_returns_all(self):
+        code, out, err = run_cli([
+            "search", "--keyword", "餐", "--limit", "0", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["total"], 3)
+        self.assertIsNone(payload["limit"])
+        self.assertEqual(payload["returned"], 3)
+        self.assertIs(payload["truncated"], False)
+        self.assertEqual(len(payload["list"]), 3)
+
+    def test_search_no_matches_returns_empty_metadata(self):
+        code, out, err = run_cli([
+            "search", "--keyword", "不存在", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["count"], 0)
+        self.assertEqual(payload["total"], 0)
+        self.assertEqual(payload["returned"], 0)
+        self.assertIs(payload["truncated"], False)
+        self.assertEqual(payload["list"], [])
+
+    def test_search_limit_human_output_reports_display_count(self):
+        code, out, err = run_cli([
+            "search", "--keyword", "餐", "--limit", "2"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("命中 3 笔（显示前 2 笔）：", out)
+        self.assertEqual(out.count("ID "), 2)
+
+    def test_search_limit_rejects_invalid_values(self):
+        for value in ("-1", "not-a-number"):
+            with self.subTest(value=value):
+                code, out, err = run_cli_parse_error([
+                    "search", "--keyword", "餐", "--limit", value])
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("必须是非负整数", err)
+
     def test_saving_create(self):
         code, out, _ = run_cli(["saving-create", "--name", "旅行基金",
                                 "--total", "3000", "--json"])
@@ -702,6 +803,41 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("核验通过", out)
         self.assertIn("未能核验", out)
+
+    def test_saving_delete_verified_message(self):
+        code, out, _ = run_cli(["--yes", "saving-delete", "--id", "sp1"])
+        self.assertEqual(code, 0)
+        self.assertIn("已删除存钱计划并核验通过：sp1", out)
+
+    def test_saving_delete_unverified_message(self):
+        result = {"plan_id": "sp1", "deleted": True, "verified": False,
+                  "status": "delete_accepted_unverified",
+                  "error": "回拉仍能查到计划"}
+        with mock.patch.object(StubClient, "delete_saving_plan",
+                               return_value=result):
+            code, out, _ = run_cli(["--yes", "saving-delete", "--id", "sp1"])
+        self.assertEqual(code, 0)
+        self.assertIn("删除已提交但未确认：计划 sp1", out)
+        self.assertIn("状态 delete_accepted_unverified", out)
+        self.assertIn("请先核查，勿直接重试", out)
+        self.assertIn("回拉仍能查到计划", out)
+        self.assertNotIn("核验通过", out)
+
+    def test_saving_delete_missing_or_none_verified_is_unverified(self):
+        for marker in ("missing", None):
+            with self.subTest(verified=marker):
+                result = {"plan_id": "sp1", "deleted": True,
+                          "status": "delete_accepted_unverified"}
+                if marker != "missing":
+                    result["verified"] = marker
+                with mock.patch.object(StubClient, "delete_saving_plan",
+                                       return_value=result):
+                    code, out, _ = run_cli([
+                        "--yes", "saving-delete", "--id", "sp1"])
+                self.assertEqual(code, 0)
+                self.assertIn("删除已提交但未确认：计划 sp1", out)
+                self.assertIn("状态 delete_accepted_unverified", out)
+                self.assertNotIn("核验通过", out)
 
     def test_saving_delete_confirmation_shows_delete_bills_scope(self):
         with mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
