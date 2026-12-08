@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -53,6 +54,23 @@ class SkillCommandTest(unittest.TestCase):
 
             code, _, _ = _run(["skill", "install", "--target", tmp, "--force"])
             self.assertEqual(code, 0)
+
+    def test_skill_install_respects_codex_home(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"CODEX_HOME": tmp}):
+            code, out, _ = _run(["skill", "install"])
+            self.assertEqual(code, 0)
+            dest = Path(tmp) / "skills" / "qianji" / "SKILL.md"
+            self.assertTrue(dest.is_file())
+
+    def test_skill_install_target_overrides_codex_home(self):
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as target, \
+                mock.patch.dict(os.environ, {"CODEX_HOME": home}):
+            code, _, _ = _run(["skill", "install", "--target", target])
+            self.assertEqual(code, 0)
+            self.assertTrue((Path(target) / "qianji" / "SKILL.md").is_file())
+            self.assertFalse((Path(home) / "skills").exists())
 
     def test_skill_ships_with_package(self):
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

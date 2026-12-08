@@ -109,8 +109,8 @@ metadata:
 - 命令全集以 `qianji --help` 为准；高级/维护命令以 `qianji advanced --help` 为准。
 - 常用入口：`status` `books` `bills` `categories` `budget` `add` `import` `edit` `delete` `stats`。
 - skill 自身管理：`qianji skill path`（打印随包路径）、`qianji skill print`（输出内容）、
-  `qianji skill install`（默认装到 `~/.codex/skills/qianji`，可用 `--target` 指定根目录、
-  `--force` 覆盖；已存在且未加 `--force` 时返回 1 并输出 `[SKILL_EXISTS]`）。
+  `qianji skill install`（默认装到 `$CODEX_HOME/skills/qianji`，未设置时用 `~/.codex/skills/qianji`；
+  可用 `--target` 指定根目录、`--force` 覆盖；已存在且未加 `--force` 时返回 1 并输出 `[SKILL_EXISTS]`）。
 
 ## 9. 禁止事项
 

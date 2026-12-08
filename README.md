@@ -111,7 +111,7 @@ uv tool install "git+https://github.com/BerBai/qianji-mcp.git@v1.1.0"
 随包提供 agent skill（供 Codex 等使用），一条命令即可安装：
 
 ```bash
-qianji skill install            # 默认安装到 ~/.codex/skills/qianji
+qianji skill install            # 默认安装到 $CODEX_HOME/skills/qianji（未设置时 ~/.codex/skills/qianji）
 qianji skill install --force    # CLI 升级后同步覆盖
 qianji skill path               # 查看随包 SKILL.md 位置
 qianji skill print              # 直接输出内容
