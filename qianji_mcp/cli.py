@@ -22,8 +22,10 @@ import getpass
 import json
 import os
 import re
+import shutil
 import stat
 import sys
+import time
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -561,14 +563,204 @@ def emit(args, payload, human_text):
         emit_text(args, human_text)
 
 
+def _skill_source_dir():
+    """随包 skill 的唯一源目录。"""
+    return Path(__file__).resolve().parent / "skills" / "qianji"
+
+
 def _skill_source_path():
     """随包 skill 的唯一源文件位置。"""
-    return Path(__file__).resolve().parent / "skills" / "qianji" / "SKILL.md"
+    return _skill_source_dir() / "SKILL.md"
+
+
+def _skill_root(target):
+    if target:
+        return Path(target).expanduser()
+    codex_home = os.environ.get("CODEX_HOME") or "~/.codex"
+    return Path(codex_home).expanduser() / "skills"
+
+
+def _skill_meta_path(root):
+    return root / ".qianji-skill.json"
+
+
+def _read_skill_meta(root):
+    try:
+        data = json.loads(_skill_meta_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_skill_meta(root, entry):
+    root.mkdir(parents=True, exist_ok=True)
+    meta_path = _skill_meta_path(root)
+    data = _read_skill_meta(root)
+    if entry is None:
+        data.pop("qianji", None)
+    else:
+        data["qianji"] = entry
+    if not data:
+        try:
+            meta_path.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, meta_path)
+
+
+def _sha256_file(path):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _same_path(left, right):
+    return (os.path.normcase(os.path.realpath(str(left)))
+            == os.path.normcase(os.path.realpath(str(right))))
+
+
+def _skill_link_target(dest):
+    raw = os.readlink(dest)
+    target = Path(raw)
+    if not target.is_absolute():
+        target = dest.parent / target
+    return Path(os.path.normpath(str(target)))
+
+
+def _classify_skill_install(dest, meta_entry):
+    """missing / managed_link(_dangling) / foreign_link / managed_copy / foreign_dir / foreign_file"""
+    if not os.path.lexists(dest):
+        return "missing"
+    if dest.is_symlink():
+        target = _skill_link_target(dest)
+        expected = meta_entry.get("source") if meta_entry else None
+        managed = _same_path(target, _skill_source_dir()) or (
+            expected and _same_path(target, expected))
+        if managed:
+            return "managed_link" if dest.exists() else "managed_link_dangling"
+        return "foreign_link"
+    if dest.is_dir():
+        if meta_entry and meta_entry.get("method") == "copy":
+            return "managed_copy"
+        return "foreign_dir"
+    return "foreign_file"
+
+
+def _skill_temp_path(root, kind):
+    return root / f".qianji-{kind}-{os.getpid()}"
+
+
+def _install_skill_link(root, source_dir):
+    tmp = _skill_temp_path(root, "link")
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(str(source_dir), str(tmp), target_is_directory=True)
+    return tmp
+
+
+def _install_skill_copy(root, source_dir):
+    tmp = _skill_temp_path(root, "copy")
+    if os.path.lexists(tmp):
+        shutil.rmtree(tmp)
+    shutil.copytree(source_dir, tmp)
+    return tmp
+
+
+def _replace_skill_target(dest, tmp):
+    """把临时安装项放到目标位置；真实目录先备份，失败回滚。"""
+    if not os.path.lexists(dest):
+        os.replace(tmp, dest)
+        return None
+    if dest.is_symlink() or not dest.is_dir():
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            os.unlink(dest)
+            os.replace(tmp, dest)
+        return None
+    backup = dest.with_name(f"qianji.backup-{time.strftime('%Y%m%d-%H%M%S')}")
+    suffix = 1
+    while os.path.lexists(backup):
+        backup = dest.with_name(
+            f"qianji.backup-{time.strftime('%Y%m%d-%H%M%S')}-{suffix}")
+        suffix += 1
+    os.replace(dest, backup)
+    try:
+        os.replace(tmp, dest)
+    except OSError:
+        os.replace(backup, dest)
+        raise
+    return backup
+
+
+def _skill_status(dest, meta_entry, args):
+    kind = _classify_skill_install(dest, meta_entry)
+    source_file = _skill_source_path()
+    package_version = _package_version()
+    payload = {
+        "destination": str(dest),
+        "state": kind,
+        "method": meta_entry.get("method"),
+        "source": meta_entry.get("source") or str(_skill_source_dir()),
+        "installed_version": meta_entry.get("version"),
+        "package_version": package_version,
+        "sha256_match": None,
+    }
+    if kind in ("managed_link", "managed_copy"):
+        try:
+            payload["sha256_match"] = (
+                _sha256_file(dest / "SKILL.md") == _sha256_file(source_file))
+        except OSError:
+            payload["sha256_match"] = False
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"state: {kind}")
+        print(f"method: {payload['method'] or '-'}")
+        print(f"destination: {dest}")
+        print(f"source: {payload['source']}")
+        print(f"installed_version: {payload['installed_version'] or '-'}")
+        print(f"package_version: {package_version}")
+        if payload["sha256_match"] is not None:
+            print(f"sha256_match: {str(payload['sha256_match']).lower()}")
+    return 0 if kind in ("managed_link", "managed_copy") else 1
+
+
+def _skill_uninstall(root, dest, meta_entry):
+    kind = _classify_skill_install(dest, meta_entry)
+    if kind == "missing":
+        print("qianji skill 未安装")
+        return 0
+    if kind in ("managed_link", "managed_link_dangling"):
+        os.unlink(dest)
+    elif kind == "managed_copy":
+        shutil.rmtree(dest)
+    else:
+        _safe_print(
+            f"[SKILL_UNMANAGED] {dest} 不是 qianji 管理的安装（{kind}），"
+            "未删除；请手动处理", file=sys.stderr)
+        return 1
+    _write_skill_meta(root, None)
+    print(f"已移除 {dest}")
+    return 0
+
+
+def _package_version():
+    from . import __version__
+    return __version__
 
 
 def cmd_skill(_client, args):
-    """定位、打印或安装随包 qianji skill（不访问上游）。"""
-    source = _skill_source_path()
+    """定位、打印、安装、检查或卸载随包 qianji skill（不访问上游）。"""
+    source_dir = _skill_source_dir()
+    source = source_dir / "SKILL.md"
     if not source.is_file():
         _safe_print(f"[SKILL_MISSING] 随包 skill 文件缺失：{source}", file=sys.stderr)
         return 1
@@ -579,18 +771,69 @@ def cmd_skill(_client, args):
     if action == "print":
         sys.stdout.write(source.read_text(encoding="utf-8"))
         return 0
-    if args.target:
-        root = Path(args.target).expanduser()
-    else:
-        codex_home = os.environ.get("CODEX_HOME") or "~/.codex"
-        root = Path(codex_home).expanduser() / "skills"
+
+    root = _skill_root(getattr(args, "target", None))
     dest = root / "qianji"
-    if dest.exists() and not args.force:
-        _safe_print(f"[SKILL_EXISTS] {dest} 已存在；使用 --force 覆盖", file=sys.stderr)
+    meta_entry = _read_skill_meta(root).get("qianji") or {}
+    if action == "status":
+        return _skill_status(dest, meta_entry, args)
+    if action == "uninstall":
+        return _skill_uninstall(root, dest, meta_entry)
+
+    kind = _classify_skill_install(dest, meta_entry)
+    if kind != "missing" and not args.force:
+        _safe_print(
+            f"[SKILL_EXISTS] {dest} 已存在（{kind}）；使用 --force 覆盖",
+            file=sys.stderr)
         return 1
-    dest.mkdir(parents=True, exist_ok=True)
-    (dest / "SKILL.md").write_text(
-        source.read_text(encoding="utf-8"), encoding="utf-8")
+    if kind == "foreign_link":
+        _safe_print(
+            f"[SKILL_UNMANAGED] {dest} 是指向其他位置的软链，"
+            "qianji 不会覆盖；请先手动处理", file=sys.stderr)
+        return 1
+
+    root.mkdir(parents=True, exist_ok=True)
+    method = args.method
+    actual = method
+    if method == "auto":
+        actual = "copy" if os.name == "nt" else "link"
+    backup = None
+    try:
+        if actual == "link":
+            try:
+                tmp = _install_skill_link(root, source_dir)
+            except OSError as exc:
+                if method == "auto":
+                    _safe_print(
+                        "[SKILL_LINK_UNAVAILABLE] 软链创建失败"
+                        f"（{exc}），已改用 copy；后续升级需重新安装 skill。",
+                        file=sys.stderr)
+                    actual = "copy"
+                    tmp = _install_skill_copy(root, source_dir)
+                else:
+                    _safe_print(
+                        f"[SKILL_LINK_UNSUPPORTED] 无法创建软链：{exc}；"
+                        "可改用 --method copy", file=sys.stderr)
+                    return 1
+        else:
+            tmp = _install_skill_copy(root, source_dir)
+        backup = _replace_skill_target(dest, tmp)
+    except OSError as exc:
+        _safe_print(f"[SKILL_INSTALL_FAILED] {exc}", file=sys.stderr)
+        return 1
+
+    _write_skill_meta(root, {
+        "method": actual,
+        "source": str(source_dir),
+        "version": _package_version(),
+        "sha256": _sha256_file(source),
+        "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    })
+    print(f"method: {actual}")
+    print(f"destination: {dest}")
+    print(f"source: {source_dir}")
+    if backup is not None:
+        print(f"backup: {backup}")
     print(dest / "SKILL.md")
     return 0
 
@@ -2205,15 +2448,24 @@ def build_parser():
     sp.add_argument("--hidden", action="store_true", help="含隐藏账本")
     sp.set_defaults(fn=cmd_books)
 
-    sp = sub.add_parser("skill", help="随包 qianji skill：path / print / install")
+    sp = sub.add_parser("skill", help="随包 qianji skill：path / print / install / status / uninstall")
     ssub = sp.add_subparsers(dest="skill_action", required=True)
     sp = ssub.add_parser("path", help="打印随包 SKILL.md 路径")
     sp.set_defaults(fn=cmd_skill, no_client=True)
     sp = ssub.add_parser("print", help="输出随包 SKILL.md 内容")
     sp.set_defaults(fn=cmd_skill, no_client=True)
-    sp = ssub.add_parser("install", help="安装 skill（默认 ~/.codex/skills/qianji）")
-    sp.add_argument("--target", help="skills 根目录（缺省 ~/.codex/skills）")
-    sp.add_argument("--force", action="store_true", help="覆盖已存在的同名 skill")
+    sp = ssub.add_parser("install", help="安装 skill（默认软链；Windows/失败时复制）")
+    sp.add_argument("--target", help="skills 根目录（缺省 $CODEX_HOME/skills）")
+    sp.add_argument("--method", choices=["auto", "link", "copy"], default="auto",
+                    help="auto=软链优先并回退复制；link=强制软链；copy=复制快照")
+    sp.add_argument("--force", action="store_true", help="替换已存在的安装（真实目录会先备份）")
+    sp.set_defaults(fn=cmd_skill, no_client=True)
+    sp = ssub.add_parser("status", help="查看安装方式、来源、版本与悬空状态")
+    sp.add_argument("--target", help="skills 根目录（缺省 $CODEX_HOME/skills）")
+    common(sp, book=False)
+    sp.set_defaults(fn=cmd_skill, no_client=True)
+    sp = ssub.add_parser("uninstall", help="卸载 qianji 管理的 skill")
+    sp.add_argument("--target", help="skills 根目录（缺省 $CODEX_HOME/skills）")
     sp.set_defaults(fn=cmd_skill, no_client=True)
 
     sp = sub.add_parser("bills", help="按范围查账单")

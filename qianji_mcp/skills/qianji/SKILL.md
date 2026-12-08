@@ -108,9 +108,15 @@ metadata:
 
 - 命令全集以 `qianji --help` 为准；高级/维护命令以 `qianji advanced --help` 为准。
 - 常用入口：`status` `books` `bills` `categories` `budget` `add` `import` `edit` `delete` `stats`。
-- skill 自身管理：`qianji skill path`（打印随包路径）、`qianji skill print`（输出内容）、
-  `qianji skill install`（默认装到 `$CODEX_HOME/skills/qianji`，未设置时用 `~/.codex/skills/qianji`；
-  可用 `--target` 指定根目录、`--force` 覆盖；已存在且未加 `--force` 时返回 1 并输出 `[SKILL_EXISTS]`）。
+- skill 自身管理：
+  - `skill path` / `skill print`：查看随包路径 / 输出内容。
+  - `skill install [--method auto|link|copy] [--force] [--target DIR]`：
+    默认 `auto`（macOS/Linux 软链到包内目录，随 CLI 升级自动更新；Windows 或软链失败时复制）。
+    `--force` 安全替换，真实目录会先备份；非 qianji 管理的外部软链拒绝覆盖。
+  - `skill status [--json]`：查看安装方式、来源、版本、哈希一致性与是否悬空。
+  - `skill uninstall`：只卸载 qianji 管理的安装。
+  - 生命周期：卸载 CLI 前先 `qianji skill uninstall`；换 Python / 重建环境后用 `skill status` 检查，
+    必要时 `skill install --force` 修复。
 
 ## 9. 禁止事项
 
