@@ -98,12 +98,12 @@
 
 推荐用 [pipx](https://pipx.pypa.io/) 或 [uv](https://docs.astral.sh/uv/) 安装为独立命令。
 
-正式版（可复现，指向 `v1.0.0` tag）：
+正式版（可复现，指向 `v1.1.0` tag）：
 
 ```bash
-pipx install "git+https://github.com/BerBai/qianji-mcp.git@v1.0.0"
+pipx install "git+https://github.com/BerBai/qianji-mcp.git@v1.1.0"
 # 或
-uv tool install "git+https://github.com/BerBai/qianji-mcp.git@v1.0.0"
+uv tool install "git+https://github.com/BerBai/qianji-mcp.git@v1.1.0"
 ```
 
 装好后得到两个命令：`qianji`（CLI）和 `qianji-mcp`（只读 MCP 服务器）。也可以克隆仓库后在仓库目录 `pip install .`。
@@ -119,7 +119,7 @@ qianji skill print              # 直接输出内容
 
 skill 与 CLI 在同一个 wheel/sdist 中发布，`metadata.version` 与包版本由 CI 和发布门禁强制一致。
 
-开发版（跟进最新修复）：把上面的 `@v1.0.0` 替换为 `@dev`。
+开发版（跟进最新修复）：把上面的 `@v1.1.0` 替换为 `@dev`。
 
 > `v0.11.1` 及更早的 tag/release 属于历史版本，未纳入本分支的 clean-room 来源基线，也不受本分支 MIT 授权覆盖；请勿继续使用。当前仍以 manual-only release 和独立审批作为发布门禁。
 
