@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qianji-mcp"
-version = "1.0.0"
+version = "1.1.0"
 description = "钱迹（Qianji）非官方 CLI 与只读 MCP 服务器：核心功能零第三方 Python 依赖，查询账单/分类/预算/资产/标签等，并提供部分账本管理能力"
 readme = "README.md"
 requires-python = ">=3.9"
