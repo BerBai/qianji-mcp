@@ -8,7 +8,9 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 ## [Unreleased]
 
-暂无。
+### Fixed
+
+- `qianji skill install` 默认目标改为遵循 `$CODEX_HOME`（未设置时仍为 `~/.codex/skills/qianji`），避免自定义 Codex 目录时装错位置。
 
 ## [1.1.0] - 2026-12-08
 

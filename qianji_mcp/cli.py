@@ -579,8 +579,11 @@ def cmd_skill(_client, args):
     if action == "print":
         sys.stdout.write(source.read_text(encoding="utf-8"))
         return 0
-    root = (Path(args.target).expanduser()
-            if args.target else Path.home() / ".codex" / "skills")
+    if args.target:
+        root = Path(args.target).expanduser()
+    else:
+        codex_home = os.environ.get("CODEX_HOME") or "~/.codex"
+        root = Path(codex_home).expanduser() / "skills"
     dest = root / "qianji"
     if dest.exists() and not args.force:
         _safe_print(f"[SKILL_EXISTS] {dest} 已存在；使用 --force 覆盖", file=sys.stderr)
