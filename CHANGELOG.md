@@ -8,6 +8,11 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 ## [Unreleased]
 
+### Changed
+
+- `qianji skill install` 默认改为软链安装（`--method auto`：macOS/Linux 软链，Windows 或软链失败时复制）；新增 `--method link|copy`、`qianji skill status`、`qianji skill uninstall`。
+- 软链安装随 CLI 升级自动更新；`--force` 对真实目录先备份，拒绝覆盖非 qianji 管理的外部软链。
+
 ### Fixed
 
 - `qianji skill install` 默认目标改为遵循 `$CODEX_HOME`（未设置时仍为 `~/.codex/skills/qianji`），避免自定义 Codex 目录时装错位置。
