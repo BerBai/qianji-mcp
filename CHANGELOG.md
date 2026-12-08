@@ -17,6 +17,12 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 - skill 源文件从仓库顶层 `skills/qianji/` 移入包内 `qianji_mcp/skills/qianji/`，全仓只保留一份 skill 和一份版本号。
 
+### Fixed
+
+- `saving-delete` 未核验时不再宣称"核验通过"，改为输出"已提交但未确认"并附带状态与错误。
+- `search --limit` 真正生效（0 = 全部）；JSON 中 `count`/`total`、`returned`、`limit`、`truncated` 保持一致。
+- `login` 要求交互式终端（TTY），非交互环境直接报 `[LOGIN_REQUIRES_TTY]`，不读取输入。
+
 ## [1.0.0] - 2026-12-06
 
 首个 clean-room 正式版本：请求/签名兼容层独立实现，来源、第三方许可和发布门禁已落地。
