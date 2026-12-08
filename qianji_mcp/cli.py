@@ -523,6 +523,16 @@ def resolve_book(client, book_arg):
     raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」。现有账本：{names}")
 
 
+def _non_negative_int(value):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("必须是非负整数")
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("必须是非负整数")
+    return parsed
+
+
 def _card_type_arg(value):
     """卡包 --type 参数转换：数字字符串转 int（与 asset-add 等 --type
     type=int 口径一致），命名类型（normal/credit/...）原样保留给 client
@@ -1284,12 +1294,17 @@ def cmd_search(client, args):
     _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
     bookid = filter_id if filter_id is not None else "-1"
     date_from, date_to = resolve_range(args)
-    out = client.search_bills(args.keyword, bookid=bookid,
-                              date_from=date_from, date_to=date_to)
+    out = client.search_bills(
+        args.keyword, bookid=bookid, date_from=date_from, date_to=date_to,
+        limit=args.limit or None)
     if args.json:
         emit(args, out, "")
         return 0
-    print(f"关键词「{_clean_for_terminal(args.keyword, 80)}」命中 {out['count']} 笔：")
+    if out["truncated"]:
+        heading = f"命中 {out['count']} 笔（显示前 {out['limit']} 笔）："
+    else:
+        heading = f"命中 {out['count']} 笔："
+    print(f"关键词「{_clean_for_terminal(args.keyword, 80)}」{heading}")
     for b in out["list"]:
         print(f"{_clean_for_terminal(b['date'], 20)}  "
               f"{_clean_for_terminal(b['money'], 40):>12}  "
@@ -1558,7 +1573,15 @@ def cmd_saving_cancel_deposit(client, args):
 
 def cmd_saving_delete(client, args):
     out = client.delete_saving_plan(args.id, delete_bills=bool(args.delete_bills))
-    emit(args, out, f"已删除存钱计划并核验通过：{out['plan_id']}")
+    if out.get("verified") is True:
+        human = f"已删除存钱计划并核验通过：{out['plan_id']}"
+    else:
+        status = out.get("status") or "confirmed_unverified"
+        human = (f"删除已提交但未确认：计划 {out['plan_id']}｜状态 {status}｜"
+                 "请先核查，勿直接重试")
+        if out.get("error"):
+            human += f"｜{out['error']}"
+    emit(args, out, human)
     return 0
 
 
@@ -2030,6 +2053,13 @@ def cmd_login(_client, args):
             "如需清理本机会话，先运行 qianji logout。"
         )
         return 0
+    if not getattr(sys.stdin, "isatty", lambda: False)():
+        _safe_print(
+            "[LOGIN_REQUIRES_TTY] 登录需要交互式终端；"
+            "请在终端中手动运行 qianji login",
+            file=sys.stderr,
+        )
+        return 1
     email = _prompt_login("钱迹登录邮箱: ")
     if email is None:
         return 1
@@ -2471,7 +2501,8 @@ def build_parser():
     sp = sub.add_parser("search", help="关键词搜索账单（本地匹配备注/分类名）")
     common(sp, month=True)
     sp.add_argument("--keyword", required=True, help="关键词")
-    sp.add_argument("--limit", type=int, default=0, help="兼容参数（搜索返回全量命中）")
+    sp.add_argument("--limit", type=_non_negative_int, default=0,
+                    help="最多显示 N 笔（0 表示全部）")
     sp.set_defaults(fn=cmd_search)
 
     sp = sub.add_parser("export", help="导出账单 CSV（本地生成；stdout 需显式 --raw）")

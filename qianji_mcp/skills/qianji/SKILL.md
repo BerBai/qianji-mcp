@@ -74,8 +74,9 @@ metadata:
   参数解析错误等仍可能是普通文本。
 - 金额输入、校验与核验优先使用字符串/Decimal；部分历史接口载荷仍使用 JSON 数字（float），
   不要据此自行做浮点金额运算或四舍五入。
-- `bills --limit` 控制条数（`--limit 0` 为全部，默认 50）；`search` 返回全量匹配结果，
-  不要假设 `--limit` 能截断它。
+- `bills --limit` 控制条数（`--limit 0` 为全部，默认 50）；`search --limit` 同样生效
+  （`0` 表示全部）。`search --json` 中 `count`/`total` 是总命中数，`returned` 是实际返回条数，
+  `truncated` 表示结果是否被截断。
 
 ## 6. 批量导入
 
