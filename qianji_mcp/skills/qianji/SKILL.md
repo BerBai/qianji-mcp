@@ -9,7 +9,7 @@ description: >-
 metadata:
   author: "Jason Pai (@BerBai)"
   email: "jason.pai.work@gmail.com"
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # qianji CLI 使用手册
