@@ -24,6 +24,8 @@ class StubClient:
     last_include_sensitive = None
     last_import_call = None
     last_bulk_import = None
+    last_bill = None
+    last_transfer = None
 
     def client_init(self):
         return {
@@ -146,6 +148,16 @@ class StubClient:
                  "remark": spec.get("remark", "")}
                 for i, spec in enumerate(specs)]
 
+    def create_bill(self, **kwargs):
+        type(self).last_bill = dict(kwargs)
+        return {"id": "b1", "money": str(kwargs.get("money")),
+                "remark": kwargs.get("remark", ""), "verified": True}
+
+    def create_transfer(self, **kwargs):
+        type(self).last_transfer = dict(kwargs)
+        return {"id": "t1", "money": str(kwargs.get("money")),
+                "stored_money": str(kwargs.get("money")), "verified": True}
+
     def list_tags(self):
         return [{"id": "g1", "name": "标签组一", "tags": []}]
 
@@ -226,6 +238,19 @@ def run_cli(argv, tty=None):
 def run_cli_stdin(argv, value):
     with mock.patch.object(cli.sys, "stdin", io.StringIO(value)):
         return run_cli(argv)
+
+
+def run_cli_interactive(argv, input_value):
+    out, err = io.StringIO(), io.StringIO()
+    input_kwargs = ({"side_effect": input_value}
+                    if isinstance(input_value, (list, tuple))
+                    else {"return_value": input_value})
+    with redirect_stdout(out), redirect_stderr(err):
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(cli.sys.stdout, "isatty", return_value=True), \
+                mock.patch("builtins.input", **input_kwargs):
+            code = cli.main(argv, client_factory=lambda: StubClient())
+    return code, out.getvalue(), err.getvalue()
 
 
 def run_cli_parse_error(argv):
@@ -697,7 +722,7 @@ class CliTest(unittest.TestCase):
         code, out, _ = run_cli(["repeat-create", "--money", "9.99",
                                 "--category", "餐饮", "--type", "month",
                                 "--values", "1", "--start", "2027-01-01",
-                                "--json"])
+                                "--book", "主账本", "--no-asset", "--json"])
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertEqual(payload["id"], "rt9")
@@ -904,9 +929,12 @@ class CliTest(unittest.TestCase):
                 fh.write("date,type,money,category,remark,currency,base_money,book\n"
                          "2026-11-01,支出,1.00,餐饮,第一笔,,,\n"
                          "2026-11-02,收入,2.00,工资,第二笔,,,\n")
-            code, out, err = run_cli(["--yes", "import", "--file", path, "--json"])
+            code, out, err = run_cli([
+                "--yes", "import", "--file", path, "--book", "主账本",
+                "--no-asset", "--json"])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["count"], 2)
+        self.assertEqual(json.loads(out)["book_name"], "主账本")
         self.assertEqual([r["money"] for r in StubClient.last_bulk_import],
                          ["1.00", "2.00"])
 
@@ -934,24 +962,26 @@ class CliTest(unittest.TestCase):
     def test_budget_set_and_delete(self):
         code, out, _ = run_cli(["budget-set", "--money", "500",
                                 "--category", "餐饮", "--month", "2026-11",
-                                "--json"])
+                                "--book", "主账本", "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["budgetid"], "b9")
         code, out, _ = run_cli(["--yes", "budget-delete", "--month", "2026-11",
-                                "--json"])
+                                "--book", "主账本", "--json"])
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out)["deleted"])
 
     def test_repeat_create_bad_values(self):
         code, _out, err = run_cli(["repeat-create", "--money", "9.99",
                                    "--category", "餐饮", "--type", "month",
-                                   "--values", "a,b", "--start", "2027-01-01"])
+                                   "--values", "a,b", "--start", "2027-01-01",
+                                   "--book", "主账本"])
         self.assertEqual(code, 1)
         self.assertIn("PARAM", err)
 
     def test_loan_add(self):
         code, out, _ = run_cli(["loan-add", "--name", "张三", "--money", "100",
-                                "--direction", "borrow", "--json"])
+                                "--direction", "borrow", "--book", "主账本",
+                                "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["id"], "L2")
 
@@ -1043,7 +1073,8 @@ class CliTest(unittest.TestCase):
             accepted_ids=["b1"], missing_ids=["b2"], retryable=False)
         with mock.patch.object(StubClient, "create_bill", side_effect=error, create=True):
             code, out, err = run_cli([
-                "add", "--money", "1", "--category", "餐饮", "--json"])
+                "add", "--money", "1", "--category", "餐饮",
+                "--book", "主账本", "--no-asset", "--json"])
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         payload = json.loads(err)
@@ -1455,7 +1486,8 @@ class CliImportUpgradeTest(unittest.TestCase):
             with mock.patch.object(StubClient, "import_template_file",
                                    return_value=result):
                 code, out, _ = run_cli([
-                    "--yes", "import-file", "--file", path, "--json"])
+                    "--yes", "import-file", "--file", path,
+                    "--book", "主账本", "--json"])
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertFalse(payload["verified"])
@@ -1492,7 +1524,7 @@ class CliImportUpgradeTest(unittest.TestCase):
                 fh.write("日期,类型,金额,分类,子分类,账户,备注\n"
                          "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入\n")
             code, out, _ = run_cli(["--yes", "import-file", "--file", path,
-                                    "--json"])
+                                    "--book", "主账本", "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["pack_id"], "p1")
         self.assertEqual(StubClient.last_import_call["filename"],
@@ -1577,6 +1609,247 @@ class CliImportUpgradeTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("OUTPUT_SYMLINK", err)
         self.assertEqual(unchanged, "unchanged")
+
+
+class AssetSelectionWriteTest(unittest.TestCase):
+    def setUp(self):
+        StubClient.last_bill = None
+        StubClient.last_bulk_import = None
+
+    def test_add_without_asset_is_refused_before_write(self):
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "主账本", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["error"]["code"], "ASSET_REQUIRED")
+        self.assertIn("现金", payload["error"]["message"])
+        self.assertIn("--no-asset", payload["error"]["message"])
+        self.assertIsNone(StubClient.last_bill)
+
+    def test_add_with_asset_links_and_echoes(self):
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "主账本", "--asset", "现金", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["asset_linked"])
+        self.assertEqual(payload["asset_name"], "现金")
+        self.assertEqual(StubClient.last_bill["asset_id"], "a1")
+
+    def test_add_no_asset_is_explicit_and_echoed(self):
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "主账本", "--no-asset"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("未关联资产", out)
+        self.assertIsNone(StubClient.last_bill["asset_id"])
+
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "主账本", "--asset", "-1", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["asset_linked"])
+
+    def test_add_asset_and_no_asset_are_mutually_exclusive(self):
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "主账本", "--asset", "现金", "--no-asset", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(err)["error"]["code"], "PARAM")
+        self.assertIsNone(StubClient.last_bill)
+
+    def test_add_interactive_selects_asset_by_index(self):
+        code, out, err = run_cli_interactive([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "主账本"], "1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(StubClient.last_bill["asset_id"], "a1")
+        self.assertIn("现金", out)
+        self.assertIn("1. 现金", err)
+
+    def test_add_interactive_zero_means_no_asset(self):
+        code, out, err = run_cli_interactive([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "主账本"], "0")
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(StubClient.last_bill["asset_id"])
+        self.assertIn("未关联资产", out)
+
+    def test_import_without_asset_is_refused_before_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category,book\n"
+                         "2026-11-01,支出,1.00,餐饮,主账本\n")
+            code, out, err = run_cli([
+                "--yes", "import", "--file", path, "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("ASSET_REQUIRED", err)
+        self.assertIsNone(StubClient.last_bulk_import)
+
+    def test_import_asset_column_links_each_row(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category,book,asset\n"
+                         "2026-11-01,支出,1.00,餐饮,主账本,现金\n")
+            code, out, err = run_cli([
+                "--yes", "import", "--file", path, "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(StubClient.last_bulk_import[0]["asset_id"], "a1")
+
+    def test_repeat_create_without_asset_is_refused(self):
+        code, out, err = run_cli([
+            "repeat-create", "--money", "9.99", "--category", "餐饮",
+            "--type", "month", "--values", "1", "--start", "2027-01-01",
+            "--book", "主账本", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(err)["error"]["code"], "ASSET_REQUIRED")
+
+
+class BookSelectionWriteTest(unittest.TestCase):
+    def setUp(self):
+        StubClient.last_bill = None
+        StubClient.last_transfer = None
+        StubClient.last_bulk_import = None
+        StubClient.last_import_call = None
+
+    def test_add_multi_book_without_book_is_refused_before_write(self):
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        payload = json.loads(err)
+        self.assertEqual(payload["error"]["code"], "BOOK_REQUIRED")
+        self.assertIn("2 个账本", payload["error"]["message"])
+        self.assertIn("主账本", payload["error"]["message"])
+        self.assertIn("副账本", payload["error"]["message"])
+        self.assertIsNone(StubClient.last_bill)
+
+    def test_add_explicit_secondary_book_outputs_name(self):
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "副账本", "--no-asset", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["bookid"], "42")
+        self.assertEqual(payload["book_name"], "副账本")
+        self.assertEqual(StubClient.last_bill["bookid"], "42")
+
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮", "--book", "42",
+            "--no-asset"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("账本 副账本（bookid=42）", out)
+
+    def test_add_single_book_is_used_without_selection(self):
+        books = [{"bookid": "7", "name": "唯一账本"}]
+        with mock.patch.object(StubClient, "book_list", return_value=books):
+            code, out, err = run_cli([
+                "add", "--money", "1.00", "--category", "餐饮",
+                "--no-asset", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["bookid"], "7")
+        self.assertEqual(payload["book_name"], "唯一账本")
+        self.assertEqual(StubClient.last_bill["bookid"], "7")
+
+    def test_add_explicit_main_book_minus_one(self):
+        code, out, err = run_cli([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--book", "-1", "--no-asset", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["bookid"], "-1")
+        self.assertEqual(payload["book_name"], "主账本")
+        self.assertEqual(StubClient.last_bill["bookid"], "-1")
+
+    def test_add_interactive_selects_by_index(self):
+        code, out, err = run_cli_interactive([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--no-asset"], "2")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(StubClient.last_bill["bookid"], "42")
+        self.assertIn("副账本", out)
+        self.assertIn("1. 主账本", err)
+        self.assertIn("2. 副账本", err)
+
+    def test_add_interactive_enter_selects_main_book(self):
+        code, out, err = run_cli_interactive([
+            "add", "--money", "1.00", "--category", "餐饮",
+            "--no-asset"], "")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(StubClient.last_bill["bookid"], "-1")
+        self.assertIn("主账本", out)
+
+    def test_add_interactive_three_invalid_choices_refuse_write(self):
+        code, out, err = run_cli_interactive([
+            "add", "--money", "1.00", "--category", "餐饮"],
+            ["不存在", "999", "仍不存在"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("BOOK_REQUIRED", err)
+        self.assertIsNone(StubClient.last_bill)
+
+    def test_import_multi_book_without_book_is_refused_before_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category,book\n"
+                         "2026-11-01,支出,1.00,餐饮,\n")
+            code, out, err = run_cli([
+                "--yes", "import", "--file", path, "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("BOOK_REQUIRED", err)
+        self.assertIsNone(StubClient.last_bulk_import)
+
+    def test_import_rows_with_book_do_not_require_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bills.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("date,type,money,category,book\n"
+                         "2026-11-01,支出,1.00,餐饮,副账本\n")
+            code, out, err = run_cli([
+                "--yes", "import", "--file", path, "--no-asset", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["book_name"], "副账本")
+        self.assertEqual(StubClient.last_bulk_import[0]["bookid"], "42")
+
+    def test_import_file_multi_book_without_book_is_refused_before_upload(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bill.csv")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("日期,类型,金额,分类,子分类,账户,备注\n"
+                         "2026-12-03 10:00:00,支出,1.00,三餐,,现金,导入\n")
+            code, out, err = run_cli([
+                "--yes", "import-file", "--file", path, "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("BOOK_REQUIRED", err)
+        self.assertIsNone(StubClient.last_import_call)
+
+    def test_transfer_repeat_and_budget_require_book(self):
+        cases = [
+            ["transfer", "--from", "现金", "--to", "现金", "--money", "1",
+             "--json"],
+            ["repeat-create", "--money", "9.99", "--category", "餐饮",
+             "--type", "month", "--values", "1", "--start", "2027-01-01",
+             "--json"],
+            ["budget-set", "--money", "500", "--month", "2026-11",
+             "--json"],
+        ]
+        for argv in cases:
+            with self.subTest(command=argv[0]):
+                code, out, err = run_cli(argv)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn("BOOK_REQUIRED", err)
+        self.assertIsNone(StubClient.last_transfer)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,24 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 
 暂无。
 
+## [1.2.0] - 2026-12-14
+
+### Added
+
+- 记账选账本：多账本账号交互式写入时可列出账本供选择；成功结果回显账本名，JSON 新增 `book_name`。
+- 资产挂账：`qianji add --asset`、`qianji edit --asset`（含 `-1` 解除关联）；MCP 写 handler 预留 `asset` 参数（MCP 仍只读）；客户端在提交前后核验资产余额变动。
+
+### Changed
+
+- 多账本账号的记账类写操作（`add` / `import` / `transfer` 等）非交互未指定账本时以 `BOOK_REQUIRED` 拒绝，不再默认落主账本；自动化脚本须显式传 `--book`（MCP 写 handler 同步要求 `book`/`bookid`，MCP 本身仍只读）。
+- 账号有资产时，记账类写操作（`add` / `import` / `repeat-create`）未指定付款/收款资产以 `ASSET_REQUIRED` 拒绝，不再静默记成不关联资产的账单；交互终端会列出资产供选择，确需不关联时显式传 `--no-asset`（MCP 写 handler 同步要求 `asset` 或 `no_asset=true`）。`import` 新增逐行 `asset` 列与默认 `--asset`。
+
+### Fixed
+
+- 按账本拉取账单改为从 `-1` 完整遍历后按账本过滤，修复直拉非主账本被服务端回 `wrong page` 的问题。
+- 修复此前建账 `assetid` 写死 `-1`、备注写入付款账户但实际未挂资产的问题。
+- 退款继承原支出资产：退款请求带原支出的 `assetid`，退款单直接挂同一资产并核验余额回补（此前不带资产时退款单 `assetid=-1`、余额不回补）；退款单不可编辑，改挂须先删除退款单再重新退款。
+
 ## [1.1.1] - 2026-12-08
 
 ### Changed

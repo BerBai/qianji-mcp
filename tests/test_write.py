@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """写入（新建账单）离线测试：假传输层捕获载荷，不连真实账号。"""
+import io
 import json
 import sys
 import threading
 import time
 import unittest
 import urllib.parse
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
@@ -79,6 +81,85 @@ class CreateBillTest(unittest.TestCase):
         self.assertEqual(bill["assetid"], "-1")
         self.assertEqual(bill["userid"], "u-test")
         self.assertEqual(bill["images"], [])
+
+    def test_create_with_asset_deducts_and_verifies(self):
+        client, server = server_client([])
+        server.assets["777"] = {
+            "id": "777", "name": "招商银行信用卡", "money": "-1000.00",
+            "status": "0"}
+        created = client.create_bill(
+            "-1", "10", "14.28", 0, "外卖午餐", asset_id="777")
+        self.assertTrue(created["verified"])
+        self.assertEqual(created["assetid"], "777")
+        self.assertEqual(server.store[created["id"]]["assetid"], "777")
+        self.assertEqual(server.assets["777"]["money"], "-1014.28")
+        self.assertEqual(created["asset_balance"], "-1014.28")
+
+    def test_create_income_with_asset_credits(self):
+        client, server = server_client([])
+        server.assets["777"] = {
+            "id": "777", "name": "储蓄卡", "money": "100.00", "status": "0"}
+        created = client.create_bill(
+            "-1", "10", "50.00", 1, "退款入账", asset_id="777")
+        self.assertTrue(created["verified"])
+        self.assertEqual(server.assets["777"]["money"], "150.00")
+
+    def test_create_bills_with_assets_verifies_each_balance(self):
+        client, server = server_client([])
+        server.assets["777"] = {
+            "id": "777", "name": "储蓄卡", "money": "100.00", "status": "0"}
+        server.assets["888"] = {
+            "id": "888", "name": "信用卡", "money": "50.00", "status": "0"}
+        created = client.create_bills([
+            {"bookid": "-1", "cateid": "10", "money": "10.00",
+             "bill_type": 0, "asset_id": "777"},
+            {"bookid": "-1", "cateid": "20", "money": "5.00",
+             "bill_type": 1, "asset_id": "888"},
+        ])
+        self.assertEqual([row["assetid"] for row in created], ["777", "888"])
+        self.assertEqual([row["asset_balance"] for row in created],
+                         ["90.00", "55.00"])
+        self.assertEqual(server.assets["777"]["money"], "90.00")
+        self.assertEqual(server.assets["888"]["money"], "55.00")
+
+    def test_create_with_missing_asset_refused_before_submit(self):
+        client, server = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bill("-1", "10", "1.00", 0, asset_id="404")
+        self.assertEqual(ctx.exception.code, "ASSET_NOT_FOUND")
+        self.assertEqual(server.store, {})
+        self.assertNotIn("/bill/syncall", server.calls)
+
+    def test_invalid_asset_id_refused_before_submit(self):
+        client, server = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bill("-1", "10", "1.00", 0, asset_id="not-an-id")
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertEqual(server.calls, [])
+        self.assertEqual(server.store, {})
+
+    def test_create_bills_invalid_asset_id_zero_submit(self):
+        client, server = server_client([])
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bills([
+                {"bookid": "-1", "cateid": "10", "money": "1.00",
+                 "asset_id": "777"},
+                {"bookid": "-1", "cateid": "10", "money": "2.00",
+                 "asset_id": "bad"},
+            ])
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertEqual(server.calls, [])
+        self.assertEqual(server.store, {})
+
+    def test_create_asset_balance_mismatch_unconfirmed(self):
+        client, server = server_client([])
+        server.assets["777"] = {
+            "id": "777", "name": "测试卡", "money": "100.00", "status": "0"}
+        server.skip_asset_balance = True
+        with self.assertRaises(QianjiError) as ctx:
+            client.create_bill("-1", "10", "1.00", 0, asset_id="777")
+        self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
+        self.assertFalse(ctx.exception.details["retryable"])
 
     def test_rejected_when_new_ids_missing(self):
         def bad_syncall(bill):
@@ -222,6 +303,31 @@ class FakeServer:
         self.vipstart = "1700000000"
         self.vipend = "4999999999"
         self.calls = []
+        self.pull_requests = []
+        self.skip_asset_balance = False
+
+    def _apply_bill_balance(self, old_bill, new_bill):
+        """模拟服务端：普通账单挂资产时余额随贡献增减（支出负、收入正）。"""
+        from decimal import Decimal
+
+        def contrib(bill):
+            if bill is None:
+                return None, Decimal("0")
+            aid = str(bill.get("assetid") or "-1")
+            if aid == "-1":
+                return None, Decimal("0")
+            amount = Decimal(str(bill["money"]))
+            return aid, (amount if str(bill.get("type")) in ("1", "20")
+                         else -amount)
+
+        old_aid, old_c = contrib(old_bill)
+        new_aid, new_c = contrib(new_bill)
+        if old_aid is not None and old_aid in self.assets:
+            asset = self.assets[old_aid]
+            asset["money"] = str(Decimal(str(asset["money"])) - old_c)
+        if new_aid is not None and new_aid in self.assets:
+            asset = self.assets[new_aid]
+            asset["money"] = str(Decimal(str(asset["money"])) + new_c)
 
     def __call__(self, url, headers, body_str):
         path = url.replace("https://api.qianjiapp.com", "")
@@ -239,6 +345,7 @@ class FakeServer:
                         self.syncall_accept_limit:
                     continue
                 result["update_ids" if bid in self.store else "new_ids"].append(bid)
+                old_bill = self.store.get(bid)
                 self.store[bid] = dict(bill)
                 if str(bill.get("type")) in ("2", "3"):
                     from decimal import Decimal
@@ -250,23 +357,36 @@ class FakeServer:
                         src["money"] = str(Decimal(str(src["money"])) - stored_amt - abs(adj))
                     if dst is not None:
                         dst["money"] = str(Decimal(str(dst["money"])) + stored_amt)
+                elif str(bill.get("type")) in ("0", "1", "5", "20") and \
+                        not self.skip_asset_balance:
+                    self._apply_bill_balance(old_bill, bill)
             for bid in bills.get("dellist", []):
-                self.store.pop(str(bid), None)
+                old_bill = self.store.pop(str(bid), None)
+                if old_bill is not None and \
+                        str(old_bill.get("type")) in ("0", "1", "5", "20") and \
+                        not self.skip_asset_balance:
+                    self._apply_bill_balance(old_bill, None)
                 result["del_ids"].append(str(bid))
             return json.dumps({"ec": 200, "data": {"sync_result": {"bill": result}}})
         if path == "/bill/refund2":
             src = self.store[form["did"][0]]
             spec = json.loads(form["v"][0], parse_int=str, parse_float=str)
             rid = str(int(src["id"]) + 7 + len(self.store))
+            # 服务端建模（2026-12-14 实测）：refund2 规格带 assetid 时
+            # 退款单挂该资产且余额回补；不带则 assetid=-1、余额不动。
+            refund_assetid = str(spec.get("assetid") or "-1")
             self.store[rid] = {
                 "id": rid, "userid": src["userid"], "bookid": src["bookid"],
                 "cateid": src["cateid"], "type": "20", "money": spec["money"],
                 "time": spec["time"], "remark": spec.get("remark", ""),
-                "status": "1", "assetid": "-1", "fromid": "-1", "targetid": "-1",
+                "status": "1", "assetid": refund_assetid,
+                "fromid": "-1", "targetid": "-1",
                 "createtime": spec["time"], "updatetime": spec["time"],
                 "platform": "0", "images": [],
                 "extra": {"refundsid": src["id"], "flag": 0, "tags": [], "transfee": 0},
             }
+            if refund_assetid != "-1" and not self.skip_asset_balance:
+                self._apply_bill_balance(None, self.store[rid])
             return json.dumps({"ec": 200, "data": {"list": []}})
         if path == "/baoxiao/baoxiao":
             spec = json.loads(form["v"][0], parse_int=str, parse_float=str)
@@ -350,7 +470,11 @@ class FakeServer:
             return json.dumps({"ec": 200, "data": {}})
         if path == "/billbatch/deletev2":
             for bid in json.loads(form["billIds"][0]):
-                self.store.pop(str(bid), None)
+                old_bill = self.store.pop(str(bid), None)
+                if old_bill is not None and \
+                        str(old_bill.get("type")) in ("0", "1", "5", "20") and \
+                        not self.skip_asset_balance:
+                    self._apply_bill_balance(old_bill, None)
             return json.dumps({"ec": 200, "data": {}})
         if path == "/saving/list":
             return json.dumps({"ec": 200, "data": {"list": self.saving_plans}})
@@ -917,16 +1041,42 @@ class FakeServer:
             asset["extra"] = extra
             return json.dumps({"ec": 200, "data": {}})
         if path == "/syncv2/pull":
+            pull_body = {key: values[0] for key, values in form.items()}
+            self.pull_requests.append(pull_body)
+            # 2026-12-14 实测：分页状态机只允许从 -1 起拉；从目标账本
+            # 直接起拉会回 wrong page。后续游标按账本分段推进。
+            if pull_body.get("bookid") != "-1":
+                return json.dumps({"ec": 9002, "em": "wrong page", "data": None})
+            try:
+                page = int(pull_body.get("pageoffset", "0"))
+            except ValueError:
+                return json.dumps({"ec": 9002, "em": "wrong page", "data": None})
+            bookids = [str(b["bookid"]) for b in self.books]
+            for bill in self.store.values():
+                bid = str(bill.get("bookid"))
+                if bid not in bookids:
+                    bookids.append(bid)
+            segments = [
+                bid for bid in bookids
+                if any(str(b.get("bookid")) == bid for b in self.store.values())
+            ] or ["-1"]
+            if page < 0 or page >= len(segments):
+                return json.dumps({"ec": 9002, "em": "wrong page", "data": None})
+            segment_bookid = segments[page]
             changes = []
             for b in self.store.values():
+                if str(b.get("bookid")) != segment_bookid:
+                    continue
                 row = dict(b)
                 row["type"] = int(row["type"])
                 row["time"] = int(row["time"])
                 changes.append(row)
             return json.dumps({"ec": 200, "data": {
-                "hasmore": 0, "bookid": "-1", "pageoffset": 0, "pagesign": "",
+                "hasmore": 1 if page + 1 < len(segments) else 0,
+                "bookid": segment_bookid, "pageoffset": page + 1,
+                "pagesign": f"s{page + 1}",
                 "changes": changes, "deletes": [], "categories": [],
-                "lasttimes": {"-1": "1"}}})
+                "lasttimes": {bid: "1" for bid in segments}}})
         raise AssertionError(f"unexpected path {path}")
 
 
@@ -946,6 +1096,67 @@ def server_client(bills=()):
         sleeper=lambda s: None,  # 离线测试不真睡（9002 退避/限速）
     )
     return client, server
+
+
+class PullTraversalTest(unittest.TestCase):
+    MAIN_ID = "1700000000000100001"
+    SECOND_ID = "1700000000000100002"
+
+    def _bills(self):
+        return [
+            dict(PLAIN_BILL, id=self.MAIN_ID, bookid="-1", remark="主账本账单"),
+            dict(PLAIN_BILL, id=self.SECOND_ID, bookid="100", remark="副账本账单"),
+        ]
+
+    def test_sync_pull_all_secondary_traverses_from_minus_one(self):
+        client, server = server_client(self._bills())
+        pulled = client.sync_pull_all("100")
+        self.assertEqual([b["id"] for b in pulled["bills"]], [self.SECOND_ID])
+        self.assertTrue(all(str(b["bookid"]) == "100"
+                            for b in pulled["bills"]))
+        self.assertEqual(server.pull_requests[0]["bookid"], "-1")
+        self.assertEqual(server.pull_requests[-1]["bookid"], "-1")
+
+    def test_sync_pull_raw_secondary_filters_without_shape_change(self):
+        client, server = server_client(self._bills())
+        pulled = client.sync_pull_raw("100")
+        self.assertEqual(set(pulled), {"bills", "categories", "deletes"})
+        self.assertEqual([str(b["id"]) for b in pulled["bills"]],
+                         [self.SECOND_ID])
+        self.assertTrue(all(str(b["bookid"]) == "100"
+                            for b in pulled["bills"]))
+        self.assertEqual(server.pull_requests[0]["bookid"], "-1")
+
+    def test_create_bill_in_secondary_verifies_after_full_traversal(self):
+        client, server = server_client([dict(
+            PLAIN_BILL, id=self.MAIN_ID, bookid="-1", remark="主账本账单")])
+        created = client.create_bill("100", "10", "1.00", 0, "副账本新账单")
+        self.assertTrue(created["verified"])
+        self.assertEqual(created["bookid"], "100")
+        self.assertEqual(server.store[created["id"]]["bookid"], "100")
+        self.assertEqual(server.pull_requests[0]["bookid"], "-1")
+
+    def test_cli_bills_secondary_book_lists_only_that_book(self):
+        from qianji_mcp import cli
+
+        client, server = server_client(self._bills())
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(
+                ["bills", "--book", "100", "--json"],
+                client_factory=lambda: client)
+        self.assertEqual(code, 0, err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual([b["id"] for b in payload["list"]], [self.SECOND_ID])
+        self.assertEqual(server.pull_requests[0]["bookid"], "-1")
+
+    def test_sync_pull_all_minus_one_keeps_all_books(self):
+        client, server = server_client(self._bills())
+        pulled = client.sync_pull_all("-1")
+        self.assertEqual({b["id"] for b in pulled["bills"]},
+                         {self.MAIN_ID, self.SECOND_ID})
+        self.assertEqual(server.pull_requests[0]["bookid"], "-1")
 
 
 class EditDeleteTest(unittest.TestCase):
@@ -985,12 +1196,76 @@ class EditDeleteTest(unittest.TestCase):
             client.update_bill(PLAIN_BILL["id"], bill_type=1)
         self.assertEqual(ctx.exception.code, "PARAM")
 
-    def test_update_asset_bill_refused(self):
+    def test_update_asset_bill_money_adjusts_balance(self):
         bill = dict(PLAIN_BILL, assetid="777")
-        client, _ = server_client([bill])
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "测试卡", "money": "100.00", "status": "0"}
+        out = client.update_bill(bill["id"], money="1.00")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["assetid"], "777")
+        # 旧贡献 -20 撤销、新贡献 -1 生效：100 + 20 - 1 = 119
+        self.assertEqual(server.assets["777"]["money"], "119.00")
+        self.assertEqual(out["asset_balance"], "119.00")
+
+    def test_update_set_asset_from_unlinked(self):
+        client, server = server_client([PLAIN_BILL])
+        server.assets["777"] = {
+            "id": "777", "name": "测试卡", "money": "100.00", "status": "0"}
+        out = client.update_bill(PLAIN_BILL["id"], asset_id="777")
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.store[PLAIN_BILL["id"]]["assetid"], "777")
+        self.assertEqual(server.assets["777"]["money"], "80.00")
+
+    def test_update_move_asset_rolls_back_old_and_charges_new(self):
+        bill = dict(PLAIN_BILL, assetid="777")
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "旧卡", "money": "80.00", "status": "0"}
+        server.assets["888"] = {
+            "id": "888", "name": "新卡", "money": "50.00", "status": "0"}
+        out = client.update_bill(bill["id"], asset_id="888")
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.store[bill["id"]]["assetid"], "888")
+        self.assertEqual(server.assets["777"]["money"], "100.00")
+        self.assertEqual(server.assets["888"]["money"], "30.00")
+        self.assertEqual(out["asset_balance"], "30.00")
+
+    def test_update_unlink_asset_restores_balance(self):
+        bill = dict(PLAIN_BILL, assetid="777")
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "测试卡", "money": "80.00", "status": "0"}
+        out = client.update_bill(bill["id"], asset_id="-1")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["assetid"], "-1")
+        self.assertEqual(server.assets["777"]["money"], "100.00")
+
+    def test_update_missing_asset_refused_before_submit(self):
+        client, server = server_client([PLAIN_BILL])
         with self.assertRaises(QianjiError) as ctx:
-            client.update_bill(bill["id"], money="1.00")
-        self.assertEqual(ctx.exception.code, "WRITE_SCENARIO")
+            client.update_bill(PLAIN_BILL["id"], asset_id="404")
+        self.assertEqual(ctx.exception.code, "ASSET_NOT_FOUND")
+        self.assertEqual(server.store[PLAIN_BILL["id"]]["assetid"], "-1")
+        self.assertNotIn("/bill/syncall", server.calls)
+
+    def test_update_invalid_asset_id_zero_submit(self):
+        client, server = server_client([PLAIN_BILL])
+        with self.assertRaises(QianjiError) as ctx:
+            client.update_bill(PLAIN_BILL["id"], asset_id="not-an-id")
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertEqual(server.store[PLAIN_BILL["id"]]["assetid"], "-1")
+        self.assertNotIn("/bill/syncall", server.calls)
+
+    def test_delete_asset_bill_restores_balance(self):
+        bill = dict(PLAIN_BILL, assetid="777")
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "测试卡", "money": "80.00", "status": "0"}
+        out = client.delete_bill(bill["id"])
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.assets["777"]["money"], "100.00")
+        self.assertEqual(out["asset_balance"], "100.00")
 
     def test_update_post_accept_pull_failure_is_unconfirmed(self):
         client, _server = server_client([PLAIN_BILL])
@@ -1015,6 +1290,27 @@ class EditDeleteTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
         self.assertIn("时间", ctx.exception.message)
 
+    def test_batch_modify_asset_bill_preserves_assetid(self):
+        bill = dict(PLAIN_BILL, assetid="777")
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "测试卡", "money": "80.00", "status": "0"}
+        out = client.batch_modify_bills([bill["id"]], remark="批量改备注")
+        self.assertTrue(out["verified"])
+        self.assertEqual(server.store[bill["id"]]["assetid"], "777")
+        self.assertEqual(server.store[bill["id"]]["remark"], "批量改备注")
+        self.assertEqual(server.assets["777"]["money"], "80.00")
+
+    def test_batch_delete_asset_bill_restores_balance(self):
+        bill = dict(PLAIN_BILL, assetid="777")
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "测试卡", "money": "80.00", "status": "0"}
+        out = client.batch_delete_bills([bill["id"]])
+        self.assertTrue(out["verified"])
+        self.assertNotIn(bill["id"], server.store)
+        self.assertEqual(server.assets["777"]["money"], "100.00")
+
 
 class RefundReimburseTest(unittest.TestCase):
     def test_refund_partial_and_limit(self):
@@ -1027,6 +1323,38 @@ class RefundReimburseTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "REFUND_AMOUNT")
         out2 = client.create_refund(PLAIN_BILL["id"], "15.00")
         self.assertTrue(out2["verified"])
+
+    def test_refund_links_back_to_source_asset(self):
+        # 退款须继承原支出的资产关联：refund2 规格带 assetid，退款单
+        # 直接挂原资产且余额回补，退款关联 refundsid 不变。
+        bill = dict(PLAIN_BILL, assetid="777")
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "现金钱包", "money": "80.00", "status": "0"}
+        out = client.create_refund(bill["id"], "5.00")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["assetid"], "777")
+        self.assertEqual(out["asset_balance"], "85.00")
+        self.assertEqual(server.store[out["id"]]["assetid"], "777")
+        self.assertEqual(
+            server.store[out["id"]]["extra"]["refundsid"], bill["id"])
+        self.assertEqual(server.assets["777"]["money"], "85.00")
+
+        # 退款单不可编辑（含改资产）：改挂须删退款单后重新退款。
+        for kwargs in ({"asset_id": "-1"}, {"money": "6.00"}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(out["id"], **kwargs)
+            self.assertEqual(ctx.exception.code, "WRITE_SCENARIO")
+        self.assertEqual(server.store[out["id"]]["money"], "5.00")
+        self.assertEqual(server.store[out["id"]]["assetid"], "777")
+
+        # 删退款单后余额回退，重新退款再次继承原资产。
+        deleted = client.delete_bill(out["id"])
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(server.assets["777"]["money"], "80.00")
+        out2 = client.create_refund(bill["id"], "5.00")
+        self.assertEqual(out2["assetid"], "777")
+        self.assertEqual(server.assets["777"]["money"], "85.00")
 
     def test_refund_income_refused(self):
         bill = dict(PLAIN_BILL, type="1")

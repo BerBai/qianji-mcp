@@ -9,7 +9,7 @@ description: >-
 metadata:
   author: "Jason Pai (@BerBai)"
   email: "jason.pai.work@gmail.com"
-  version: "1.1.1"
+  version: "1.2.0"
 ---
 
 # qianji CLI 使用手册
@@ -31,8 +31,20 @@ metadata:
    项目纪律：agent 不代输密码、不把密码写进命令行/环境变量/日志。
 3. **登录失效**：不要把写操作反复重试。提示用户先 `qianji logout`（只删本机会话，不撤销上游 token），
    再由用户 `qianji login` 重新登录。
-4. **多账本**：读命令不传 `--book` 可能覆盖全部账本；写命令不传 `--book` 会落到默认账本语义。
-   账号有多个账本且用户未指定时，必须询问目标账本并显式传 `--book`，不得自行推断。
+4. **多账本**：读命令不传 `--book` 可能覆盖全部账本。记账类写命令（`add` / `edit` /
+   `import` / `transfer` / `repay` / `loan-add` / `repeat-create` / `budget-set` /
+   `budget-delete` / `import-file` 等）在多账本账号未指定 `--book` 时，交互终端会列出
+   账本供选择，非交互直接以 `BOOK_REQUIRED` 拒绝，不再默认落主账本；单账本账号可省略。
+   少数写命令（如 `category-add`、`installment-create`）仍按默认账本，同样建议显式传
+   `--book`。账号有多个账本且用户未指定时，必须询问目标账本并显式传 `--book`，
+   不得自行推断。
+5. **付款/收款资产**：账号有资产时，`add` / `import` / `repeat-create` 未指定资产会被
+   `ASSET_REQUIRED` 拒绝，不会静默记成不关联资产的账单。用户说明用某张卡或某个账户
+   付款/收款时必须显式传 `--asset <资产名或 ID>` 把账单挂到该资产；用户没说明付款
+   账户时，先询问用哪个账户，不要自行传 `--no-asset` 绕过。只有用户明确表示不关联
+   任何资产时才传 `--no-asset`。`edit --asset` 改挂、`edit --asset -1` 解除关联，
+   写入后工具会核验资产余额变动；退款自动继承原支出资产。只把付款账户写进备注
+   不算挂账，资产余额不会动。
 
 ## 3. 安全铁律
 
@@ -83,8 +95,9 @@ metadata:
 - **`import`**：本地解析 CSV 后直接写账单，默认使用这一条。
 - **`import-file`**：先把文件上传到七牛/钱迹第三方存储，再提交导入包；
   只有用户明确要求平台导入并确认上传时才使用。
-- CSV 必需列：`date,type,money,category`；可选列：`remark,currency,base_money,book`；
-  行内 `book` 优先于 `--book`。
+- CSV 必需列：`date,type,money,category`；可选列：`remark,currency,base_money,book,asset`；
+  行内 `book` 优先于 `--book`，行内 `asset` 优先于 `--asset`；账号有资产时每行都须
+  有资产（行内或默认），确需不关联才传 `--no-asset`。
 - **没有 dry-run**：任何"小样本试跑"都会真实创建账单。不要在生产账本上试跑；
   需要验证时使用用户明确授权的测试账号/测试账本。
 - `import` 会在写入前做整表校验，校验不通过则整体放弃（不会进入写入阶段）。

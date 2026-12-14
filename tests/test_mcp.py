@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
 from qianji_mcp import mcp_server  # noqa: E402
+from qianji_mcp.client import QianjiError  # noqa: E402
 
 TS_NOV = 1793462400  # 2026-11-01 00:00 +08 附近
 
@@ -743,6 +744,9 @@ class RepeatStubClient:
     def __init__(self):
         self.last_create = None
 
+    def book_list(self, include_hidden=False):
+        return [{"bookid": "-1", "name": "主账本"}]
+
     def resolve_category(self, bookid, category, bill_type):
         return {"id": "10", "name": "餐饮", "type": bill_type}
 
@@ -781,6 +785,7 @@ class McpRepeatCreateTest(unittest.TestCase):
             "remark": "健身房"})
         self.assertEqual(out["id"], "rt9")
         self.assertEqual(out["category_name"], "餐饮")
+        self.assertEqual(out["book_name"], "主账本")
         kw = self.stub.last_create
         self.assertEqual(kw["cateid"], "10")
         self.assertEqual(kw["repeat_values"], [1, 3])
@@ -874,13 +879,153 @@ class McpV0110WriteTest(unittest.TestCase):
             {"money": "500", "cateid": "10", "kind": "month",
              "year": 2027, "month": 1})
         self.assertEqual(out["budgetid"], "b9")
+        self.assertEqual(out["book_name"], "主账本")
         self.assertEqual(self.stub.calls["budget_set"]["cateid"], "10")
         out = mcp_server.tool_budget_delete(
             {"kind": "month", "year": 2027, "month": 1})
         self.assertTrue(out["deleted"])
+        self.assertEqual(out["book_name"], "主账本")
         self.assertIsNone(self.stub.calls["budget_delete"]["cateid"])
         with self.assertRaises(Exception):
             mcp_server.tool_budget_set({})
+
+
+class WriteBookStubClient:
+    def __init__(self, books=None):
+        self.books = books or [
+            {"bookid": "-1", "name": "主账本"},
+            {"bookid": "42", "name": "副账本"},
+        ]
+        self.created = None
+
+    def book_list(self, include_hidden=False):
+        return list(self.books)
+
+    def list_assets(self, include_hidden=False):
+        return [{"id": "a1", "name": "现金", "money": "10"},
+                {"id": "a2", "name": "招商银行信用卡", "money": "-100"}]
+
+    def resolve_category(self, bookid, category, bill_type):
+        return {"id": "10", "name": str(category), "type": bill_type}
+
+    def create_bill(self, **kwargs):
+        self.created = dict(kwargs)
+        return {"id": "b1", "money": str(kwargs.get("money")),
+                "remark": kwargs.get("remark", ""), "verified": True}
+
+    def create_bills(self, specs):
+        self.created = list(specs)
+        return [{"id": str(i + 1), "money": spec["money"],
+                 "remark": spec.get("remark", "")}
+                for i, spec in enumerate(specs)]
+
+
+class McpBookSelectionWriteTest(unittest.TestCase):
+    def setUp(self):
+        self.stub = WriteBookStubClient()
+        self._orig = mcp_server.get_client
+        mcp_server.get_client = lambda: self.stub
+
+    def tearDown(self):
+        mcp_server.get_client = self._orig
+
+    def test_add_bill_multi_book_without_book_is_refused(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bill({"money": "1.00", "category": "餐饮"})
+        self.assertEqual(ctx.exception.code, "BOOK_REQUIRED")
+        self.assertIn("主账本", ctx.exception.message)
+        self.assertIn("副账本", ctx.exception.message)
+        self.assertIsNone(self.stub.created)
+
+    def test_add_bill_without_asset_is_refused(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bill({
+                "money": "1.00", "category": "餐饮", "book": "主账本"})
+        self.assertEqual(ctx.exception.code, "ASSET_REQUIRED")
+        self.assertIn("招商银行信用卡", ctx.exception.message)
+        self.assertIn("no_asset=true", ctx.exception.message)
+        self.assertIsNone(self.stub.created)
+
+    def test_add_bill_with_asset_links_and_echoes(self):
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "book": "主账本",
+            "asset": "招商银行信用卡"})
+        self.assertTrue(out["asset_linked"])
+        self.assertEqual(out["asset_name"], "招商银行信用卡")
+        self.assertEqual(self.stub.created["asset_id"], "a2")
+
+    def test_add_bill_no_asset_is_explicit(self):
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "book": "主账本",
+            "no_asset": True})
+        self.assertFalse(out["asset_linked"])
+        self.assertIsNone(self.stub.created["asset_id"])
+
+    def test_add_bill_asset_and_no_asset_are_mutually_exclusive(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bill({
+                "money": "1.00", "category": "餐饮", "book": "主账本",
+                "asset": "现金", "no_asset": True})
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertIsNone(self.stub.created)
+
+    def test_add_bills_missing_item_asset_names_position(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bills({"bills": [
+                {"money": "1.00", "category": "餐饮", "book": "主账本",
+                 "asset": "现金"},
+                {"money": "2.00", "category": "餐饮", "book": "主账本"},
+            ]})
+        self.assertEqual(ctx.exception.code, "ASSET_REQUIRED")
+        self.assertIn("第 2 笔", ctx.exception.message)
+        self.assertIsNone(self.stub.created)
+
+    def test_add_bill_explicit_book_name_returns_book_name(self):
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "book": "副账本",
+            "no_asset": True})
+        self.assertEqual(out["bookid"], "42")
+        self.assertEqual(out["book_name"], "副账本")
+        self.assertEqual(self.stub.created["bookid"], "42")
+
+    def test_add_bill_single_book_and_explicit_minus_one(self):
+        self.stub.books = [{"bookid": "7", "name": "唯一账本"}]
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "no_asset": True})
+        self.assertEqual(out["bookid"], "7")
+        self.assertEqual(out["book_name"], "唯一账本")
+
+        self.stub.books = [
+            {"bookid": "-1", "name": "主账本"},
+            {"bookid": "42", "name": "副账本"},
+        ]
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "book": "-1",
+            "no_asset": True})
+        self.assertEqual(out["bookid"], "-1")
+        self.assertEqual(out["book_name"], "主账本")
+
+    def test_add_bills_missing_item_book_names_position_and_creates_nothing(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bills({"bills": [
+                {"money": "1.00", "category": "餐饮", "book": "主账本",
+                 "no_asset": True},
+                {"money": "2.00", "category": "餐饮"},
+            ]})
+        self.assertEqual(ctx.exception.code, "BOOK_REQUIRED")
+        self.assertIn("第 2 笔", ctx.exception.message)
+        self.assertIsNone(self.stub.created)
+
+    def test_write_tool_descriptions_require_book_for_multi_book_accounts(self):
+        by_name = {tool["name"]: tool for tool in mcp_server.TOOLS}
+        for name in ("qianji_add_bill", "qianji_add_bills", "qianji_transfer",
+                     "qianji_repayment", "qianji_create_loan",
+                     "qianji_create_repeat_task", "qianji_budget_set",
+                     "qianji_budget_delete"):
+            description = by_name[name]["description"]
+            self.assertIn("多个账本时必填", description, name)
+            self.assertNotIn("缺省主账本", description, name)
+            self.assertNotIn("缺省默认账本", description, name)
 
 
 class McpImportRemovedTest(unittest.TestCase):

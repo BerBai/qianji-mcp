@@ -508,22 +508,28 @@ def tool_budget_set(args):
     client = get_client()
     if args.get("money") in (None, ""):
         raise QianjiError("PARAM", "设置预算需要 money（金额，须大于 0）")
-    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    bookid, book_name = _resolve_book_id_for_write(
+        client, args.get("bookid") or args.get("book"), action="设置预算")
     cateid = _budget_cateid_arg(client, bookid, args)
-    return client.budget_set(
+    out = client.budget_set(
         bookid=bookid, money=str(args["money"]), cateid=cateid,
         kind=str(args.get("kind", "month")),
         year=args.get("year"), month=args.get("month"))
+    out["book_name"] = book_name
+    return out
 
 
 def tool_budget_delete(args):
     client = get_client()
-    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    bookid, book_name = _resolve_book_id_for_write(
+        client, args.get("bookid") or args.get("book"), action="删除预算")
     cateid = _budget_cateid_arg(client, bookid, args)
-    return client.budget_delete(
+    out = client.budget_delete(
         bookid=bookid, cateid=cateid,
         kind=str(args.get("kind", "month")),
         year=args.get("year"), month=args.get("month"))
+    out["book_name"] = book_name
+    return out
 
 
 def _resolve_book_id(client, book_arg):
@@ -547,6 +553,67 @@ def _resolve_book_id(client, book_arg):
     raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」")
 
 
+def _resolve_book_id_for_write(client, book_arg, action="记账"):
+    """返回 (bookid, book_name)；多账本账号未显式选择时拒绝静默回退。"""
+    if book_arg not in (None, ""):
+        books = client.book_list(include_hidden=True)
+        ref = str(book_arg)
+        for b in books:
+            if str(b.get("bookid")) == ref:
+                return ref, str(b.get("name"))
+        matches = [b for b in books
+                   if b.get("name") is not None and str(b.get("name")) == ref]
+        if len(matches) > 1:
+            candidates = [str(b.get("bookid")) for b in matches]
+            raise QianjiError(
+                "BOOK_AMBIGUOUS",
+                f"账本名称「{book_arg}」匹配到多个账本：{', '.join(candidates)}；请改用 bookid",
+            )
+        if matches:
+            return str(matches[0].get("bookid")), str(matches[0].get("name"))
+        raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」")
+
+    visible = [b for b in client.book_list() if isinstance(b, dict)]
+    if len(visible) == 1:
+        book = visible[0]
+        return str(book.get("bookid")), str(book.get("name"))
+    if not visible:
+        raise QianjiError("BOOK_NOT_FOUND", "账号没有可用账本")
+    names = "、".join(str(b.get("name")) for b in visible)
+    raise QianjiError(
+        "BOOK_REQUIRED",
+        f"{action}须选账本：账号有 {len(visible)} 个账本（{names}），"
+        "请传 book/bookid 指定；未指定时不会默认记到主账本",
+    )
+
+
+def _resolve_asset_id_for_write(client, asset_arg, no_asset=False,
+                                action="记账"):
+    """返回 (asset_id, asset_name)；账号有资产时未显式选择则拒绝静默不关联。
+
+    asset 传 "-1" 或 no_asset=true 表示显式不关联；账号无资产时返回
+    (None, None)。"""
+    if asset_arg not in (None, "") and no_asset:
+        raise QianjiError("PARAM", "asset 与 no_asset 互斥，请只选择一种")
+    if asset_arg not in (None, ""):
+        if str(asset_arg) == "-1":
+            return None, None
+        asset = _asset_by_ref(client, str(asset_arg))
+        return str(asset["id"]), str(asset.get("name"))
+    if no_asset:
+        return None, None
+    visible = [a for a in client.list_assets() if isinstance(a, dict)]
+    if not visible:
+        return None, None
+    names = "、".join(str(a.get("name")) for a in visible)
+    raise QianjiError(
+        "ASSET_REQUIRED",
+        f"{action}须选付款/收款资产：账号有 {len(visible)} 个资产（{names}），"
+        "请传 asset 指定；确需不关联资产时显式传 no_asset=true。"
+        "未指定时不会静默记成不关联资产的账单",
+    )
+
+
 def _when_from_date(date_str):
     if not date_str:
         return None
@@ -567,8 +634,12 @@ def tool_add_bill(args):
     if money in (None, "") or category in (None, ""):
         raise QianjiError("PARAM", "记账需要 money（金额）与 category（分类名或 ID）")
     bill_type = int(args.get("type", 0))
-    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    bookid, book_name = _resolve_book_id_for_write(
+        client, args.get("bookid") or args.get("book"), action="记账")
     cate = client.resolve_category(bookid, str(category), bill_type)
+    asset_id, asset_name = _resolve_asset_id_for_write(
+        client, args.get("asset"), no_asset=bool(args.get("no_asset")),
+        action="记账")
     created = client.create_bill(
         bookid=bookid,
         cateid=str(cate["id"]),
@@ -579,9 +650,14 @@ def tool_add_bill(args):
         currency=args.get("currency"),
         base_money=args.get("base_money"),
         tags=args.get("tags"),
+        asset_id=asset_id,
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
+    created["book_name"] = book_name
+    created["asset_linked"] = asset_id is not None
+    if asset_name is not None:
+        created["asset_name"] = asset_name
     return created
 
 
@@ -590,8 +666,8 @@ def tool_add_bills(args):
     items = args.get("bills")
     if not isinstance(items, list) or not items:
         raise QianjiError("PARAM", "批量记账需要 bills 数组（至少一笔）")
-    specs = []
-    for item in items:
+    specs, spec_books = [], []
+    for index, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             raise QianjiError("PARAM", "bills 的每一项必须是对象")
         money = item.get("money")
@@ -599,8 +675,21 @@ def tool_add_bills(args):
         if money in (None, "") or category in (None, ""):
             raise QianjiError("PARAM", "每笔需要 money 与 category")
         bill_type = int(item.get("type", 0))
-        bookid = _resolve_book_id(client, item.get("bookid") or item.get("book"))
+        try:
+            bookid, book_name = _resolve_book_id_for_write(
+                client, item.get("bookid") or item.get("book"),
+                action="批量记账")
+        except QianjiError as exc:
+            raise QianjiError(
+                exc.code, f"第 {index} 笔：{exc.message}", **exc.details) from exc
         cate = client.resolve_category(bookid, str(category), bill_type)
+        try:
+            asset_id, _asset_name = _resolve_asset_id_for_write(
+                client, item.get("asset"),
+                no_asset=bool(item.get("no_asset")), action="批量记账")
+        except QianjiError as exc:
+            raise QianjiError(
+                exc.code, f"第 {index} 笔：{exc.message}", **exc.details) from exc
         specs.append({
             "bookid": bookid, "cateid": str(cate["id"]), "money": str(money),
             "bill_type": bill_type, "remark": str(item.get("remark", "")),
@@ -608,9 +697,18 @@ def tool_add_bills(args):
             "currency": item.get("currency"),
             "base_money": item.get("base_money"),
             "tags": item.get("tags"),
+            "asset_id": asset_id,
         })
+        spec_books.append(book_name)
     created = client.create_bills(specs)
-    return {"bills": created, "count": len(created)}
+    for bill, book_name in zip(created, spec_books):
+        bill["book_name"] = book_name
+    unique_names = []
+    for book_name in spec_books:
+        if book_name not in unique_names:
+            unique_names.append(book_name)
+    return {"bills": created, "count": len(created),
+            "book_name": "、".join(unique_names)}
 
 
 def tool_currencies(args):
@@ -639,7 +737,16 @@ def tool_update_bill(args):
         final_type = bill_type if bill_type is not None else int(raw.get("type", 0))
         cate = client.resolve_category(str(raw.get("bookid")), str(args["category"]), final_type)
         cateid = str(cate["id"])
-    return client.update_bill(
+    asset_id = None
+    asset_name = None
+    if args.get("asset") is not None:
+        if str(args["asset"]) == "-1":
+            asset_id = "-1"
+        else:
+            asset = _asset_by_ref(client, str(args["asset"]))
+            asset_id = asset["id"]
+            asset_name = asset.get("name")
+    updated = client.update_bill(
         str(bill_id),
         money=str(args["money"]) if args.get("money") is not None else None,
         cateid=cateid,
@@ -648,7 +755,11 @@ def tool_update_bill(args):
         when=_when_from_date(args.get("date")),
         tags=args.get("tags"),
         flag=args.get("flag"),
+        asset_id=asset_id,
     )
+    if asset_name is not None:
+        updated["asset_name"] = asset_name
+    return updated
 
 
 def tool_delete_bill(args):
@@ -676,16 +787,19 @@ def tool_debts(args):
 
 def tool_create_loan(args):
     client = get_client()
-    bookid = _resolve_book_id(client, args.get("book"))
+    bookid, book_name = _resolve_book_id_for_write(
+        client, args.get("book"), action="新建借贷")
     counterparty_id = None
     if args.get("counterparty_asset"):
         counterparty_id = _asset_by_ref(client, str(args["counterparty_asset"]))["id"]
-    return {"loan": client.create_loan(
+    loan = client.create_loan(
         name=args.get("name"), money=args.get("money"),
         direction=args.get("direction") or "borrow",
         start_date=args.get("start_date"), end_date=args.get("end_date"),
         bookid=bookid, counterparty_id=counterparty_id,
-        remark=args.get("remark"))}
+        remark=args.get("remark"))
+    loan["book_name"] = book_name
+    return {"loan": loan, "book_name": book_name}
 
 
 def tool_finish_loan(args):
@@ -774,14 +888,18 @@ def _asset_by_ref(client, ref):
 
 def _do_transfer_tool(args, credit):
     client = get_client()
-    bookid = _resolve_book_id(client, args.get("book"))
+    action = "还款" if credit else "转账"
+    bookid, book_name = _resolve_book_id_for_write(
+        client, args.get("book"), action=action)
     src = _asset_by_ref(client, args.get("from_asset"))
     dst = _asset_by_ref(client, args.get("to_asset"))
-    return {"transfer": client.create_transfer(
+    transfer = client.create_transfer(
         bookid=bookid, from_id=src["id"], target_id=dst["id"],
         money=args.get("money"), fee=args.get("fee") or 0,
         discount=args.get("discount") or 0,
-        remark=args.get("remark") or "", credit=credit)}
+        remark=args.get("remark") or "", credit=credit)
+    transfer["book_name"] = book_name
+    return {"transfer": transfer, "book_name": book_name}
 
 
 def tool_transfer(args):
@@ -1259,7 +1377,9 @@ def tool_create_repeat_task(args):
     except (TypeError, ValueError):
         raise QianjiError("PARAM", "repeat_values 须为整数数组")
     bill_type = int(args.get("type", 0))
-    bookid = _resolve_book_id(client, args.get("bookid") or args.get("book"))
+    bookid, book_name = _resolve_book_id_for_write(
+        client, args.get("bookid") or args.get("book"),
+        action="新建周期记账任务")
     cate = client.resolve_category(bookid, str(category), bill_type)
     created = client.create_repeat_task(
         bookid=bookid, cateid=str(cate["id"]), money=str(money),
@@ -1270,6 +1390,7 @@ def tool_create_repeat_task(args):
         target_asset_id=args.get("target_asset_id"),
         end_date=args.get("end_date"), end_count=args.get("end_count"))
     created["category_name"] = cate.get("name")
+    created["book_name"] = book_name
     return created
 
 
@@ -1500,7 +1621,7 @@ TOOLS = [
     },
     {
         "name": "qianji_budget_set",
-        "description": "设置一条预算（写入，会员功能）。money 金额（须大于 0）必填；不带 category/cateid 为总预算，给出则为该分类的分类预算（category 为支出分类名或 ID，cateid 为直传分类 ID）；book/bookid 账本（缺省默认账本）；kind=month 需 year+month、kind=year 需 year。服务端 changelist 为 (账本, 周期) 范围全量替换集，工具会先拉全量集合合并后整集提交、不会误清其它预算，写入后回拉核验目标金额与其余行无损",
+        "description": "设置一条预算（写入，会员功能）。money 金额（须大于 0）必填；不带 category/cateid 为总预算，给出则为该分类的分类预算（category 为支出分类名或 ID，cateid 为直传分类 ID）；book/bookid 账本（账号有多个账本时必填）；kind=month 需 year+month、kind=year 需 year。服务端 changelist 为 (账本, 周期) 范围全量替换集，工具会先拉全量集合合并后整集提交、不会误清其它预算，写入后回拉核验目标金额与其余行无损",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1519,7 +1640,7 @@ TOOLS = [
     },
     {
         "name": "qianji_budget_delete",
-        "description": "删除一条预算（写入，会员功能）。不带 category/cateid 删总预算，给出则删该分类的预算；book/bookid 账本（缺省默认账本）；kind=month 需 year+month、kind=year 需 year。删除经全量替换集剔除该行实现，工具会回拉核验其余预算无损",
+        "description": "删除一条预算（写入，会员功能）。不带 category/cateid 删总预算，给出则删该分类的预算；book/bookid 账本（账号有多个账本时必填）；kind=month 需 year+month、kind=year 需 year。删除经全量替换集剔除该行实现，工具会回拉核验其余预算无损",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1536,7 +1657,7 @@ TOOLS = [
     },
     {
         "name": "qianji_add_bill",
-        "description": "记一笔普通账单（写入）。money 金额（最多两位小数），category 分类名或 ID，type 0=支出（默认）/1=收入，bookid/book 可填账本名或 ID（缺省主账本），remark 备注，date 可选 YYYY-MM-DD（缺省今天）。currency 给出原币币种（如 USD）时 money 为原币金额，自动按币种表汇率折本位币并记录原币；base_money 可显式指定实际本位币金额覆盖折算。写入后自动回拉核验，核验通过才返回成功",
+        "description": "记一笔普通账单（写入）。money 金额（最多两位小数），category 分类名或 ID，type 0=支出（默认）/1=收入，bookid/book 可填账本名或 ID（账号有多个账本时必填），remark 备注，date 可选 YYYY-MM-DD（缺省今天）。asset 填付款/收款资产名或 ID（账号有资产时必填）：支出从该资产扣款、收入入该资产，并核验余额变动；确需不关联资产时显式传 no_asset=true，未指定会以 ASSET_REQUIRED 拒绝。currency 给出原币币种（如 USD）时 money 为原币金额，自动按币种表汇率折本位币并记录原币；base_money 可显式指定实际本位币金额覆盖折算。写入后自动回拉核验，核验通过才返回成功",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1550,6 +1671,8 @@ TOOLS = [
                 "currency": {"type": "string"},
                 "base_money": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "asset": {"type": "string"},
+                "no_asset": {"type": "boolean"},
             },
             "required": ["money", "category"],
         },
@@ -1557,7 +1680,7 @@ TOOLS = [
     },
     {
         "name": "qianji_add_bills",
-        "description": "批量记账（写入）：bills 数组一次提交，每项字段同 qianji_add_bill（money/category 必填）。全部校验通过才提交，逐笔回拉核验",
+        "description": "批量记账（写入）：bills 数组一次提交，每项字段同 qianji_add_bill（money/category 必填；book/bookid 在账号有多个账本时必填；asset 在账号有资产时必填，确需不关联时传 no_asset=true）。全部校验通过才提交，逐笔回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1576,6 +1699,8 @@ TOOLS = [
                             "currency": {"type": "string"},
                             "base_money": {"type": "string"},
                             "tags": {"type": "array", "items": {"type": "string"}},
+                            "asset": {"type": "string"},
+                            "no_asset": {"type": "boolean"},
                         },
                         "required": ["money", "category"],
                     },
@@ -1599,7 +1724,7 @@ TOOLS = [
     },
     {
         "name": "qianji_update_bill",
-        "description": "修改一笔普通账单（写入）。id 必填；money/category/type/remark/date 均为可选，只改给出的项；改 type 时必须同时给 category。tags 为标签 ID 数组（[] 清空，不给保留原标签）；flag 为位掩码（1=不计收支、2=不计预算，可叠加）。带资产关联/图片/外币或已关联退款报销的账单会拒绝。写入后回拉核验",
+        "description": "修改一笔普通账单（写入）。id 必填；money/category/type/remark/date 均为可选，只改给出的项；改 type 时必须同时给 category。tags 为标签 ID 数组（[] 清空，不给保留原标签）；flag 为位掩码（1=不计收支、2=不计预算，可叠加）。asset 可填资产名或 ID 改挂资产，填 \"-1\" 解除资产关联，不给保留原关联；改账后核验受影响资产余额变动。带图片/外币或已关联退款报销的账单会拒绝。写入后回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1611,6 +1736,7 @@ TOOLS = [
                 "date": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "flag": {"type": "integer"},
+                "asset": {"type": "string"},
             },
             "required": ["id"],
         },
@@ -1653,7 +1779,7 @@ TOOLS = [
     },
     {
         "name": "qianji_create_loan",
-        "description": "新建借入/借出（写入）。name 名称、money 金额（正数）必填；direction 为 borrow 借入（缺省）/ lend 借出，符号由方向决定（借入为负、借出为正）；start_date/end_date 为 yyyy-MM-dd（起始缺省今天，到期可选）；counterparty_asset 为对方资产名称或 ID（可选）；book 账本名或 ID（缺省默认账本）；remark 备注。写入后回拉借贷列表核验",
+        "description": "新建借入/借出（写入）。name 名称、money 金额（正数）必填；direction 为 borrow 借入（缺省）/ lend 借出，符号由方向决定（借入为负、借出为正）；start_date/end_date 为 yyyy-MM-dd（起始缺省今天，到期可选）；counterparty_asset 为对方资产名称或 ID（可选）；book 账本名或 ID（账号有多个账本时必填）；remark 备注。写入后回拉借贷列表核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1758,7 +1884,7 @@ TOOLS = [
     },
     {
         "name": "qianji_transfer",
-        "description": "资产间转账（写入）。from_asset/to_asset 为资产名称或 ID；money 为来源总出账；fee/discount 二选一，账单金额 = 出账 − |手续费或优惠| 即目标实际入账。成功标准含两资产余额变动核验",
+        "description": "资产间转账（写入）。from_asset/to_asset 为资产名称或 ID；money 为来源总出账；book 账本名或 ID（账号有多个账本时必填）；fee/discount 二选一，账单金额 = 出账 − |手续费或优惠| 即目标实际入账。成功标准含两资产余额变动核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1776,7 +1902,7 @@ TOOLS = [
     },
     {
         "name": "qianji_repayment",
-        "description": "信用卡还款（写入，资产间划转）。参数与转账相同",
+        "description": "信用卡还款（写入，资产间划转）。参数与转账相同；book 账本名或 ID（账号有多个账本时必填）",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2285,7 +2411,7 @@ TOOLS = [
     },
     {
         "name": "qianji_create_repeat_task",
-        "description": "新建周期记账任务（写入，会员功能）。money 金额、category 分类名或 ID、repeat_type 周期类型（day/week/month/year/workday/bystep）、repeat_values 周期值整数数组（如每月 1 号为 [1]、每周一和周三为 [1, 3]）、start_date 开始执行日期 yyyy-MM-dd 必填；type 为 0 支出（缺省）/1 收入；book 账本名或 ID（缺省默认账本）；remark 备注、from_asset_id 付款资产 ID、target_asset_id 收款资产 ID、end_date 结束日期、end_count 执行次数上限可选。载荷为 App 实体 @SerializedName 方言（2026-12-04 会员账号实测打通），写入后回拉任务列表核验",
+        "description": "新建周期记账任务（写入，会员功能）。money 金额、category 分类名或 ID、repeat_type 周期类型（day/week/month/year/workday/bystep）、repeat_values 周期值整数数组（如每月 1 号为 [1]、每周一和周三为 [1, 3]）、start_date 开始执行日期 yyyy-MM-dd 必填；type 为 0 支出（缺省）/1 收入；book 账本名或 ID（账号有多个账本时必填）；remark 备注、from_asset_id 付款资产 ID、target_asset_id 收款资产 ID、end_date 结束日期、end_count 执行次数上限可选。载荷为 App 实体 @SerializedName 方言（2026-12-04 会员账号实测打通），写入后回拉任务列表核验",
         "inputSchema": {
             "type": "object",
             "properties": {
