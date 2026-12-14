@@ -372,15 +372,21 @@ class FakeServer:
             src = self.store[form["did"][0]]
             spec = json.loads(form["v"][0], parse_int=str, parse_float=str)
             rid = str(int(src["id"]) + 7 + len(self.store))
+            # 服务端建模（2026-12-14 实测）：refund2 规格带 assetid 时
+            # 退款单挂该资产且余额回补；不带则 assetid=-1、余额不动。
+            refund_assetid = str(spec.get("assetid") or "-1")
             self.store[rid] = {
                 "id": rid, "userid": src["userid"], "bookid": src["bookid"],
                 "cateid": src["cateid"], "type": "20", "money": spec["money"],
                 "time": spec["time"], "remark": spec.get("remark", ""),
-                "status": "1", "assetid": "-1", "fromid": "-1", "targetid": "-1",
+                "status": "1", "assetid": refund_assetid,
+                "fromid": "-1", "targetid": "-1",
                 "createtime": spec["time"], "updatetime": spec["time"],
                 "platform": "0", "images": [],
                 "extra": {"refundsid": src["id"], "flag": 0, "tags": [], "transfee": 0},
             }
+            if refund_assetid != "-1" and not self.skip_asset_balance:
+                self._apply_bill_balance(None, self.store[rid])
             return json.dumps({"ec": 200, "data": {"list": []}})
         if path == "/baoxiao/baoxiao":
             spec = json.loads(form["v"][0], parse_int=str, parse_float=str)
@@ -1319,8 +1325,8 @@ class RefundReimburseTest(unittest.TestCase):
         self.assertTrue(out2["verified"])
 
     def test_refund_links_back_to_source_asset(self):
-        # 服务端退款单不继承原支出的 assetid；客户端须补挂回原资产
-        # 并核验余额回补，退款关联 refundsid 不变。
+        # 退款须继承原支出的资产关联：refund2 规格带 assetid，退款单
+        # 直接挂原资产且余额回补，退款关联 refundsid 不变。
         bill = dict(PLAIN_BILL, assetid="777")
         client, server = server_client([bill])
         server.assets["777"] = {
@@ -1334,17 +1340,21 @@ class RefundReimburseTest(unittest.TestCase):
             server.store[out["id"]]["extra"]["refundsid"], bill["id"])
         self.assertEqual(server.assets["777"]["money"], "85.00")
 
-        # 退款单只允许改资产关联：解除后余额回退，再补挂恢复。
-        unlinked = client.update_bill(out["id"], asset_id="-1")
-        self.assertEqual(unlinked["assetid"], "-1")
-        self.assertEqual(server.assets["777"]["money"], "80.00")
-        relinked = client.update_bill(out["id"], asset_id="777")
-        self.assertEqual(relinked["assetid"], "777")
-        self.assertEqual(relinked["asset_balance"], "85.00")
-        with self.assertRaises(QianjiError) as ctx:
-            client.update_bill(out["id"], money="6.00")
-        self.assertEqual(ctx.exception.code, "WRITE_SCENARIO")
+        # 退款单不可编辑（含改资产）：改挂须删退款单后重新退款。
+        for kwargs in ({"asset_id": "-1"}, {"money": "6.00"}):
+            with self.assertRaises(QianjiError) as ctx:
+                client.update_bill(out["id"], **kwargs)
+            self.assertEqual(ctx.exception.code, "WRITE_SCENARIO")
         self.assertEqual(server.store[out["id"]]["money"], "5.00")
+        self.assertEqual(server.store[out["id"]]["assetid"], "777")
+
+        # 删退款单后余额回退，重新退款再次继承原资产。
+        deleted = client.delete_bill(out["id"])
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(server.assets["777"]["money"], "80.00")
+        out2 = client.create_refund(bill["id"], "5.00")
+        self.assertEqual(out2["assetid"], "777")
+        self.assertEqual(server.assets["777"]["money"], "85.00")
 
     def test_refund_income_refused(self):
         bill = dict(PLAIN_BILL, type="1")

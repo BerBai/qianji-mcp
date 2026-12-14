@@ -1584,28 +1584,6 @@ class QianjiClient:
             extra.get("transfee", 0))
 
     @staticmethod
-    def _encode_extra_refund(extra):
-        """退款账单 extra 编码：在 flag/tags/transfee 之外原样保留 refundsid。
-
-        退款单由服务端 /bill/refund2 生成，extra 带 refundsid 指向原支出；
-        补挂资产时必须把 refundsid 一并回填，否则退款关联会丢。"""
-        if not isinstance(extra, dict):
-            raise QianjiError("WRITE_SCENARIO", "账单 extra 结构异常，暂不支持编辑")
-        if set(extra) - {"flag", "tags", "transfee", "refundsid"}:
-            raise QianjiError("WRITE_SCENARIO", "退款账单带未识别的附加信息，暂不支持补挂资产")
-        refundsid = str(extra.get("refundsid") or "")
-        if not refundsid.isdigit():
-            raise QianjiError("WRITE_SCENARIO", "退款账单缺少 refundsid，暂不支持补挂资产")
-        tags = extra.get("tags") or []
-        if not isinstance(tags, list):
-            raise QianjiError("WRITE_SCENARIO", "账单 extra.tags 结构异常，暂不支持编辑")
-        return '{"flag":%s,"tags":%s,"transfee":%s,"refundsid":%s}' % (
-            extra.get("flag", 0),
-            json.dumps([str(t) for t in tags], ensure_ascii=False),
-            extra.get("transfee", 0),
-            json.dumps(refundsid))
-
-    @staticmethod
     def _bill_has_relations(raw):
         extra = raw.get("extra")
         if not isinstance(extra, dict):
@@ -1720,14 +1698,13 @@ class QianjiClient:
         if self._bill_has_relations(raw):
             raise QianjiError("RELATED_BILL", "已关联退款或报销的账单暂不支持编辑")
         if int(raw.get("type", -1)) == 20:
-            # 退款单只允许改资产关联（补挂/改挂/解除），其余字段一律不动。
-            if asset_id is not None and money is None and cateid is None \
-                    and bill_type is None and remark is None and when is None \
-                    and tags is None and flag is None:
-                return self.link_refund_asset(bill_id, asset_id)
+            # 退款单由服务端生成且不可经 syncall 修改（2026-12-14 测试账本
+            # 实测：changelist 更新退款单被服务端拒绝）。资产关联在退款时
+            # 由 create_refund 继承原支出；改挂须先删退款单再重新退款。
             raise QianjiError(
                 "WRITE_SCENARIO",
-                "退款账单只支持改资产关联（--asset），金额/分类等字段不可编辑")
+                "退款账单不可编辑（资产关联在退款时继承原支出）；"
+                "如需改挂，请先删除退款单再重新退款")
         if int(raw.get("type", -1)) not in (0, 1, 5):
             raise QianjiError("WRITE_SCENARIO", "只支持编辑支出/收入/待报销账单")
         updated = dict(raw)
@@ -1847,117 +1824,6 @@ class QianjiClient:
                             after_balances[new_assetid], "f")
                 return result
         raise QianjiError("WRITE_UNCONFIRMED", "上游接受了修改，但回拉未查到这笔账单，请核查")
-
-    def link_refund_asset(self, refund_id, asset_id):
-        """给退款账单（type=20）补挂/改挂资产，只改 assetid 一项。
-
-        服务端 /bill/refund2 生成的退款单不继承原支出的 assetid（2026-12-14
-        测试账本实测：原支出挂现金钱包扣款后，退款单 assetid=-1、余额不回补），
-        因此退款后须用 syncall changelist 全量回填把退款单挂回原资产，
-        并核验退款关联（extra.refundsid）不变、资产余额按退款额回补。
-        asset_id 给 "-1" 表示解除关联。"""
-        from decimal import Decimal
-
-        refund_id = str(refund_id)
-        raw = self._find_raw_bill(refund_id)
-        self._assert_own_bill(raw)
-        raw = {k: v for k, v in raw.items()
-               if k not in ("bookname", "category", "asset", "user")}
-        unknown = set(raw) - self._KNOWN_BILL_KEYS
-        if unknown:
-            raise QianjiError("WRITE_SCENARIO", f"账单含未识别字段 {sorted(unknown)}，暂不支持补挂资产")
-        if int(raw.get("type", -1)) != 20:
-            raise QianjiError("WRITE_SCENARIO", "只有退款账单（type=20）可走补挂资产通道")
-        extra = raw.get("extra") or {}
-        refundsid = str(extra.get("refundsid") or "")
-        if not refundsid.isdigit():
-            raise QianjiError("WRITE_SCENARIO", "退款账单缺少 refundsid，暂不支持补挂资产")
-        if raw.get("images"):
-            raise QianjiError("WRITE_SCENARIO", "带图片的账单暂不支持编辑")
-        old_assetid = str(raw.get("assetid") or "-1")
-        new_assetid = str(asset_id)
-        if not new_assetid.lstrip("-").isdigit():
-            raise QianjiError("PARAM", "asset_id 必须是数字资产 ID")
-        if old_assetid == new_assetid:
-            result = {
-                "id": refund_id, "bookid": str(raw.get("bookid")),
-                "money": str(raw.get("money")), "type": 20,
-                "remark": raw.get("remark", ""), "time": raw.get("time", 0),
-                "verified": True, "assetid": new_assetid,
-                "source_id": refundsid,
-            }
-            if new_assetid != "-1":
-                balances = self._asset_balances([new_assetid])
-                result["asset_balance"] = format(balances[new_assetid], "f")
-            return result
-        updated = dict(raw)
-        new_extra = dict(extra)
-        updated["extra"] = new_extra
-        updated["tags"] = list(new_extra.get("tags") or [])
-        self._check_tag_count([str(t) for t in updated["tags"]])
-        updated["updatetime"] = str(int(time.time()))
-        updated["status"] = "2"
-        updated["assetid"] = new_assetid
-        affected = [a for a in (old_assetid, new_assetid) if a != "-1"]
-        before_balances = self._asset_balances(affected)
-        parts = []
-        for key, value in updated.items():
-            if key in self._NUMERIC_KEYS:
-                parts.append(f"{json.dumps(key)}:{value}")
-            elif key == "extra":
-                parts.append(f"{json.dumps(key)}:{self._encode_extra_refund(value)}")
-            else:
-                parts.append(f"{json.dumps(key)}:{json.dumps(value, ensure_ascii=False)}")
-        payload = '{"bills":{"changelist":[{' + ",".join(parts) + "}]}}"
-        data = self.call("/bill/syncall", {"v": payload})
-        self._check_sync_result(data, "update_ids", refund_id)
-        try:
-            pulled = self.sync_pull_raw("-1")
-        except QianjiError as exc:
-            raise QianjiError(
-                "WRITE_UNCONFIRMED",
-                "退款补挂资产已被上游接受，但后置回拉失败；请先核查，不要直接重试"
-                f"（{exc.code}: {exc.message}）",
-                accepted_ids=[refund_id], verified=False, retryable=False,
-            ) from exc
-        for b in pulled["bills"]:
-            if str(b.get("id")) == refund_id:
-                if str(b.get("assetid") or "-1") != new_assetid:
-                    raise QianjiError(
-                        "WRITE_UNCONFIRMED", "回拉到的退款资产关联与补挂不一致",
-                        accepted_ids=[refund_id], retryable=False)
-                if str((b.get("extra") or {}).get("refundsid") or "") != refundsid:
-                    raise QianjiError(
-                        "WRITE_UNCONFIRMED", "回拉到的退款关联（refundsid）已变化",
-                        accepted_ids=[refund_id], retryable=False)
-                if Decimal(str(b.get("money"))) != Decimal(str(raw.get("money"))):
-                    raise QianjiError(
-                        "WRITE_UNCONFIRMED", "回拉到的退款金额已变化",
-                        accepted_ids=[refund_id], retryable=False)
-                result = {
-                    "id": refund_id, "bookid": str(raw.get("bookid")),
-                    "money": str(b.get("money")), "type": 20,
-                    "remark": b.get("remark", ""), "time": b.get("time", 0),
-                    "verified": True, "assetid": new_assetid,
-                    "source_id": refundsid,
-                }
-                if before_balances:
-                    contrib = self._bill_contribution(
-                        20, Decimal(str(raw.get("money"))))
-                    expected = {}
-                    if old_assetid != "-1":
-                        expected[old_assetid] = \
-                            expected.get(old_assetid, 0) - contrib
-                    if new_assetid != "-1":
-                        expected[new_assetid] = \
-                            expected.get(new_assetid, 0) + contrib
-                    after_balances = self._verify_asset_deltas(
-                        before_balances, expected, [refund_id])
-                    if new_assetid != "-1":
-                        result["asset_balance"] = format(
-                            after_balances[new_assetid], "f")
-                return result
-        raise QianjiError("WRITE_UNCONFIRMED", "上游接受了补挂，但回拉未查到这笔退款账单，请核查")
 
     # ---------- 只读：资产与借贷 ----------
     def list_assets(self, include_hidden=False):
@@ -5414,7 +5280,14 @@ class QianjiClient:
                 f"退款金额超过剩余可退（原支出 {raw.get('money')}，已退 {format(refunded, 'f')}）",
             )
         ts = int(when) if when is not None else int(time.time())
+        # 退款须继承原支出的资产关联：refund2 的规格带 assetid 时退款单
+        # 直接挂该资产且余额回补（2026-12-14 测试账本实测）；不带则退款单
+        # assetid=-1、余额不回补，且退款单事后不可经 syncall 改挂。
+        source_assetid = str(raw.get("assetid") or "-1")
+        before_balances = self._asset_balances([source_assetid])
         inner = '{"money":%s,"time":%d' % (format(amount, "f"), ts)
+        if source_assetid != "-1":
+            inner += ',"assetid":%s' % source_assetid
         if remark:
             inner += ',"remark":' + json.dumps(remark, ensure_ascii=False)
         inner += "}"
@@ -5431,24 +5304,20 @@ class QianjiClient:
                     "verified": True,
                     "assetid": str(b.get("assetid") or "-1"),
                 }
-                # 服务端退款单不继承原支出的资产关联；原支出挂了资产时，
-                # 把退款单补挂回同一资产并核验余额回补，否则资产余额会少算。
-                source_assetid = str(raw.get("assetid") or "-1")
-                if source_assetid != "-1" and result["assetid"] != source_assetid:
-                    try:
-                        linked = self.link_refund_asset(b["id"], source_assetid)
-                    except QianjiError as exc:
-                        raise QianjiError(
-                            "WRITE_UNCONFIRMED",
-                            "退款已生成，但补挂原支出资产失败；请用 "
-                            f"edit --id {b['id']} --asset {source_assetid} 补挂后核查"
-                            f"（{exc.code}: {exc.message}）",
-                            accepted_ids=[b["id"]], verified=False,
-                            retryable=False,
-                        ) from exc
-                    result["assetid"] = linked["assetid"]
-                    if linked.get("asset_balance") is not None:
-                        result["asset_balance"] = linked["asset_balance"]
+                if result["assetid"] != source_assetid:
+                    raise QianjiError(
+                        "WRITE_UNCONFIRMED",
+                        "退款已生成，但退款单资产关联与原支出不一致"
+                        f"（退款单 assetid={result['assetid']}，"
+                        f"原支出 assetid={source_assetid}）；退款单不可改挂，"
+                        "请删除该退款单后重新退款",
+                        accepted_ids=[b["id"]], verified=False,
+                        retryable=False)
+                if before_balances:
+                    after_balances = self._verify_asset_deltas(
+                        before_balances, {source_assetid: amount}, [b["id"]])
+                    result["asset_balance"] = format(
+                        after_balances[source_assetid], "f")
                 return result
         raise QianjiError("WRITE_UNCONFIRMED", "退款已提交，但回拉未查到退款账单，请核查后再重试")
 
