@@ -85,15 +85,15 @@ class CreateBillTest(unittest.TestCase):
     def test_create_with_asset_deducts_and_verifies(self):
         client, server = server_client([])
         server.assets["777"] = {
-            "id": "777", "name": "招商银行信用卡", "money": "-5052.03",
+            "id": "777", "name": "招商银行信用卡", "money": "-1000.00",
             "status": "0"}
         created = client.create_bill(
             "-1", "10", "14.28", 0, "外卖午餐", asset_id="777")
         self.assertTrue(created["verified"])
         self.assertEqual(created["assetid"], "777")
         self.assertEqual(server.store[created["id"]]["assetid"], "777")
-        self.assertEqual(server.assets["777"]["money"], "-5066.31")
-        self.assertEqual(created["asset_balance"], "-5066.31")
+        self.assertEqual(server.assets["777"]["money"], "-1014.28")
+        self.assertEqual(created["asset_balance"], "-1014.28")
 
     def test_create_income_with_asset_credits(self):
         client, server = server_client([])
