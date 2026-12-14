@@ -202,17 +202,19 @@ qianji stats --month 2026-11                    # 某月收支统计
 qianji stats --from 2026-01-01 --to 2026-03-31  # 区间统计
 qianji budget --month 2026-11                   # 预算与剩余
 qianji categories                               # 分类层级
-qianji add --money 12.50 --category 餐饮        # 记一笔支出（写入后自动核验）
+qianji add --money 12.50 --category 餐饮 --book 日常收支  # 记一笔支出（写入后自动核验）
 qianji add --money 8000 --category 工资 --income --book 日常收支
-qianji add --money 99 --category 交通 --reimbursable   # 记一笔待报销支出
+qianji add --money 99 --category 交通 --reimbursable --book 日常收支  # 记一笔待报销支出
+qianji add --money 12.50 --category 餐饮 --book 日常收支 --asset 现金钱包  # 记一笔支出并挂到资产
 qianji edit --id <账单ID> --money 15.00         # 改账
+qianji edit --id <账单ID> --asset 现金钱包      # 改挂资产（--asset -1 解除关联）
 qianji delete --id <账单ID>                     # 删账（不可恢复）
 qianji refund --id <支出ID> --money 4.00        # 退款（可部分退）
 qianji reimburse --id <待报销ID> --money 99     # 报销
-qianji add --money 100 --currency USD --category 餐饮   # 外币账单：100 美元按汇率折本位币并记录原币
-qianji add --money 100 --currency USD --base-money 668 --category 餐饮  # 以实际结算额为准
+qianji add --money 100 --currency USD --category 餐饮 --book 日常收支   # 外币账单：100 美元按汇率折本位币并记录原币
+qianji add --money 100 --currency USD --base-money 668 --category 餐饮 --book 日常收支  # 以实际结算额为准
 qianji currencies                               # 币种表与汇率
-qianji import --file bills.csv                  # CSV 批量导入（见下）
+qianji import --file bills.csv --book 日常收支  # CSV 批量导入（见下）
 qianji assets                                   # 资产账户与余额
 qianji asset-add --name 现金钱包 --money 100    # 新建资产（写入后自动核验）
 qianji asset-edit --id <资产ID> --money 250     # 改资产余额/名称等
@@ -223,8 +225,8 @@ qianji batch-delete --ids <ID1,ID2>             # 批量删账（仅本人账单
 qianji savings                                  # 存钱计划（只读）
 qianji repeats                                  # 周期记账任务（只读）
 qianji installments                             # 分期计划（只读）
-qianji transfer --from <转出资产ID> --to <转入资产ID> --money 100   # 转账（--fee/--discount 可选）
-qianji repay --from <还款资产ID> --to <信用卡资产ID> --money 500        # 信用卡还款
+qianji transfer --from <转出资产ID> --to <转入资产ID> --money 100 --book 日常收支   # 转账（--fee/--discount 可选）
+qianji repay --from <还款资产ID> --to <信用卡资产ID> --money 500 --book 日常收支        # 信用卡还款
 qianji category-add --name 宠物                 # 新建支出一级分类
 qianji category-add --name 猫粮 --parent 宠物   # 新建子分类
 qianji category-edit --id <分类ID> --name 宠物用品        # 改分类
@@ -233,7 +235,7 @@ qianji tags                                     # 标签组与标签
 qianji tag-group-add --name 场景                # 新建标签组
 qianji tag-add --name 出差 --group 场景 --color "#FF0000" # 新建标签
 qianji debts                                    # 借入/借出
-qianji loan-add --name 张三 --money 1000 --direction borrow --start 2026-12-01 --end 2027-03-01  # 新建借入
+qianji loan-add --name 张三 --money 1000 --direction borrow --start 2026-12-01 --end 2027-03-01 --book 日常收支  # 新建借入
 qianji loan-finish --id <借贷ID>                # 借贷结清
 qianji search --keyword 拉面                    # 关键词搜索账单（本地）
 qianji export --file bills-out.csv              # 导出账单 CSV（本地，文件权限 0600）
@@ -248,24 +250,26 @@ qianji book-hide --book <账本ID>                # 隐藏账本（book-show 恢
 qianji book-members --book 日常收支             # 共享账本成员
 qianji saving-create --name 旅行基金 --total 3000   # 新建存钱计划（--mode fixedAmount 为定额周期型）
 qianji saving-deposit --id <计划ID> --money 100 # 存钱计划存入
-qianji repeat-create --money 9.99 --category 餐饮 --type month --values 1 --start 2027-01-01  # 新建周期记账任务（会员功能）
+qianji repeat-create --money 9.99 --category 餐饮 --type month --values 1 --start 2027-01-01 --book 日常收支  # 新建周期记账任务（会员功能）
 qianji repeat-toggle --id <任务ID>              # 周期任务开关
 qianji installment-create --asset <信用卡资产ID> --money 1200 --category 餐饮 --count 12 --start 2027-01-01  # 新建分期计划
 qianji installment-delete --id <分期ID>         # 删除分期计划
-qianji budget-set --money 3000 --month 2026-11  # 设置总预算（会员功能；--category 分类名 = 分类预算）
-qianji budget-delete --category <分类ID> --month 2026-11  # 删除一条分类预算
+qianji budget-set --money 3000 --month 2026-11 --book 日常收支  # 设置总预算（会员功能；--category 分类名 = 分类预算）
+qianji budget-delete --category <分类ID> --month 2026-11 --book 日常收支  # 删除一条分类预算
 qianji cards                                    # 用户卡片（只读；cards/card-add/card-edit 默认脱敏）
 qianji cards --show-sensitive                   # 显示完整卡号（仅 TTY + 二次确认）
 qianji advanced import-platforms                # 第三方导入平台全表（只读，服务端下发）
 qianji advanced import-template --out tpl.csv   # 获取官方 13 列导入模板（推荐写文件）
 qianji advanced import-template --raw > tpl.csv # 非 TTY stdout 必须显式 --raw
-qianji advanced import-file --file tpl.csv --pt 模板导入  # 第三方导入（确认时会显示文件/资产/平台和七牛上传提示）
+qianji advanced import-file --file tpl.csv --pt 模板导入 --book 日常收支  # 第三方导入（确认时会显示文件/资产/平台和七牛上传提示）
 qianji advanced import-delete-pack --id <包ID>  # ⚠ 删包会连带删除该包全部账单，不可恢复
 qianji login-records                            # 登录记录（只读）
 qianji profile                                  # 个人资料（只读）
 ```
 
 - 不带 `--book` = 全部账本合计；`--book 账本名或 bookid` 只看单个账本。
+- 写操作在账号有多个账本时必须显式传 `--book`；交互终端未给时会列出账本供选择，非交互未给会报 `BOOK_REQUIRED`。单账本账号可省略，例如 `qianji add --money 12.50 --category 餐饮`。
+- `add` / `edit` 的 `--asset` 可把账单挂到资产（名称或 ID）；`edit --asset -1` 解除关联。写入后会核验资产余额变动。
 - 除 `login` / `logout` 外，所有命令支持 `--json` 输出机器可读结果。
 
 CSV 导入格式（首行表头，除 date/money/category 外均可留空）：
@@ -285,7 +289,7 @@ type 可填 支出/收入/待报销；currency 给出时 money 为原币金额�
 python3 -m unittest discover -s tests -v
 ```
 
-454 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、权限边界（档位判定、普通用户目标写请求零提交断言（首次档位判断可能先发一次 `/client/init` 只读请求）、会员放行、8888 会员翻译兜底）。
+523 个离线测试（假传输层/桩客户端，不连真实账号）：签名对照、登录（密码只发 MD5）、同步分页与大整数 ID 无损、退款抵扣统计、预算参数编码、未知结构报错、CLI 口径（全账本/单账本/月份范围）、写入全家桶（记账/改账/删账/退款/报销/转账/还款/批量改删/资产与分类与标签的增删改、借贷创建与结清、本地搜索/导出/查重、分类批量建与迁移/改层级、资产与账本排序、账本隐藏、存钱计划创建与存入/删除、周期记账创建与管理、分期创建与删除、预算设置/删除的全量替换防误清，含回拉核验口径）、多账本写入选账本（非交互拒绝、交互选择、单账本免选、显式主账本、导入逐行账本）、按账本遍历拉取（-1 起拉后过滤、非主账本记账核验）、资产挂账（建账余额核验、改挂/解除、删账回滚、批量改不改 assetid、非法 asset_id 零提交）、权限边界（档位判定、普通用户目标写请求零提交断言（首次档位判断可能先发一次 `/client/init` 只读请求）、会员放行、8888 会员翻译兜底）。
 
 ## 版本规范
 

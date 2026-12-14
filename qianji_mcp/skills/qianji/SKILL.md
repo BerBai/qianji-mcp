@@ -9,7 +9,7 @@ description: >-
 metadata:
   author: "Jason Pai (@BerBai)"
   email: "jason.pai.work@gmail.com"
-  version: "1.1.1"
+  version: "1.2.0"
 ---
 
 # qianji CLI 使用手册
@@ -31,8 +31,16 @@ metadata:
    项目纪律：agent 不代输密码、不把密码写进命令行/环境变量/日志。
 3. **登录失效**：不要把写操作反复重试。提示用户先 `qianji logout`（只删本机会话，不撤销上游 token），
    再由用户 `qianji login` 重新登录。
-4. **多账本**：读命令不传 `--book` 可能覆盖全部账本；写命令不传 `--book` 会落到默认账本语义。
-   账号有多个账本且用户未指定时，必须询问目标账本并显式传 `--book`，不得自行推断。
+4. **多账本**：读命令不传 `--book` 可能覆盖全部账本。记账类写命令（`add` / `edit` /
+   `import` / `transfer` / `repay` / `loan-add` / `repeat-create` / `budget-set` /
+   `budget-delete` / `import-file` 等）在多账本账号未指定 `--book` 时，交互终端会列出
+   账本供选择，非交互直接以 `BOOK_REQUIRED` 拒绝，不再默认落主账本；单账本账号可省略。
+   少数写命令（如 `category-add`、`installment-create`）仍按默认账本，同样建议显式传
+   `--book`。账号有多个账本且用户未指定时，必须询问目标账本并显式传 `--book`，
+   不得自行推断。
+5. **付款/收款资产**：用户说明用某张卡或某个账户付款/收款时，`add` / `edit` 必须显式传
+   `--asset <资产名或 ID>` 把账单挂到该资产（`edit --asset -1` 解除关联），写入后工具
+   会核验资产余额变动。只把付款账户写进备注不算挂账，资产余额不会动。
 
 ## 3. 安全铁律
 
