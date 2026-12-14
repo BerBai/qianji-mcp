@@ -587,6 +587,33 @@ def _resolve_book_id_for_write(client, book_arg, action="记账"):
     )
 
 
+def _resolve_asset_id_for_write(client, asset_arg, no_asset=False,
+                                action="记账"):
+    """返回 (asset_id, asset_name)；账号有资产时未显式选择则拒绝静默不关联。
+
+    asset 传 "-1" 或 no_asset=true 表示显式不关联；账号无资产时返回
+    (None, None)。"""
+    if asset_arg not in (None, "") and no_asset:
+        raise QianjiError("PARAM", "asset 与 no_asset 互斥，请只选择一种")
+    if asset_arg not in (None, ""):
+        if str(asset_arg) == "-1":
+            return None, None
+        asset = _asset_by_ref(client, str(asset_arg))
+        return str(asset["id"]), str(asset.get("name"))
+    if no_asset:
+        return None, None
+    visible = [a for a in client.list_assets() if isinstance(a, dict)]
+    if not visible:
+        return None, None
+    names = "、".join(str(a.get("name")) for a in visible)
+    raise QianjiError(
+        "ASSET_REQUIRED",
+        f"{action}须选付款/收款资产：账号有 {len(visible)} 个资产（{names}），"
+        "请传 asset 指定；确需不关联资产时显式传 no_asset=true。"
+        "未指定时不会静默记成不关联资产的账单",
+    )
+
+
 def _when_from_date(date_str):
     if not date_str:
         return None
@@ -610,12 +637,9 @@ def tool_add_bill(args):
     bookid, book_name = _resolve_book_id_for_write(
         client, args.get("bookid") or args.get("book"), action="记账")
     cate = client.resolve_category(bookid, str(category), bill_type)
-    asset_id = None
-    asset_name = None
-    if args.get("asset"):
-        asset = _asset_by_ref(client, str(args["asset"]))
-        asset_id = asset["id"]
-        asset_name = asset.get("name")
+    asset_id, asset_name = _resolve_asset_id_for_write(
+        client, args.get("asset"), no_asset=bool(args.get("no_asset")),
+        action="记账")
     created = client.create_bill(
         bookid=bookid,
         cateid=str(cate["id"]),
@@ -631,6 +655,7 @@ def tool_add_bill(args):
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
     created["book_name"] = book_name
+    created["asset_linked"] = asset_id is not None
     if asset_name is not None:
         created["asset_name"] = asset_name
     return created
@@ -658,9 +683,13 @@ def tool_add_bills(args):
             raise QianjiError(
                 exc.code, f"第 {index} 笔：{exc.message}", **exc.details) from exc
         cate = client.resolve_category(bookid, str(category), bill_type)
-        asset_id = None
-        if item.get("asset"):
-            asset_id = _asset_by_ref(client, str(item["asset"]))["id"]
+        try:
+            asset_id, _asset_name = _resolve_asset_id_for_write(
+                client, item.get("asset"),
+                no_asset=bool(item.get("no_asset")), action="批量记账")
+        except QianjiError as exc:
+            raise QianjiError(
+                exc.code, f"第 {index} 笔：{exc.message}", **exc.details) from exc
         specs.append({
             "bookid": bookid, "cateid": str(cate["id"]), "money": str(money),
             "bill_type": bill_type, "remark": str(item.get("remark", "")),
@@ -1628,7 +1657,7 @@ TOOLS = [
     },
     {
         "name": "qianji_add_bill",
-        "description": "记一笔普通账单（写入）。money 金额（最多两位小数），category 分类名或 ID，type 0=支出（默认）/1=收入，bookid/book 可填账本名或 ID（账号有多个账本时必填），remark 备注，date 可选 YYYY-MM-DD（缺省今天）。asset 可填付款/收款资产名或 ID：给出时支出从该资产扣款、收入入该资产，并核验余额变动；不给则不关联资产。currency 给出原币币种（如 USD）时 money 为原币金额，自动按币种表汇率折本位币并记录原币；base_money 可显式指定实际本位币金额覆盖折算。写入后自动回拉核验，核验通过才返回成功",
+        "description": "记一笔普通账单（写入）。money 金额（最多两位小数），category 分类名或 ID，type 0=支出（默认）/1=收入，bookid/book 可填账本名或 ID（账号有多个账本时必填），remark 备注，date 可选 YYYY-MM-DD（缺省今天）。asset 填付款/收款资产名或 ID（账号有资产时必填）：支出从该资产扣款、收入入该资产，并核验余额变动；确需不关联资产时显式传 no_asset=true，未指定会以 ASSET_REQUIRED 拒绝。currency 给出原币币种（如 USD）时 money 为原币金额，自动按币种表汇率折本位币并记录原币；base_money 可显式指定实际本位币金额覆盖折算。写入后自动回拉核验，核验通过才返回成功",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1643,6 +1672,7 @@ TOOLS = [
                 "base_money": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "asset": {"type": "string"},
+                "no_asset": {"type": "boolean"},
             },
             "required": ["money", "category"],
         },
@@ -1650,7 +1680,7 @@ TOOLS = [
     },
     {
         "name": "qianji_add_bills",
-        "description": "批量记账（写入）：bills 数组一次提交，每项字段同 qianji_add_bill（money/category 必填；book/bookid 在账号有多个账本时必填）。全部校验通过才提交，逐笔回拉核验",
+        "description": "批量记账（写入）：bills 数组一次提交，每项字段同 qianji_add_bill（money/category 必填；book/bookid 在账号有多个账本时必填；asset 在账号有资产时必填，确需不关联时传 no_asset=true）。全部校验通过才提交，逐笔回拉核验",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1670,6 +1700,7 @@ TOOLS = [
                             "base_money": {"type": "string"},
                             "tags": {"type": "array", "items": {"type": "string"}},
                             "asset": {"type": "string"},
+                            "no_asset": {"type": "boolean"},
                         },
                         "required": ["money", "category"],
                     },

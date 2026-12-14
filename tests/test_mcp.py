@@ -901,6 +901,10 @@ class WriteBookStubClient:
     def book_list(self, include_hidden=False):
         return list(self.books)
 
+    def list_assets(self, include_hidden=False):
+        return [{"id": "a1", "name": "现金", "money": "10"},
+                {"id": "a2", "name": "招商银行信用卡", "money": "-100"}]
+
     def resolve_category(self, bookid, category, bill_type):
         return {"id": "10", "name": str(category), "type": bill_type}
 
@@ -933,16 +937,61 @@ class McpBookSelectionWriteTest(unittest.TestCase):
         self.assertIn("副账本", ctx.exception.message)
         self.assertIsNone(self.stub.created)
 
+    def test_add_bill_without_asset_is_refused(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bill({
+                "money": "1.00", "category": "餐饮", "book": "主账本"})
+        self.assertEqual(ctx.exception.code, "ASSET_REQUIRED")
+        self.assertIn("招商银行信用卡", ctx.exception.message)
+        self.assertIn("no_asset=true", ctx.exception.message)
+        self.assertIsNone(self.stub.created)
+
+    def test_add_bill_with_asset_links_and_echoes(self):
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "book": "主账本",
+            "asset": "招商银行信用卡"})
+        self.assertTrue(out["asset_linked"])
+        self.assertEqual(out["asset_name"], "招商银行信用卡")
+        self.assertEqual(self.stub.created["asset_id"], "a2")
+
+    def test_add_bill_no_asset_is_explicit(self):
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "book": "主账本",
+            "no_asset": True})
+        self.assertFalse(out["asset_linked"])
+        self.assertIsNone(self.stub.created["asset_id"])
+
+    def test_add_bill_asset_and_no_asset_are_mutually_exclusive(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bill({
+                "money": "1.00", "category": "餐饮", "book": "主账本",
+                "asset": "现金", "no_asset": True})
+        self.assertEqual(ctx.exception.code, "PARAM")
+        self.assertIsNone(self.stub.created)
+
+    def test_add_bills_missing_item_asset_names_position(self):
+        with self.assertRaises(QianjiError) as ctx:
+            mcp_server.tool_add_bills({"bills": [
+                {"money": "1.00", "category": "餐饮", "book": "主账本",
+                 "asset": "现金"},
+                {"money": "2.00", "category": "餐饮", "book": "主账本"},
+            ]})
+        self.assertEqual(ctx.exception.code, "ASSET_REQUIRED")
+        self.assertIn("第 2 笔", ctx.exception.message)
+        self.assertIsNone(self.stub.created)
+
     def test_add_bill_explicit_book_name_returns_book_name(self):
         out = mcp_server.tool_add_bill({
-            "money": "1.00", "category": "餐饮", "book": "副账本"})
+            "money": "1.00", "category": "餐饮", "book": "副账本",
+            "no_asset": True})
         self.assertEqual(out["bookid"], "42")
         self.assertEqual(out["book_name"], "副账本")
         self.assertEqual(self.stub.created["bookid"], "42")
 
     def test_add_bill_single_book_and_explicit_minus_one(self):
         self.stub.books = [{"bookid": "7", "name": "唯一账本"}]
-        out = mcp_server.tool_add_bill({"money": "1.00", "category": "餐饮"})
+        out = mcp_server.tool_add_bill({
+            "money": "1.00", "category": "餐饮", "no_asset": True})
         self.assertEqual(out["bookid"], "7")
         self.assertEqual(out["book_name"], "唯一账本")
 
@@ -951,14 +1000,16 @@ class McpBookSelectionWriteTest(unittest.TestCase):
             {"bookid": "42", "name": "副账本"},
         ]
         out = mcp_server.tool_add_bill({
-            "money": "1.00", "category": "餐饮", "book": "-1"})
+            "money": "1.00", "category": "餐饮", "book": "-1",
+            "no_asset": True})
         self.assertEqual(out["bookid"], "-1")
         self.assertEqual(out["book_name"], "主账本")
 
     def test_add_bills_missing_item_book_names_position_and_creates_nothing(self):
         with self.assertRaises(QianjiError) as ctx:
             mcp_server.tool_add_bills({"bills": [
-                {"money": "1.00", "category": "餐饮", "book": "主账本"},
+                {"money": "1.00", "category": "餐饮", "book": "主账本",
+                 "no_asset": True},
                 {"money": "2.00", "category": "餐饮"},
             ]})
         self.assertEqual(ctx.exception.code, "BOOK_REQUIRED")

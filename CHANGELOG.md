@@ -20,11 +20,13 @@ Release 说明必须来自本文件对应版本的小节（缺失时 release wor
 ### Changed
 
 - 多账本账号的记账类写操作（`add` / `import` / `transfer` 等）非交互未指定账本时以 `BOOK_REQUIRED` 拒绝，不再默认落主账本；自动化脚本须显式传 `--book`（MCP 写 handler 同步要求 `book`/`bookid`，MCP 本身仍只读）。
+- 账号有资产时，记账类写操作（`add` / `import` / `repeat-create`）未指定付款/收款资产以 `ASSET_REQUIRED` 拒绝，不再静默记成不关联资产的账单；交互终端会列出资产供选择，确需不关联时显式传 `--no-asset`（MCP 写 handler 同步要求 `asset` 或 `no_asset=true`）。`import` 新增逐行 `asset` 列与默认 `--asset`。
 
 ### Fixed
 
 - 按账本拉取账单改为从 `-1` 完整遍历后按账本过滤，修复直拉非主账本被服务端回 `wrong page` 的问题。
 - 修复此前建账 `assetid` 写死 `-1`、备注写入付款账户但实际未挂资产的问题。
+- 退款单补挂原支出资产：服务端生成的退款单不继承原支出的 `assetid`，退款后自动补挂回同一资产并核验余额回补（退款关联 `refundsid` 不变）；退款单可经 `edit --asset` 改挂/解除，其余字段仍不可编辑。
 
 ## [1.1.1] - 2026-12-08
 

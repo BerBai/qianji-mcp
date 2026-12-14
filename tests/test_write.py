@@ -317,7 +317,8 @@ class FakeServer:
             if aid == "-1":
                 return None, Decimal("0")
             amount = Decimal(str(bill["money"]))
-            return aid, (amount if str(bill.get("type")) == "1" else -amount)
+            return aid, (amount if str(bill.get("type")) in ("1", "20")
+                         else -amount)
 
         old_aid, old_c = contrib(old_bill)
         new_aid, new_c = contrib(new_bill)
@@ -356,13 +357,13 @@ class FakeServer:
                         src["money"] = str(Decimal(str(src["money"])) - stored_amt - abs(adj))
                     if dst is not None:
                         dst["money"] = str(Decimal(str(dst["money"])) + stored_amt)
-                elif str(bill.get("type")) in ("0", "1", "5") and \
+                elif str(bill.get("type")) in ("0", "1", "5", "20") and \
                         not self.skip_asset_balance:
                     self._apply_bill_balance(old_bill, bill)
             for bid in bills.get("dellist", []):
                 old_bill = self.store.pop(str(bid), None)
                 if old_bill is not None and \
-                        str(old_bill.get("type")) in ("0", "1", "5") and \
+                        str(old_bill.get("type")) in ("0", "1", "5", "20") and \
                         not self.skip_asset_balance:
                     self._apply_bill_balance(old_bill, None)
                 result["del_ids"].append(str(bid))
@@ -465,7 +466,7 @@ class FakeServer:
             for bid in json.loads(form["billIds"][0]):
                 old_bill = self.store.pop(str(bid), None)
                 if old_bill is not None and \
-                        str(old_bill.get("type")) in ("0", "1", "5") and \
+                        str(old_bill.get("type")) in ("0", "1", "5", "20") and \
                         not self.skip_asset_balance:
                     self._apply_bill_balance(old_bill, None)
             return json.dumps({"ec": 200, "data": {}})
@@ -1316,6 +1317,34 @@ class RefundReimburseTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "REFUND_AMOUNT")
         out2 = client.create_refund(PLAIN_BILL["id"], "15.00")
         self.assertTrue(out2["verified"])
+
+    def test_refund_links_back_to_source_asset(self):
+        # 服务端退款单不继承原支出的 assetid；客户端须补挂回原资产
+        # 并核验余额回补，退款关联 refundsid 不变。
+        bill = dict(PLAIN_BILL, assetid="777")
+        client, server = server_client([bill])
+        server.assets["777"] = {
+            "id": "777", "name": "现金钱包", "money": "80.00", "status": "0"}
+        out = client.create_refund(bill["id"], "5.00")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["assetid"], "777")
+        self.assertEqual(out["asset_balance"], "85.00")
+        self.assertEqual(server.store[out["id"]]["assetid"], "777")
+        self.assertEqual(
+            server.store[out["id"]]["extra"]["refundsid"], bill["id"])
+        self.assertEqual(server.assets["777"]["money"], "85.00")
+
+        # 退款单只允许改资产关联：解除后余额回退，再补挂恢复。
+        unlinked = client.update_bill(out["id"], asset_id="-1")
+        self.assertEqual(unlinked["assetid"], "-1")
+        self.assertEqual(server.assets["777"]["money"], "80.00")
+        relinked = client.update_bill(out["id"], asset_id="777")
+        self.assertEqual(relinked["assetid"], "777")
+        self.assertEqual(relinked["asset_balance"], "85.00")
+        with self.assertRaises(QianjiError) as ctx:
+            client.update_bill(out["id"], money="6.00")
+        self.assertEqual(ctx.exception.code, "WRITE_SCENARIO")
+        self.assertEqual(server.store[out["id"]]["money"], "5.00")
 
     def test_refund_income_refused(self):
         bill = dict(PLAIN_BILL, type="1")

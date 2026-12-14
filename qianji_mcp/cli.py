@@ -605,6 +605,86 @@ def resolve_book_for_write(client, book_arg, args=None, action="记账"):
     raise QianjiError("BOOK_REQUIRED", _book_required_message(visible, action))
 
 
+def _asset_required_message(visible, action):
+    names = "、".join(str(a.get("name")) for a in visible)
+    return (
+        f"{action}须选付款/收款资产：账号有 {len(visible)} 个资产（{names}），"
+        "请用 --asset <资产名或ID> 指定；确需不关联资产时显式传 --no-asset。"
+        "未指定时不会静默记成不关联资产的账单"
+    )
+
+
+def _choice_asset(visible, value):
+    """Match an interactive answer by asset id, exact name, then 1-based index."""
+    for asset in visible:
+        if str(asset.get("id")) == value:
+            return asset
+    named = [a for a in visible if a.get("name") == value]
+    if len(named) == 1:
+        return named[0]
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 1 <= index <= len(visible):
+        return visible[index - 1]
+    return None
+
+
+def _select_visible_asset(visible, action):
+    print(f"{action}须选择付款/收款资产（共 {len(visible)} 个）：", file=sys.stderr)
+    print("  0. 不关联资产（资产余额不变动）", file=sys.stderr)
+    for index, asset in enumerate(visible, start=1):
+        print(
+            f"  {index}. {_clean_for_terminal(asset.get('name'))}"
+            f"（id={_clean_for_terminal(asset.get('id'), 40)}，"
+            f"余额 {_clean_for_terminal(asset.get('money'), 40)}）",
+            file=sys.stderr,
+        )
+    for _attempt in range(3):
+        print(
+            "请输入序号、资产名或资产 ID：",
+            end="", file=sys.stderr, flush=True,
+        )
+        try:
+            answer = input()
+        except (EOFError, KeyboardInterrupt):
+            raise QianjiError(
+                "ASSET_REQUIRED", _asset_required_message(visible, action)) from None
+        value = answer.strip()
+        if value == "0":
+            return None, None
+        if value:
+            asset = _choice_asset(visible, value)
+            if asset is not None:
+                return str(asset.get("id")), str(asset.get("name"))
+        print("无效选择，请重试。", file=sys.stderr)
+    raise QianjiError("ASSET_REQUIRED", _asset_required_message(visible, action))
+
+
+def resolve_asset_for_write(client, asset_arg, no_asset=False, args=None,
+                            action="记账"):
+    """返回 (asset_id, asset_name)；账号有资产时未显式选择则拒绝静默不关联。
+
+    --asset -1 与 --no-asset 都表示显式不关联（返回 (None, None)）；
+    账号没有任何资产时无可关联，同样返回 (None, None)。"""
+    if asset_arg not in (None, "") and no_asset:
+        raise QianjiError("PARAM", "--asset 与 --no-asset 互斥，请只选择一种")
+    if asset_arg not in (None, ""):
+        if str(asset_arg) == "-1":
+            return None, None
+        asset = _resolve_asset(client, asset_arg)
+        return str(asset["id"]), str(asset.get("name"))
+    if no_asset:
+        return None, None
+    visible = [a for a in client.list_assets() if isinstance(a, dict)]
+    if not visible:
+        return None, None
+    if _is_interactive() and not getattr(args, "json", False):
+        return _select_visible_asset(visible, action)
+    raise QianjiError("ASSET_REQUIRED", _asset_required_message(visible, action))
+
+
 def _book_scope_label(books_used):
     unique = []
     for bookid, name in books_used:
@@ -1061,12 +1141,9 @@ def cmd_add(client, args):
         except ValueError:
             raise QianjiError("PERIOD", f"日期格式应为 YYYY-MM-DD：{args.date}")
         when = int(d.replace(hour=12, tzinfo=tz).timestamp())
-    asset_id = None
-    asset_name = None
-    if getattr(args, "asset", None):
-        asset = _resolve_asset(client, args.asset)
-        asset_id = asset["id"]
-        asset_name = asset.get("name")
+    asset_id, asset_name = resolve_asset_for_write(
+        client, getattr(args, "asset", None),
+        no_asset=getattr(args, "no_asset", False), args=args, action="记账")
     created = client.create_bill(
         bookid=bookid, cateid=str(cate["id"]), money=args.money,
         bill_type=bill_type, remark=args.remark or "", when=when,
@@ -1078,6 +1155,7 @@ def cmd_add(client, args):
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
     created["book_name"] = book_name
+    created["asset_linked"] = asset_id is not None
     if asset_name is not None:
         created["asset_name"] = asset_name
     label = "收入" if bill_type == 1 else "支出"
@@ -1086,11 +1164,12 @@ def cmd_add(client, args):
                       f"（折 {created['money']} 元）")
     else:
         money_desc = f"{created['money']} 元"
-    asset_desc = ""
     if asset_name is not None:
         asset_desc = f"｜资产 {asset_name}"
         if created.get("asset_balance") is not None:
             asset_desc += f"（余额 {created['asset_balance']}）"
+    else:
+        asset_desc = "｜未关联资产（资产余额不变动）"
     human = (f"已记账并核验通过：{label} {money_desc}"
              f"｜分类 {cate.get('name')}｜{_book_scope_label([(bookid, book_name)])}"
              f"{asset_desc}"
@@ -1211,6 +1290,9 @@ def cmd_import(client, args):
         specs, errors, books_used = [], [], []
         default_book = None
         default_resolved = False
+        default_asset = None
+        default_asset_resolved = False
+        asset_cache = {}
         with _open_import_input(args.file, text=True) as fh:
             reader = csv_mod.DictReader(fh)
             fields = set(reader.fieldnames or [])
@@ -1249,16 +1331,31 @@ def cmd_import(client, args):
                         raise QianjiError("MONEY", "缺少 money 列值")
                     currency = str(row.get("currency") or "").strip() or None
                     base_money = str(row.get("base_money") or "").strip() or None
+                    row_asset = str(row.get("asset") or "").strip()
+                    if row_asset:
+                        if row_asset not in asset_cache:
+                            asset_cache[row_asset] = resolve_asset_for_write(
+                                client, row_asset, args=args, action="导入")
+                        asset_id, _asset_name = asset_cache[row_asset]
+                    else:
+                        if not default_asset_resolved:
+                            default_asset = resolve_asset_for_write(
+                                client, getattr(args, "asset", None),
+                                no_asset=getattr(args, "no_asset", False),
+                                args=args, action="导入")
+                            default_asset_resolved = True
+                        asset_id, _asset_name = default_asset
                     specs.append({
                         "bookid": bookid, "cateid": str(cate["id"]), "money": money,
                         "bill_type": bill_type,
                         "remark": str(row.get("remark") or "").strip(),
                         "when": _date_when(str(row.get("date") or "").strip() or None),
                         "currency": currency, "base_money": base_money,
+                        "asset_id": asset_id,
                     })
                     books_used.append((bookid, book_name))
                 except QianjiError as exc:
-                    if exc.code == "BOOK_REQUIRED":
+                    if exc.code in ("BOOK_REQUIRED", "ASSET_REQUIRED"):
                         raise
                     errors.append(f"第 {i} 行：{exc}")
     except UnicodeDecodeError as exc:
@@ -1663,7 +1760,18 @@ def cmd_loan_finish(client, args):
 def cmd_refund(client, args):
     out = client.create_refund(args.id, args.money, remark=args.remark,
                                when=_date_when(args.date))
-    emit(args, out, f"已退款并核验通过：{out['money']} 元｜退款账单 ID {out['id']}")
+    asset_desc = ""
+    if str(out.get("assetid") or "-1") != "-1":
+        try:
+            asset_name = _resolve_asset(client, out["assetid"]).get("name")
+        except QianjiError:
+            asset_name = out["assetid"]
+        out["asset_name"] = asset_name
+        asset_desc = f"｜资产 {asset_name}"
+        if out.get("asset_balance") is not None:
+            asset_desc += f"（余额 {out['asset_balance']}）"
+    emit(args, out,
+         f"已退款并核验通过：{out['money']} 元{asset_desc}｜退款账单 ID {out['id']}")
     return 0
 
 
@@ -2012,13 +2120,19 @@ def cmd_repeat_create(client, args):
         raise QianjiError("PARAM", "--values 须为逗号分隔的整数（如 1 或 1,3）")
     if not values:
         raise QianjiError("PARAM", "--values 须为逗号分隔的整数（如 1 或 1,3）")
+    from_asset_id, from_asset_name = resolve_asset_for_write(
+        client, getattr(args, "from_asset", None),
+        no_asset=getattr(args, "no_asset", False), args=args,
+        action="新建周期记账任务")
     out = client.create_repeat_task(
         bookid=bookid, cateid=str(cate["id"]), money=args.money,
         repeat_type=args.type, repeat_values=values,
         start_date=args.start, bill_type=bill_type,
-        remark=args.remark, from_asset_id=args.from_asset,
+        remark=args.remark, from_asset_id=from_asset_id,
         target_asset_id=args.target_asset, end_date=args.end_date,
         end_count=args.end_count)
+    if from_asset_name is not None:
+        out["from_asset_name"] = from_asset_name
     out["book_name"] = book_name
     emit(args, out,
          f"已新建周期记账任务并核验通过：{out.get('id')}｜{args.type} {values}"
@@ -2674,12 +2788,15 @@ def build_parser():
     sp.add_argument("--currency", help="原币币种（如 USD）；给出时 --money 为原币金额，自动按汇率折本位币")
     sp.add_argument("--base-money", help="实际本位币金额（如银行卡结算额），覆盖汇率折算")
     sp.add_argument("--tags", help="标签 ID，逗号分隔（写进 extra.tags）")
-    sp.add_argument("--asset", help="付款/收款资产名称或 ID（给出时支出从该资产扣款、收入入该资产，并核验余额变动；不给则不关联资产）")
+    sp.add_argument("--asset", help="付款/收款资产名称或 ID（账号有资产时必填：支出从该资产扣款、收入入该资产，并核验余额变动；交互终端未给时会列出资产供选择）")
+    sp.add_argument("--no-asset", action="store_true", help="显式不关联资产（资产余额不变动；与 --asset 互斥）")
     sp.set_defaults(fn=cmd_add)
 
-    sp = sub.add_parser("import", help="从 CSV 批量导入账单（列：date,type,money,category,remark,currency,base_money,book）")
+    sp = sub.add_parser("import", help="从 CSV 批量导入账单（列：date,type,money,category,remark,currency,base_money,book,asset）")
     sp.add_argument("--file", required=True, help="CSV 文件路径")
     sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；行内 book 列优先；交互终端未给时会列出账本供选择）")
+    sp.add_argument("--asset", help="默认付款/收款资产名称或 ID（行内 asset 列优先；账号有资产时每行都须有资产）")
+    sp.add_argument("--no-asset", action="store_true", help="显式不关联资产（行内 asset 列仍优先；与 --asset 互斥）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_import)
 
@@ -3084,7 +3201,8 @@ def build_parser():
                     help="周期值，逗号分隔整数（如每月 1 号填 1、每周一和周三填 1,3）")
     sp.add_argument("--start", required=True, help="开始执行日期 YYYY-MM-DD")
     sp.add_argument("--remark", help="备注")
-    sp.add_argument("--from-asset", help="付款资产 ID（可选）")
+    sp.add_argument("--from-asset", help="付款/收款资产名称或 ID（账号有资产时必填；生成的账单将挂到该资产）")
+    sp.add_argument("--no-asset", action="store_true", help="显式不关联资产（生成的账单不挂资产；与 --from-asset 互斥）")
     sp.add_argument("--target-asset", help="收款资产 ID（可选）")
     sp.add_argument("--end-date", help="结束日期 YYYY-MM-DD（可选）")
     sp.add_argument("--end-count", type=int, help="执行次数上限（可选）")
