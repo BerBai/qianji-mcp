@@ -876,12 +876,14 @@ class QianjiClient:
         data = self.call("/book/list", {"t": -1 if include_hidden else 1})
         return require_list(data, "list")
 
-    def sync_pull_all(self, bookid="-1"):
-        """全量拉取一个账本的账单与分类：游标分页走完才返回，失败不返回半成品。"""
+    def _sync_pull(self, bookid="-1", raw=False):
+        """按服务端状态机完整遍历；非 -1 目标只在遍历结束后过滤账单。"""
+        target_bookid = str(bookid)
         bills = {}
         categories = {}
         deletes = []
-        cur_bookid, pageoffset, pagesign = str(bookid), 0, ""
+        # 服务端分页状态机要求从 -1 起拉；目标账本只用于返回前过滤 bills。
+        cur_bookid, pageoffset, pagesign = "-1", 0, ""
         lasttimes = "0"
         seen = set()
         complete = False
@@ -929,17 +931,25 @@ class QianjiClient:
                 raise QianjiError(
                     "PAGINATION_LIMIT",
                     f"同步超过最大页数 {SYNC_MAX_PAGES}，已中止")
-            for raw in changes:
-                b = normalize_bill(raw)
-                bills[b["id"]] = b
+            for record in changes:
+                if raw:
+                    bills[str(record.get("id"))] = record
+                else:
+                    b = normalize_bill(record)
+                    bills[b["id"]] = b
             for did in data["deletes"]:
-                if not str(did).lstrip("-").isdigit():
+                if not raw and not str(did).lstrip("-").isdigit():
                     raise QianjiError("SYNC_DELETE", "删除记录 ID 无效")
                 deletes.append(str(did))
                 bills.pop(str(did), None)
-            for raw in page_categories:
-                c = normalize_category(raw)
-                categories[c["bookid"] + ":" + c["id"]] = c
+            for record in page_categories:
+                if raw:
+                    categories[
+                        str(record.get("bookid")) + ":" + str(record.get("id"))
+                    ] = record
+                else:
+                    c = normalize_category(record)
+                    categories[c["bookid"] + ":" + c["id"]] = c
             if str(data["hasmore"]) == "0":
                 lt = data.get("lasttimes")
                 if not isinstance(lt, dict):
@@ -952,85 +962,39 @@ class QianjiClient:
             pagesign = str(data["pagesign"])
         if not complete:
             raise QianjiError("PAGINATION_LIMIT", "同步超过页数上限，已中止")
-        return {
-            "bills": list(bills.values()),
+        pulled_bills = list(bills.values())
+        if target_bookid != "-1":
+            pulled_bills = [
+                b for b in pulled_bills
+                if str(b.get("bookid")) == target_bookid
+            ]
+        result = {
+            "bills": pulled_bills,
             "categories": list(categories.values()),
             "deletes": deletes,
-            "cursors": cursors,
         }
+        if not raw:
+            result["cursors"] = cursors
+        return result
+
+    def sync_pull_all(self, bookid="-1"):
+        """全量拉取账单与分类：游标分页走完才返回，失败不返回半成品。
+
+        服务端要求分页遍历从 bookid=-1 开始。bookid=-1 返回全部账本的
+        账单；传入其他账本时仍完整遍历，返回前只把 bills 过滤为该账本。
+        categories 与 deletes 保持遍历原样返回，供调用方按
+        (bookid,id) 取分类、按账单 id 应用删除。
+        """
+        return self._sync_pull(bookid, raw=False)
 
     def sync_pull_raw(self, bookid="-1"):
-        """与 sync_pull_all 相同的拉取与游标纪律，但返回未归一化的原始记录（改账需要原样回填）。"""
-        bills, categories, deletes = {}, {}, []
-        cur_bookid, pageoffset, pagesign = str(bookid), 0, ""
-        lasttimes = "0"
-        seen = set()
-        complete = False
-        total_records = 0
-        total_bytes = 0
-        for page_no in range(1, SYNC_MAX_PAGES + 1):
-            key = json.dumps([cur_bookid, pageoffset, pagesign])
-            if key in seen:
-                raise QianjiError("SYNC_STALLED", "同步游标没有前进，已中止")
-            seen.add(key)
-            data = self.call(
-                "/syncv2/pull",
-                {
-                    "bookid": cur_bookid,
-                    "pageoffset": pageoffset,
-                    "pagesign": pagesign,
-                    "lasttimes": lasttimes,
-                },
-            )
-            if (
-                not isinstance(data, dict)
-                or str(data.get("hasmore")) not in ("0", "1")
-                or data.get("bookid") is None
-                or not isinstance(data.get("deletes"), list)
-            ):
-                raise QianjiError("SYNC_STRUCTURE", "同步响应结构异常")
-            changes = require_list(data, "changes")
-            page_categories = (require_list(data, "categories")
-                               if data.get("categories") is not None else [])
-            page_records = len(changes) + len(data["deletes"]) + len(page_categories)
-            page_bytes = len(json.dumps(
-                data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            total_records += page_records
-            total_bytes += page_bytes
-            if total_records > SYNC_MAX_RECORDS:
-                raise QianjiError(
-                    "PAGINATION_LIMIT",
-                    f"同步记录超过总条数上限 {SYNC_MAX_RECORDS}，已中止")
-            if total_bytes > SYNC_MAX_BYTES:
-                raise QianjiError(
-                    "PAGINATION_LIMIT",
-                    f"同步响应超过总字节上限 {SYNC_MAX_BYTES}，已中止")
-            if page_no >= SYNC_MAX_PAGES and str(data["hasmore"]) != "0":
-                raise QianjiError(
-                    "PAGINATION_LIMIT",
-                    f"同步超过最大页数 {SYNC_MAX_PAGES}，已中止")
-            for raw in changes:
-                bills[str(raw.get("id"))] = raw
-            for did in data["deletes"]:
-                deletes.append(str(did))
-                bills.pop(str(did), None)
-            for raw in page_categories:
-                categories[str(raw.get("bookid")) + ":" + str(raw.get("id"))] = raw
-            if str(data["hasmore"]) == "0":
-                if not isinstance(data.get("lasttimes"), dict):
-                    raise QianjiError("SYNC_CURSOR", "同步缺少最终增量游标")
-                complete = True
-                break
-            cur_bookid = str(data["bookid"])
-            pageoffset = int(data["pageoffset"])
-            pagesign = str(data["pagesign"])
-        if not complete:
-            raise QianjiError("PAGINATION_LIMIT", "同步超过页数上限，已中止")
-        return {
-            "bills": list(bills.values()),
-            "categories": list(categories.values()),
-            "deletes": deletes,
-        }
+        """与 sync_pull_all 相同的遍历与过滤口径，但返回未归一化的原始记录。
+
+        遍历同样从 bookid=-1 开始；非 -1 目标只在返回前过滤 bills，
+        categories 与 deletes 保持遍历原样，返回形状仍为 bills/categories/
+        deletes（不含 cursors）。改账可直接用原始记录回填。
+        """
+        return self._sync_pull(bookid, raw=True)
 
     # ---------- 写入：新建普通账单（唯一开放的写路径） ----------
     @staticmethod
@@ -1094,11 +1058,15 @@ class QianjiClient:
 
     # ---------- 写入：新建账单（单笔/批量/外币） ----------
     def _prepare_bill(self, bookid, cateid, money, bill_type=0, remark="",
-                      when=None, currency=None, base_money=None, tags=None):
+                      when=None, currency=None, base_money=None, tags=None,
+                      asset_id=None):
         """校验并组装一笔账单的提交规格；外币时 money 为原币金额，
         规格里的 amount 为换算后的本位币金额，curr 记录原币信息。
         tags 为标签 ID 列表（字符串数组，2026-12-03 第七轮实测：新建项
-        extra 写 {"tags": [...]} 即落库）。"""
+        extra 写 {"tags": [...]} 即落库）。
+        asset_id 为付款/收款资产 ID：给出时账单 assetid 挂到该资产
+        （支出扣款、收入入账，余额由服务端随 syncall 调整并在提交后
+        核验）；缺省 -1 表示不关联资产。"""
         from decimal import Decimal, InvalidOperation
 
         try:
@@ -1134,11 +1102,14 @@ class QianjiClient:
                 raise QianjiError("PARAM", "tags 须为标签 ID 列表")
             tag_ids = [str(t) for t in tags]
             self._check_tag_count(tag_ids)
+        assetid = "-1" if asset_id is None else str(asset_id)
+        if not assetid.lstrip("-").isdigit():
+            raise QianjiError("PARAM", "asset_id 必须是数字资产 ID")
         return {
             "bookid": str(bookid), "cateid": str(cateid), "amount": stored,
             "bill_type": bill_type, "remark": remark or "",
             "ts": int(when) if when is not None else int(time.time()),
-            "curr": curr, "tags": tag_ids,
+            "curr": curr, "tags": tag_ids, "assetid": assetid,
         }
 
     def _bill_json(self, spec, bill_id, now):
@@ -1154,7 +1125,7 @@ class QianjiClient:
             ("remark", spec["remark"], "str"),
             ("status", "2", "num"),
             ("cateid", spec["cateid"], "num"),
-            ("assetid", "-1", "num"),
+            ("assetid", spec.get("assetid", "-1"), "num"),
             ("fromid", "-1", "num"),
             ("targetid", "-1", "num"),
             ("createtime", str(now), "num"),
@@ -1184,6 +1155,47 @@ class QianjiClient:
             parts.append(extra + "}")
         return "{" + ",".join(parts) + "}"
 
+    # ---------- 资产余额核验（账单挂资产时） ----------
+    def _asset_balances(self, asset_ids):
+        """取指定资产的当前余额 {id: Decimal}；资产不存在直接报错。"""
+        from decimal import Decimal, InvalidOperation
+
+        wanted = [str(a) for a in asset_ids if str(a) != "-1"]
+        if not wanted:
+            return {}
+        assets = {a["id"]: a for a in self.list_assets(include_hidden=True)}
+        balances = {}
+        for aid in wanted:
+            if aid not in assets:
+                raise QianjiError("ASSET_NOT_FOUND", f"资产不存在：{aid}")
+            try:
+                balances[aid] = Decimal(str(assets[aid].get("money")))
+            except (InvalidOperation, TypeError, ValueError):
+                raise QianjiError("ASSET", f"资产 {aid} 余额无效")
+        return balances
+
+    @staticmethod
+    def _bill_contribution(bill_type, amount):
+        """一笔账单对所挂资产余额的贡献：支出/待报销为负，收入为正。"""
+        return amount if int(bill_type) == 1 else -amount
+
+    def _verify_asset_deltas(self, before, expected, accepted_ids):
+        """核验资产余额变动与预期一致；返回变动后的余额表。"""
+        after = self._asset_balances(list(before))
+        problems = []
+        for aid, delta in expected.items():
+            if after.get(aid) != before[aid] + delta:
+                problems.append(
+                    f"资产 {aid} 余额 {after.get(aid)} ≠ 预期 "
+                    f"{before[aid] + delta}（变动前 {before[aid]}）")
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                "账单已落账，但资产余额变动与预期不一致，请核查："
+                + "；".join(problems),
+                accepted_ids=list(accepted_ids), retryable=False)
+        return after
+
     def _submit_bills(self, specs, verify=True):
         """一批账单一次 changelist 提交；成功标准：new_ids 覆盖全部新 ID、
         无冲突，且逐笔回拉逐字段一致（含外币 curr）。
@@ -1191,7 +1203,11 @@ class QianjiClient:
         部分接受不是整批拒绝：只要上游已接受任一 ID，就抛
         ``WRITE_PARTIAL_UNCONFIRMED`` 并携带 accepted/missing/conflicted
         ID。调用方不得整批重试，否则会重复创建已接受账单。
+        规格带 assetid 时，提交前先取资产余额（顺带校验资产存在），
+        回拉核验通过后再核对余额变动（支出扣款、收入入账）。
         """
+        asset_ids = [spec.get("assetid", "-1") for spec in specs]
+        before_balances = self._asset_balances(asset_ids)
         now = int(time.time())
         ids = [self.new_bill_id() for _ in specs]
         payload = '{"bills":{"changelist":[' + ",".join(
@@ -1270,6 +1286,7 @@ class QianjiClient:
                 "id": bid, "bookid": spec["bookid"], "cateid": spec["cateid"],
                 "type": spec["bill_type"], "money": format(spec["amount"], "f"),
                 "remark": spec["remark"], "time": spec["ts"],
+                "assetid": str(spec.get("assetid", "-1")),
             }
             if spec.get("curr"):
                 row["currency"] = spec["curr"]["ss"]
@@ -1297,8 +1314,23 @@ class QianjiClient:
                     "回拉到的账单字段与写入不一致：" + "；".join(problems),
                     accepted_ids=list(ids), retryable=False)
             row["verified"] = True
+            row["assetid"] = str(spec.get("assetid", "-1"))
             if spec.get("tags") is not None:
                 row["tags"] = list(spec["tags"])
+        if before_balances:
+            expected = {}
+            for spec in specs:
+                aid = str(spec.get("assetid", "-1"))
+                if aid == "-1":
+                    continue
+                expected[aid] = expected.get(aid, 0) + self._bill_contribution(
+                    spec["bill_type"], spec["amount"])
+            after_balances = self._verify_asset_deltas(
+                before_balances, expected, ids)
+            for spec, row in zip(specs, created):
+                aid = str(spec.get("assetid", "-1"))
+                if aid != "-1":
+                    row["asset_balance"] = format(after_balances[aid], "f")
         return created
 
     def _pull_submitted_bills(self, specs, ids):
@@ -1342,6 +1374,11 @@ class QianjiClient:
                 str(bill.get("cateid")) != str(spec["cateid"]):
             problems.append(
                 f"cateid={bill.get('cateid')} ≠ {spec['cateid']}")
+        # 服务端对 assetid=-1 的账单不回该字段，缺失按 -1 理解。
+        got_assetid = str(bill.get("assetid") or "-1")
+        if got_assetid != str(spec.get("assetid", "-1")):
+            problems.append(
+                f"assetid={bill.get('assetid')} ≠ {spec.get('assetid', '-1')}")
         if spec.get("curr"):
             got = (bill.get("extra") or {}).get("curr") or {}
             if got.get("ss") != spec["curr"]["ss"] or \
@@ -1377,17 +1414,22 @@ class QianjiClient:
 
     def create_bill(self, bookid, cateid, money, bill_type=0, remark="",
                     when=None, verify=True, currency=None, base_money=None,
-                    tags=None):
+                    tags=None, asset_id=None):
         """新建一笔普通账单（支出 0 / 收入 1 / 待报销 5）。
 
         currency 给出原币币种时 money 为原币金额：按币种表汇率换算成本位币
         存储，extra.curr 记录原币；base_money 可显式指定实际本位币金额
         （如银行卡实际结算额），覆盖汇率换算。tags 为标签 ID 列表，写进
         extra.tags 并回拉核验；给出 tags 时会先自动开启账号标签开关
-        （tagon，见 _ensure_tag_enabled）。成功标准同 _submit_bills。
+        （tagon，见 _ensure_tag_enabled）。
+        asset_id 给出付款/收款资产 ID 时账单挂到该资产：支出从资产扣款、
+        收入入资产，提交后核验账单 assetid 与资产余额变动；不给则
+        不关联资产（只记收支、不动任何资产余额）。成功标准同 _submit_bills。
+        调用方须先显式解析账本；client 不做默认账本猜测。
         """
         spec = self._prepare_bill(bookid, cateid, money, bill_type, remark,
-                                  when, currency, base_money, tags=tags)
+                                  when, currency, base_money, tags=tags,
+                                  asset_id=asset_id)
         if tags is not None:
             self._ensure_tag_enabled()
         return self._submit_bills([spec], verify=verify)[0]
@@ -1597,21 +1639,37 @@ class QianjiClient:
             "id": bill_id, "bookid": str(raw.get("bookid")),
             "money": str(raw.get("money")), "type": int(raw.get("type", 0)),
             "remark": raw.get("remark", ""), "time": int(raw.get("time", 0)),
+            "assetid": str(raw.get("assetid") or "-1"),
         }
+        # 挂资产的账单删除后余额应回滚该笔贡献，删前取余额、删后核对。
+        before_balances = self._asset_balances([summary["assetid"]])
         data = self.call("/bill/syncall", {"v": f'{{"bills":{{"dellist":[{bill_id}]}}}}'})
         self._check_sync_result(data, "del_ids", bill_id)
         pulled = self.sync_pull_raw("-1")
         if any(str(b.get("id")) == bill_id for b in pulled["bills"]):
             raise QianjiError("WRITE_UNCONFIRMED", "上游接受了删除，但回拉仍能查到这笔账单，请核查")
+        if before_balances:
+            from decimal import Decimal
+
+            contrib = self._bill_contribution(
+                summary["type"], Decimal(summary["money"]))
+            after_balances = self._verify_asset_deltas(
+                before_balances, {summary["assetid"]: -contrib}, [bill_id])
+            summary["asset_balance"] = format(
+                after_balances[summary["assetid"]], "f")
         summary["deleted"] = True
         summary["verified"] = True
         return summary
 
     def update_bill(self, bill_id, money=None, cateid=None, bill_type=None,
-                    remark=None, when=None, tags=None, flag=None):
+                    remark=None, when=None, tags=None, flag=None,
+                    asset_id=None):
         """修改一笔普通账单：以原始账单为底回填全量字段，只覆盖要改的项。
 
-        护栏：带资产关联/图片/外币/未知字段，或已关联
+        asset_id：None 保留原资产关联；给资产 ID 改挂到该资产；
+        给 "-1" 解除资产关联。改账前后核验受影响资产的余额变动
+        （旧贡献撤销、新贡献生效），不一致报 WRITE_UNCONFIRMED。
+        护栏：带图片/外币/未知字段，或已关联
         退款报销的账单拒绝编辑；改收支类型时必须同时给新分类。
 
         标签铁律（2026-12-03 第七轮 2 正 4 负对照实测）：changelist 更新项
@@ -1630,8 +1688,11 @@ class QianjiClient:
         unknown = set(raw) - self._KNOWN_BILL_KEYS
         if unknown:
             raise QianjiError("WRITE_SCENARIO", f"账单含未识别字段 {sorted(unknown)}，暂不支持编辑")
-        if str(raw.get("assetid", "-1")) != "-1":
-            raise QianjiError("WRITE_SCENARIO", "关联了资产账户的账单暂不支持编辑")
+        # 服务端对 assetid=-1 的账单不回该字段，缺失按 -1 理解。
+        old_assetid = str(raw.get("assetid") or "-1")
+        new_assetid = old_assetid if asset_id is None else str(asset_id)
+        if not new_assetid.lstrip("-").isdigit():
+            raise QianjiError("PARAM", "asset_id 必须是数字资产 ID")
         if raw.get("images"):
             raise QianjiError("WRITE_SCENARIO", "带图片的账单暂不支持编辑")
         if self._bill_has_relations(raw):
@@ -1684,6 +1745,10 @@ class QianjiClient:
         # 原样回填会被服务端当作无变更跳过（change_total=1 但 update_ids 为空，
         # 2026-12-03 测试账号实测）；改账必须置 2，与新建一致。
         updated["status"] = "2"
+        updated["assetid"] = new_assetid
+        # 提交前取受影响资产余额（顺带校验新资产存在），提交后核对变动。
+        affected = [a for a in (old_assetid, new_assetid) if a != "-1"]
+        before_balances = self._asset_balances(affected)
         payload = '{"bills":{"changelist":[' + self._encode_bill(updated) + "]}}"
         data = self.call("/bill/syncall", {"v": payload})
         self._check_sync_result(data, "update_ids", bill_id)
@@ -1721,11 +1786,35 @@ class QianjiClient:
                     raise QianjiError(
                         "WRITE_UNCONFIRMED", "回拉到的 flag 与修改不一致",
                         accepted_ids=[bill_id], retryable=False)
-                return {
+                if str(b.get("assetid") or "-1") != new_assetid:
+                    raise QianjiError(
+                        "WRITE_UNCONFIRMED", "回拉到的资产关联与修改不一致",
+                        accepted_ids=[bill_id], retryable=False)
+                result = {
                     "id": bill_id, "bookid": str(raw.get("bookid")),
                     "money": b["money"], "cateid": b["cateid"], "type": b["type"],
                     "remark": b["remark"], "time": b["time"], "verified": True,
+                    "assetid": new_assetid,
                 }
+                if before_balances:
+                    old_contrib = self._bill_contribution(
+                        int(raw.get("type", 0)), Decimal(str(raw.get("money"))))
+                    new_contrib = self._bill_contribution(
+                        int(updated.get("type", 0)),
+                        Decimal(str(updated.get("money"))))
+                    expected = {}
+                    if old_assetid != "-1":
+                        expected[old_assetid] = \
+                            expected.get(old_assetid, 0) - old_contrib
+                    if new_assetid != "-1":
+                        expected[new_assetid] = \
+                            expected.get(new_assetid, 0) + new_contrib
+                    after_balances = self._verify_asset_deltas(
+                        before_balances, expected, [bill_id])
+                    if new_assetid != "-1":
+                        result["asset_balance"] = format(
+                            after_balances[new_assetid], "f")
+                return result
         raise QianjiError("WRITE_UNCONFIRMED", "上游接受了修改，但回拉未查到这笔账单，请核查")
 
     # ---------- 只读：资产与借贷 ----------
@@ -4702,7 +4791,11 @@ class QianjiClient:
 
     # ---------- 写入：批量改账/删账（billbatch） ----------
     def _check_batchable(self, bill_ids):
-        """批量操作前逐笔把关：账单须存在、无退款/报销关联、非资产关联账单。"""
+        """批量操作前逐笔把关：账单须存在、无退款/报销关联、是普通账单。
+
+        资产关联账单允许批量操作：批量改账不改金额/类型/资产，改后
+        核对 assetid 未变；批量删账删后核对资产余额回滚。
+        """
         pulled = self.sync_pull_all("-1")
         by_id = {b["id"]: b for b in pulled["bills"]}
         raws = []
@@ -4713,9 +4806,7 @@ class QianjiClient:
             self._assert_own_bill(raw)
             if self._bill_has_relations(raw):
                 raise QianjiError("BILL_RELATION", f"账单 {bid} 带有退款/报销关联，拒绝批量操作")
-            assetid = raw.get("assetid")
-            linked = assetid is not None and str(assetid) != "-1"
-            if linked or int(raw.get("type", -1)) not in (0, 1, 5):
+            if int(raw.get("type", -1)) not in (0, 1, 5):
                 raise QianjiError("BILL_RELATION", f"账单 {bid} 不是普通账单，拒绝批量操作")
             raws.append(raw)
         return raws
@@ -4754,7 +4845,7 @@ class QianjiClient:
             values["flag"] = int(flag)
         if not values:
             raise QianjiError("PARAM", "至少提供一项要改的内容（分类/备注/日期/账本）")
-        self._check_batchable(ids)
+        before_raws = {str(b["id"]): b for b in self._check_batchable(ids)}
         self.call("/billbatch/modify", {
             "billIds": json.dumps([int(b) for b in ids]),
             "values": json.dumps(values, ensure_ascii=False),
@@ -4764,6 +4855,9 @@ class QianjiClient:
             after = pulled.get(bid)
             if after is None:
                 raise QianjiError("WRITE_UNCONFIRMED", f"批量改账后回拉不到账单 {bid}")
+            if str(after.get("assetid") or "-1") != \
+                    str(before_raws[bid].get("assetid") or "-1"):
+                raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的资产关联被改动")
             if category_id is not None and str(after.get("cateid")) != str(category_id):
                 raise QianjiError("WRITE_UNCONFIRMED", f"账单 {bid} 的分类未改到位")
             if remark is not None and after.get("remark") != remark:
@@ -4782,11 +4876,23 @@ class QianjiClient:
         return {"ids": ids, "values": values, "modified": len(ids), "verified": True}
 
     def batch_delete_bills(self, bill_ids):
-        """批量删账（/billbatch/deletev2）。成功标准：回拉逐笔确认已消失。"""
+        """批量删账（/billbatch/deletev2）。成功标准：回拉逐笔确认已消失，
+        且挂资产账单的资产余额已回滚。"""
+        from decimal import Decimal
+
         ids = [str(b) for b in bill_ids]
         if not ids:
             raise QianjiError("PARAM", "至少提供一笔账单")
-        self._check_batchable(ids)
+        raws = self._check_batchable(ids)
+        expected = {}
+        for raw in raws:
+            aid = str(raw.get("assetid") or "-1")
+            if aid == "-1":
+                continue
+            contrib = self._bill_contribution(
+                int(raw.get("type", 0)), Decimal(str(raw.get("money"))))
+            expected[aid] = expected.get(aid, 0) - contrib
+        before_balances = self._asset_balances(list(expected))
         self.call("/billbatch/deletev2", {
             "billIds": json.dumps([int(b) for b in ids]),
         })
@@ -4794,6 +4900,8 @@ class QianjiClient:
         left = [b for b in ids if b in pulled]
         if left:
             raise QianjiError("WRITE_UNCONFIRMED", f"批量删账后仍能查到：{left}")
+        if before_balances:
+            self._verify_asset_deltas(before_balances, expected, ids)
         return {"ids": ids, "deleted": len(ids), "verified": True}
 
     # ---------- 写入：资产删除 ----------

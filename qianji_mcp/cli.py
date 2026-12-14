@@ -13,7 +13,8 @@
   qianji logout         # 删除本机会话文件
 
 约定：
-- 不带 --book = 全部账本合计；--book 可填账本名（精确匹配）或 bookid。
+- 读命令不带 --book = 全部账本合计；--book 可填账本名（精确匹配）或 bookid。
+- 写操作在账号有多个账本时必须显式选账本；交互终端未给 --book 时会列出账本供选择。
 - 查询命令都支持 --json 输出机器可读结果。
 - 查询与写入共用同一套客户端口径；写入结果以回拉核验为准。
 """
@@ -502,19 +503,14 @@ def resolve_range(args):
         raise QianjiError("PERIOD", str(exc)) from exc
 
 
-def resolve_book(client, book_arg):
-    """返回 (pull_bookid, filter_bookid)。不带 --book 时 pull '-1' 且不过滤（全部账本）。"""
-    if not book_arg:
-        return "-1", None
-    books = client.book_list(include_hidden=True)
+def _book_by_ref(books, book_arg):
+    """Resolve an explicit name/ID against a book list with stable error codes."""
     by_id = [b for b in books if str(b.get("bookid")) == str(book_arg)]
     if by_id:
-        bid = str(by_id[0].get("bookid"))
-        return bid, bid
+        return by_id[0]
     named = [b for b in books if b.get("name") == book_arg]
     if len(named) == 1:
-        bid = str(named[0].get("bookid"))
-        return bid, bid
+        return named[0]
     if len(named) > 1:
         candidates = "；".join(
             f"id={b.get('bookid')}，name={b.get('name')}" for b in named)
@@ -523,6 +519,103 @@ def resolve_book(client, book_arg):
             f"账本名称「{book_arg}」不唯一，请改用 bookid。候选：{candidates}")
     names = "、".join(str(b.get("name")) for b in books)
     raise QianjiError("BOOK_NOT_FOUND", f"找不到账本「{book_arg}」。现有账本：{names}")
+
+
+def resolve_book(client, book_arg):
+    """返回 (pull_bookid, filter_bookid)。不带 --book 时 pull '-1' 且不过滤（全部账本）。"""
+    if not book_arg:
+        return "-1", None
+    book = _book_by_ref(client.book_list(include_hidden=True), book_arg)
+    bid = str(book.get("bookid"))
+    return bid, bid
+
+
+def _book_required_message(visible, action):
+    names = "、".join(str(b.get("name")) for b in visible)
+    return (
+        f"{action}须选账本：账号有 {len(visible)} 个账本（{names}），"
+        "请用 --book <账本名或ID> 指定；未指定时不会默认记到主账本"
+    )
+
+
+def _choice_book(visible, value):
+    """Match an interactive answer by bookid, exact name, then 1-based index."""
+    for book in visible:
+        if str(book.get("bookid")) == value:
+            return book
+    named = [b for b in visible if b.get("name") == value]
+    if len(named) == 1:
+        return named[0]
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 1 <= index <= len(visible):
+        return visible[index - 1]
+    return None
+
+
+def _select_visible_book(visible, action):
+    print(f"{action}须选择账本（共 {len(visible)} 个）：", file=sys.stderr)
+    for index, book in enumerate(visible, start=1):
+        bookid = str(book.get("bookid"))
+        marker = "，主账本" if bookid == "-1" else ""
+        print(
+            f"  {index}. {_clean_for_terminal(book.get('name'))}"
+            f"（bookid={_clean_for_terminal(bookid, 40)}{marker}）",
+            file=sys.stderr,
+        )
+    for _attempt in range(3):
+        print(
+            "请输入序号、账本名或 bookid（直接回车 = 主账本）：",
+            end="", file=sys.stderr, flush=True,
+        )
+        try:
+            answer = input()
+        except (EOFError, KeyboardInterrupt):
+            raise QianjiError(
+                "BOOK_REQUIRED", _book_required_message(visible, action)) from None
+        value = answer.strip()
+        if not value:
+            mains = [b for b in visible if str(b.get("bookid")) == "-1"]
+            if mains:
+                return str(mains[0].get("bookid")), str(mains[0].get("name"))
+        else:
+            book = _choice_book(visible, value)
+            if book is not None:
+                return str(book.get("bookid")), str(book.get("name"))
+        print("无效选择，请重试。", file=sys.stderr)
+    raise QianjiError("BOOK_REQUIRED", _book_required_message(visible, action))
+
+
+def resolve_book_for_write(client, book_arg, args=None, action="记账"):
+    """返回 (bookid, book_name)；多账本账号未显式选择时拒绝静默回退。"""
+    if book_arg not in (None, ""):
+        book = _book_by_ref(client.book_list(include_hidden=True), book_arg)
+        return str(book.get("bookid")), str(book.get("name"))
+
+    visible = [b for b in client.book_list() if isinstance(b, dict)]
+    if len(visible) == 1:
+        book = visible[0]
+        return str(book.get("bookid")), str(book.get("name"))
+    if not visible:
+        raise QianjiError("BOOK_NOT_FOUND", "账号没有可用账本")
+    if _is_interactive() and not getattr(args, "json", False):
+        return _select_visible_book(visible, action)
+    raise QianjiError("BOOK_REQUIRED", _book_required_message(visible, action))
+
+
+def _book_scope_label(books_used):
+    unique = []
+    for bookid, name in books_used:
+        item = (str(bookid), str(name))
+        if item not in unique:
+            unique.append(item)
+    if len(unique) == 1:
+        bookid, name = unique[0]
+        return f"账本 {name}（bookid={bookid}）"
+    return "账本 " + "、".join(f"{name}（bookid={bookid}）"
+                           for bookid, name in unique)
 
 
 def _non_negative_int(value):
@@ -957,8 +1050,8 @@ def cmd_add(client, args):
     if getattr(args, "income", False) and getattr(args, "reimbursable", False):
         raise QianjiError("PARAM", "--income 与 --reimbursable 互斥，请只选择一种账单类型")
     bill_type = 1 if args.income else (5 if getattr(args, "reimbursable", False) else 0)
-    _pull_id, filter_id = resolve_book(client, args.book)
-    bookid = filter_id if filter_id is not None else "-1"
+    bookid, book_name = resolve_book_for_write(
+        client, args.book, args=args, action="记账")
     cate = client.resolve_category(bookid, args.category, bill_type)
     when = None
     if args.date:
@@ -968,23 +1061,39 @@ def cmd_add(client, args):
         except ValueError:
             raise QianjiError("PERIOD", f"日期格式应为 YYYY-MM-DD：{args.date}")
         when = int(d.replace(hour=12, tzinfo=tz).timestamp())
+    asset_id = None
+    asset_name = None
+    if getattr(args, "asset", None):
+        asset = _resolve_asset(client, args.asset)
+        asset_id = asset["id"]
+        asset_name = asset.get("name")
     created = client.create_bill(
         bookid=bookid, cateid=str(cate["id"]), money=args.money,
         bill_type=bill_type, remark=args.remark or "", when=when,
         currency=getattr(args, "currency", None),
         base_money=getattr(args, "base_money", None),
         tags=_parse_tags(getattr(args, "tags", None)),
+        asset_id=asset_id,
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
+    created["book_name"] = book_name
+    if asset_name is not None:
+        created["asset_name"] = asset_name
     label = "收入" if bill_type == 1 else "支出"
     if created.get("currency"):
         money_desc = (f"{created['source_money']} {created['currency']}"
                       f"（折 {created['money']} 元）")
     else:
         money_desc = f"{created['money']} 元"
+    asset_desc = ""
+    if asset_name is not None:
+        asset_desc = f"｜资产 {asset_name}"
+        if created.get("asset_balance") is not None:
+            asset_desc += f"（余额 {created['asset_balance']}）"
     human = (f"已记账并核验通过：{label} {money_desc}"
-             f"｜分类 {cate.get('name')}｜账本 {bookid}"
+             f"｜分类 {cate.get('name')}｜{_book_scope_label([(bookid, book_name)])}"
+             f"{asset_desc}"
              f"｜备注 {created['remark'] or '（无）'}｜账单 ID {created['id']}")
     emit(args, created, human)
     return 0
@@ -1025,14 +1134,31 @@ def cmd_edit(client, args):
         final_type = bill_type if bill_type is not None else int(raw.get("type", 0))
         cate = client.resolve_category(str(raw.get("bookid")), args.category, final_type)
         cateid = str(cate["id"])
+    asset_id = None
+    asset_name = None
+    if getattr(args, "asset", None) is not None:
+        if str(args.asset) == "-1":
+            asset_id = "-1"
+        else:
+            asset = _resolve_asset(client, args.asset)
+            asset_id = asset["id"]
+            asset_name = asset.get("name")
     updated = client.update_bill(
         args.id, money=args.money, cateid=cateid, bill_type=bill_type,
         remark=args.remark, when=_date_when(args.date),
         tags=_parse_tags(getattr(args, "tags", None)),
         flag=args.flag if getattr(args, "flag", None) is not None else None,
+        asset_id=asset_id,
     )
+    if asset_name is not None:
+        updated["asset_name"] = asset_name
+    asset_desc = ""
+    if str(updated.get("assetid", "-1")) != "-1":
+        asset_desc = f"｜资产 {asset_name or updated['assetid']}"
+        if updated.get("asset_balance") is not None:
+            asset_desc += f"（余额 {updated['asset_balance']}）"
     emit(args, updated,
-         f"已改账并核验通过：{updated['money']} 元｜账单 ID {updated['id']}")
+         f"已改账并核验通过：{updated['money']} 元{asset_desc}｜账单 ID {updated['id']}")
     return 0
 
 
@@ -1082,7 +1208,9 @@ def cmd_import(client, args):
     import csv as csv_mod
 
     try:
-        specs, errors = [], []
+        specs, errors, books_used = [], [], []
+        default_book = None
+        default_resolved = False
         with _open_import_input(args.file, text=True) as fh:
             reader = csv_mod.DictReader(fh)
             fields = set(reader.fieldnames or [])
@@ -1102,9 +1230,16 @@ def cmd_import(client, args):
                     if raw_type not in _TYPE_WORDS:
                         raise QianjiError("TYPE", f"类型无法识别：{raw_type}")
                     bill_type = _TYPE_WORDS[raw_type]
-                    book_arg = (row.get("book") or "").strip() or args.book
-                    _pull_id, filter_id = resolve_book(client, book_arg)
-                    bookid = filter_id if filter_id is not None else "-1"
+                    row_book = (row.get("book") or "").strip()
+                    if row_book:
+                        bookid, book_name = resolve_book_for_write(
+                            client, row_book, args=args, action="导入")
+                    else:
+                        if not default_resolved:
+                            default_book = resolve_book_for_write(
+                                client, args.book, args=args, action="导入")
+                            default_resolved = True
+                        bookid, book_name = default_book
                     category = str(row.get("category") or "").strip()
                     if not category:
                         raise QianjiError("CATEGORY", "缺少 category 列值")
@@ -1121,7 +1256,10 @@ def cmd_import(client, args):
                         "when": _date_when(str(row.get("date") or "").strip() or None),
                         "currency": currency, "base_money": base_money,
                     })
+                    books_used.append((bookid, book_name))
                 except QianjiError as exc:
+                    if exc.code == "BOOK_REQUIRED":
+                        raise
                     errors.append(f"第 {i} 行：{exc}")
     except UnicodeDecodeError as exc:
         raise QianjiError("IMPORT_FORMAT", "导入文件必须是 UTF-8 编码的 CSV") from exc
@@ -1134,10 +1272,17 @@ def cmd_import(client, args):
     created = client.create_bills(specs)
     from decimal import Decimal
     total = sum(Decimal(str(b["money"])) for b in created)
-    human = (f"已批量导入并逐笔核验通过：{len(created)} 笔｜本位币金额合计 {total:.2f}\n"
+    book_names = []
+    for _bookid, book_name in books_used:
+        if book_name not in book_names:
+            book_names.append(book_name)
+    payload = {"bills": created, "count": len(created),
+               "book_name": "、".join(book_names)}
+    human = (f"已批量导入并逐笔核验通过：{len(created)} 笔｜本位币金额合计 {total:.2f}"
+             f"｜{_book_scope_label(books_used)}\n"
              + "\n".join(f"  账单 ID {b['id']}｜{b['money']}｜{b['remark'] or '（无备注）'}"
                          for b in created))
-    emit(args, {"bills": created, "count": len(created)}, human)
+    emit(args, payload, human)
     return 0
 
 
@@ -1204,8 +1349,9 @@ def _resolve_category_id(client, bookid, arg, bill_type):
 
 
 def cmd_transfer(client, args, credit=False):
-    _pull_id, filter_id = resolve_book(client, args.book)
-    bookid = filter_id if filter_id is not None else "-1"
+    action = "还款" if credit else "转账"
+    bookid, book_name = resolve_book_for_write(
+        client, args.book, args=args, action=action)
     src = _resolve_asset(client, args.from_asset)
     dst = _resolve_asset(client, args.to_asset)
     created = client.create_transfer(
@@ -1213,9 +1359,11 @@ def cmd_transfer(client, args, credit=False):
         money=args.money, fee=args.fee or 0, discount=args.discount or 0,
         remark=args.remark or "", when=_date_when(args.date), credit=credit,
     )
+    created["book_name"] = book_name
     label = "信用卡还款" if credit else "转账"
     human = (f"已{label}并核验通过：{src.get('name')} → {dst.get('name')}"
              f"｜出账 {created['money']}｜入账 {created['stored_money']}"
+             f"｜{_book_scope_label([(bookid, book_name)])}"
              f"｜账单 ID {created['id']}")
     emit(args, created, human)
     return 0
@@ -1485,8 +1633,8 @@ def _resolve_loan(client, arg):
 
 
 def cmd_loan_add(client, args):
-    _pull_id, filter_id = resolve_book(client, args.book)
-    bookid = filter_id if filter_id is not None else "-1"
+    bookid, book_name = resolve_book_for_write(
+        client, args.book, args=args, action="新建借贷")
     counterparty_id = None
     if args.counterparty:
         counterparty_id = _resolve_asset(client, args.counterparty)["id"]
@@ -1495,8 +1643,10 @@ def cmd_loan_add(client, args):
         start_date=args.start, end_date=args.end, bookid=bookid,
         counterparty_id=counterparty_id, remark=args.remark,
     )
+    created["book_name"] = book_name
     human = (f"已创建{created['direction']}并核验通过：{created.get('name')}"
-             f"｜金额 {created.get('money')}｜借贷 ID {created['id']}")
+             f"｜金额 {created.get('money')}"
+             f"｜{_book_scope_label([(bookid, book_name)])}｜借贷 ID {created['id']}")
     emit(args, created, human)
     return 0
 
@@ -1853,8 +2003,8 @@ def cmd_saving_create(client, args):
 
 def cmd_repeat_create(client, args):
     bill_type = 1 if args.income else 0
-    _pull_id, filter_id = resolve_book(client, args.book)
-    bookid = filter_id if filter_id is not None else "-1"
+    bookid, book_name = resolve_book_for_write(
+        client, args.book, args=args, action="新建周期记账任务")
     cate = client.resolve_category(bookid, args.category, bill_type)
     try:
         values = [int(x) for x in str(args.values).split(",") if x.strip()]
@@ -1869,9 +2019,11 @@ def cmd_repeat_create(client, args):
         remark=args.remark, from_asset_id=args.from_asset,
         target_asset_id=args.target_asset, end_date=args.end_date,
         end_count=args.end_count)
+    out["book_name"] = book_name
     emit(args, out,
          f"已新建周期记账任务并核验通过：{out.get('id')}｜{args.type} {values}"
-         f"｜{args.money} 元｜分类 {cate.get('name')}｜自 {args.start} 起")
+         f"｜{args.money} 元｜分类 {cate.get('name')}"
+         f"｜{_book_scope_label([(bookid, book_name)])}｜自 {args.start} 起")
     return 0
 
 
@@ -1980,26 +2132,30 @@ def _resolve_budget_cateid(client, bookid, category):
 
 
 def cmd_budget_set(client, args):
-    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
-    bookid = filter_id if filter_id is not None else "-1"
+    bookid, book_name = resolve_book_for_write(
+        client, getattr(args, "book", None), args=args, action="设置预算")
     cateid = _resolve_budget_cateid(client, bookid, args.category)
     kind, y, m = _budget_period_args(args)
     out = client.budget_set(bookid=bookid, money=args.money, cateid=cateid,
                             kind=kind, year=y, month=m)
+    out["book_name"] = book_name
     target = args.category or "总预算"
-    emit(args, out, f"已设置预算并核验通过：{target}｜{out['money']}")
+    emit(args, out, f"已设置预算并核验通过：{target}｜{out['money']}"
+                    f"｜{_book_scope_label([(bookid, book_name)])}")
     return 0
 
 
 def cmd_budget_delete(client, args):
-    _pull_id, filter_id = resolve_book(client, getattr(args, "book", None))
-    bookid = filter_id if filter_id is not None else "-1"
+    bookid, book_name = resolve_book_for_write(
+        client, getattr(args, "book", None), args=args, action="删除预算")
     cateid = _resolve_budget_cateid(client, bookid, args.category)
     kind, y, m = _budget_period_args(args)
     out = client.budget_delete(bookid=bookid, cateid=cateid,
                                kind=kind, year=y, month=m)
+    out["book_name"] = book_name
     target = args.category or "总预算"
-    emit(args, out, f"已删除预算并核验通过：{target}")
+    emit(args, out, f"已删除预算并核验通过：{target}"
+                    f"｜{_book_scope_label([(bookid, book_name)])}")
     return 0
 
 
@@ -2136,8 +2292,8 @@ def cmd_category_reorder(client, args):
 def cmd_import_file(client, args):
     # 先做本地内容/路径校验，unknown 表头绝不进入上传链路。
     csv_text = _read_import_csv_file(args.file)
-    _pull_id, filter_id = resolve_book(client, args.book)
-    bookid = filter_id if filter_id is not None else "-1"
+    bookid, book_name = resolve_book_for_write(
+        client, args.book, args=args, action="导入")
     assetid = "-1"
     if args.asset:
         assetid = _resolve_asset(client, args.asset)["id"]
@@ -2145,14 +2301,19 @@ def cmd_import_file(client, args):
         csv_text, bookid=bookid, assetid=assetid,
         filename=os.path.basename(args.file), pt=args.pt,
     )
+    out = dict(out)
+    out["book_name"] = book_name
+    book_label = _book_scope_label([(bookid, book_name)])
     if out.get("verified") is True:
         human = (f"已导入并核验落账：导入包 {out['pack_id']}｜"
                  f"平台 {out.get('platform') or out.get('pt')}｜表头格式 {out.get('format')}｜"
-                 f"落账 {len(out['bill_ids'])} 笔｜账单 ID {','.join(out['bill_ids'])}")
+                 f"落账 {len(out['bill_ids'])} 笔｜{book_label}｜"
+                 f"账单 ID {','.join(out['bill_ids'])}")
     else:
         human = (f"导入已确认，但未能完整核验：导入包 {out['pack_id']}｜"
                  f"状态 {out.get('status') or 'confirmed_unverified'}｜"
-                 f"已知落账 {len(out['bill_ids'])} 笔｜请先核查，勿直接重试")
+                 f"已知落账 {len(out['bill_ids'])} 笔｜{book_label}｜"
+                 f"请先核查，勿直接重试")
         if out.get("error"):
             human += f"｜{out['error']}"
     emit(args, out, human)
@@ -2484,7 +2645,8 @@ def build_parser():
     sp.set_defaults(fn=cmd_budget)
 
     sp = sub.add_parser("budget-set", help="设置预算（会员功能；不带 --category 为总预算；全量替换语义、自动合并现有集合）")
-    common(sp)
+    common(sp, book=False)
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--money", required=True, help="预算金额，最多两位小数（须大于 0，删除用 budget-delete）")
     sp.add_argument("--category", help="分类名或 ID（缺省 = 总预算）")
     sp.add_argument("--month", help="YYYY-MM（缺省 = 本月）")
@@ -2492,14 +2654,16 @@ def build_parser():
     sp.set_defaults(fn=cmd_budget_set)
 
     sp = sub.add_parser("budget-delete", help="删除一条预算（会员功能；不带 --category 为总预算）")
-    common(sp)
+    common(sp, book=False)
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--category", help="分类名或 ID（缺省 = 总预算）")
     sp.add_argument("--month", help="YYYY-MM（缺省 = 本月）")
     sp.add_argument("--year", type=int, help="YYYY（只给年 = 年预算）")
     sp.set_defaults(fn=cmd_budget_delete)
 
     sp = sub.add_parser("add", help="记一笔账（支出/收入，写入后自动核验）")
-    common(sp)
+    common(sp, book=False)
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--money", required=True, help="金额，最多两位小数")
     sp.add_argument("--category", required=True, help="分类名或 ID")
     bill_type_group = sp.add_mutually_exclusive_group()
@@ -2510,11 +2674,12 @@ def build_parser():
     sp.add_argument("--currency", help="原币币种（如 USD）；给出时 --money 为原币金额，自动按汇率折本位币")
     sp.add_argument("--base-money", help="实际本位币金额（如银行卡结算额），覆盖汇率折算")
     sp.add_argument("--tags", help="标签 ID，逗号分隔（写进 extra.tags）")
+    sp.add_argument("--asset", help="付款/收款资产名称或 ID（给出时支出从该资产扣款、收入入该资产，并核验余额变动；不给则不关联资产）")
     sp.set_defaults(fn=cmd_add)
 
     sp = sub.add_parser("import", help="从 CSV 批量导入账单（列：date,type,money,category,remark,currency,base_money,book）")
     sp.add_argument("--file", required=True, help="CSV 文件路径")
-    sp.add_argument("--book", help="缺省账本名或 ID（行内 book 列优先）")
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；行内 book 列优先；交互终端未给时会列出账本供选择）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_import)
 
@@ -2533,6 +2698,7 @@ def build_parser():
     sp.add_argument("--date", help="新日期 YYYY-MM-DD")
     sp.add_argument("--tags", help="标签 ID，逗号分隔（空串清空；不给保留原标签）")
     sp.add_argument("--flag", type=int, help="flag 位掩码：1=不计收支、2=不计预算，可叠加")
+    sp.add_argument("--asset", help="改挂到该资产名称或 ID；传 -1 解除资产关联（不给保留原关联）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_edit)
 
@@ -2559,7 +2725,7 @@ def build_parser():
     sp.add_argument("--end", help="到期日期 YYYY-MM-DD（可选）")
     sp.add_argument("--counterparty", help="对方资产名称或 ID（可选）")
     sp.add_argument("--remark", help="备注")
-    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_loan_add)
 
@@ -2597,7 +2763,7 @@ def build_parser():
     sp = sub.add_parser("category-add", help="新建分类（--parent 建子分类）")
     sp.add_argument("--name", required=True, help="分类名称")
     sp.add_argument("--income", action="store_true", help="收入分类（缺省为支出）")
-    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--book", help="缺省为全局分类；给账本则建账本专属分类")
     sp.add_argument("--icon", help="图标名（如 cateic_lingshi.png）")
     sp.add_argument("--parent", help="父分类名称或 ID（建子分类时）")
     sp.add_argument("--json", action="store_true")
@@ -2623,7 +2789,7 @@ def build_parser():
     sp.add_argument("--discount", help="优惠金额（与手续费二选一）")
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="日期 YYYY-MM-DD（缺省今天）")
-    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_transfer)
 
@@ -2635,7 +2801,7 @@ def build_parser():
     sp.add_argument("--discount", help="优惠金额（与手续费二选一）")
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="日期 YYYY-MM-DD（缺省今天）")
-    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_repay)
 
@@ -2774,7 +2940,7 @@ def build_parser():
     sp = sub.add_parser("category-add-multiple", help="批量新建分类（逗号分隔名称）")
     sp.add_argument("--names", required=True, help="分类名称，逗号分隔")
     sp.add_argument("--income", action="store_true", help="收入分类（缺省为支出）")
-    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--book", help="缺省为全局分类；给账本则建账本专属分类")
     sp.add_argument("--parent", help="父分类名称或 ID（批量建子分类时）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_category_add_multiple)
@@ -2906,7 +3072,8 @@ def build_parser():
     sp.set_defaults(fn=cmd_saving_create)
 
     sp = sub.add_parser("repeat-create", help="新建周期记账任务（会员功能，写入后自动核验）")
-    common(sp)
+    common(sp, book=False)
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--money", required=True, help="每期金额，最多两位小数")
     sp.add_argument("--category", required=True, help="分类名或 ID")
     sp.add_argument("--income", action="store_true", help="收入任务（缺省为支出）")
@@ -3011,7 +3178,7 @@ def build_parser():
 
     sp = sub.add_parser("import-file", help="第三方账单导入写链路（CSV：官方 13 列模板或旧 7 列简化表头均可，服务端按表头名解析）")
     sp.add_argument("--file", required=True, help="CSV 文件路径")
-    sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--book", help="账本名或 bookid（账号有多个账本时必填；交互终端未给时会列出账本供选择）")
     sp.add_argument("--asset", help="账户资产名或 ID（缺省 -1）")
     sp.add_argument("--pt", default="77", help="导入平台：平台码或平台名（如 77 / 模板导入 / 支付宝），缺省 77=模板导入")
     sp.add_argument("--json", action="store_true")
